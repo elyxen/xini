@@ -139,15 +139,22 @@ fn stamp(tag: &str) -> Option<f64> {
     Some(m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?)
 }
 
-/// найти текст в своей нити → Msg::Lyrics; net — можно спросить lrclib.net
+/// найти текст в своей нити → Msg::Lyrics; net — LRCLIB → SimpMusic → NetEase → Lyrics.ovh
 pub fn fetch(m: &MediaState, net: bool, tx: Sender<Msg>) {
     let key = key(m);
-    let (player, artist, title, len) = (m.player.clone(), m.artist.clone(), m.title.clone(), m.length);
+    let (player, artist, title, art, len) = (m.player.clone(), m.artist.clone(), m.title.clone(), m.art.clone(), m.length);
     std::thread::spawn(move || {
         let text = from_player(&player, "xesam:asText").or_else(|| from_file(&player)).or_else(|| match cached(&key) {
             Some(hit) => hit,
-            // промах lrclib — в кеш на неделю; нет сети или lrclib не ответил — не запоминаем
-            None if net => from_net(&artist, &title, len).inspect(|t| store(&key, t.as_deref())).ok().flatten(),
+            // промах всех источников — в кеш на неделю; нет сети — не запоминаем
+            None if net => {
+                let vid = extract_yt_vid(&art)
+                    .or_else(|| from_player(&player, "xesam:url").as_deref().and_then(extract_yt_vid));
+                from_net_with_vid(&artist, &title, len, vid.as_deref())
+                    .inspect(|t| store(&key, t.as_deref()))
+                    .ok()
+                    .flatten()
+            }
             None => None,
         });
         let (lines, synced) = text.map(|t| parse(&t)).unwrap_or_default();
@@ -228,48 +235,251 @@ fn clean(artist: &str, title: &str) -> (String, String) {
     (a, t)
 }
 
-/// LRCLIB: сначала точное совпадение (исполнитель, название, длительность), потом поиск;
-/// текст с метками времени — лучше простого
-/// Ok(None) — lrclib ответил, что текста нет; Err — ответа нет (сеть, время вышло, ошибка сервера)
-fn from_net(artist: &str, title: &str, len: f64) -> Result<Option<String>, ()> {
-    // без -f: 404 («не нашлось») отличаем от сбоя по коду ответа в последней строке
-    let get = |url: &str, q: &[(&str, String)]| -> Result<Option<serde_json::Value>, ()> {
-        let o = crate::proc::curl_get(8, 2_000_000, url, q).args(["-w", "\n%{http_code}"]).stderr(std::process::Stdio::null()).output().map_err(|_| ())?;
-        let n = o.stdout.iter().rposition(|b| *b == b'\n').ok_or(())?;
-        match (o.status.success(), &o.stdout[n + 1..]) {
-            (true, b"200") => Ok(serde_json::from_slice(&o.stdout[..n]).ok()),
-            (true, b"404") => Ok(None),
-            _ => Err(()),
+fn extract_yt_vid(s: &str) -> Option<String> {
+    let t = s.trim();
+    for needle in ["v=", "youtu.be/", "/vi/", "/shorts/", "/embed/"] {
+        if let Some(pos) = t.find(needle) {
+            let cand: String = t[pos + needle.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if cand.len() == 11 {
+                return Some(cand);
+            }
         }
-    };
-    let text = |v: &serde_json::Value, k: &str| v[k].as_str().filter(|s| !s.trim().is_empty() && s.len() as u64 <= MAX_TEXT).map(String::from);
+    }
+    None
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn http_json(url: &str, q: &[(&str, String)], extra_args: &[&str]) -> Result<Option<serde_json::Value>, ()> {
+    let o = crate::proc::curl_get(8, 2_000_000, url, q)
+        .args(extra_args)
+        .args(["-w", "\n%{http_code}"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|_| ())?;
+    let n = o.stdout.iter().rposition(|b| *b == b'\n').ok_or(())?;
+    match (o.status.success(), &o.stdout[n + 1..]) {
+        (true, b"200") => Ok(serde_json::from_slice(&o.stdout[..n]).ok()),
+        (true, b"404") => Ok(None),
+        _ => Err(()),
+    }
+}
+
+fn json_text(v: &serde_json::Value, k: &str) -> Option<String> {
+    v[k].as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() as u64 <= MAX_TEXT)
+        .map(String::from)
+}
+
+fn meta_fits(nt: &str, na: &str, len: f64, xt: &str, xa: &str, dur: f64) -> bool {
+    let (xt, xa) = (norm(xt), norm(xa));
+    let title_ok = !xt.is_empty() && (xt.contains(nt) || nt.contains(&xt));
+    let artist_ok = na.is_empty() || (!xa.is_empty() && (xa.contains(na) || na.contains(&xa)));
+    title_ok && (artist_ok || xt == nt) && (len <= 0.0 || dur <= 0.0 || (dur - len).abs() < 15.0)
+}
+
+/// Multi-provider fallback chain:
+/// 1. LRCLIB (lrclib.net) — synced LRC / plain
+/// 2. SimpMusic (api-lyrics.simpmusic.org) — YouTube videoId + search synced LRC / plain
+/// 3. NetEase Cloud Music (music.163.com) — synced LRC
+/// 4. Lyrics.ovh (api.lyrics.ovh) — plain text fallback
+fn from_net(artist: &str, title: &str, len: f64) -> Result<Option<String>, ()> {
+    from_net_with_vid(artist, title, len, None)
+}
+
+fn from_net_with_vid(artist: &str, title: &str, len: f64, vid: Option<&str>) -> Result<Option<String>, ()> {
     let (a, t) = clean(artist, title);
     if t.is_empty() {
         return Ok(None);
     }
+    let (nt, na) = (norm(&t), norm(&a));
+    let query = format!("{a} {t}").trim().to_string();
+    let mut any_ok = false;
+    let mut best_plain: Option<String> = None;
+
+    // ── 1. LRCLIB (primary synced + plain) ──────────────────────────────────
     let mut q = vec![("artist_name", a.clone()), ("track_name", t.clone())];
     if len > 0.0 {
         q.push(("duration", format!("{}", len.round() as i64)));
     }
-    if let Some(v) = get("https://lrclib.net/api/get", &q)? {
-        if let Some(s) = text(&v, "syncedLyrics").or_else(|| text(&v, "plainLyrics")) {
-            return Ok(Some(s));
+    if let Ok(opt) = http_json("https://lrclib.net/api/get", &q, &[]) {
+        any_ok = true;
+        if let Some(v) = opt {
+            if let Some(s) = json_text(&v, "syncedLyrics") {
+                return Ok(Some(s));
+            }
+            if best_plain.is_none() {
+                best_plain = json_text(&v, "plainLyrics");
+            }
         }
     }
-    let Some(v) = get("https://lrclib.net/api/search", &[("q", format!("{a} {t}").trim().to_string())])? else { return Ok(None) };
-    let Some(list) = v.as_array() else { return Ok(None) };
-    // поиск возвращает и чужие песни: берём только с тем же названием (и исполнителем, если он
-    // известен и записан так же) и похожей длительностью
-    let (nt, na) = (norm(&t), norm(&a));
-    let fits = |x: &&serde_json::Value| {
-        let (xt, xa) = (norm(x["trackName"].as_str().unwrap_or("")), norm(x["artistName"].as_str().unwrap_or("")));
-        let dur = x["duration"].as_f64().unwrap_or(0.0);
-        let title = !xt.is_empty() && (xt.contains(&nt) || nt.contains(&xt));
-        let artist = na.is_empty() || (!xa.is_empty() && (xa.contains(&na) || na.contains(&xa)));
-        title && (artist || xt == nt) && (len <= 0.0 || dur <= 0.0 || (dur - len).abs() < 15.0)
-    };
-    let good: Vec<&serde_json::Value> = list.iter().filter(fits).collect();
-    Ok(good.iter().find_map(|x| text(x, "syncedLyrics")).or_else(|| good.iter().find_map(|x| text(x, "plainLyrics"))))
+    if let Ok(opt) = http_json("https://lrclib.net/api/search", &[("q", query.clone())], &[]) {
+        any_ok = true;
+        if let Some(list) = opt.as_ref().and_then(|v| v.as_array()) {
+            let good: Vec<&serde_json::Value> = list
+                .iter()
+                .filter(|x| {
+                    meta_fits(
+                        &nt,
+                        &na,
+                        len,
+                        x["trackName"].as_str().unwrap_or(""),
+                        x["artistName"].as_str().unwrap_or(""),
+                        x["duration"].as_f64().unwrap_or(0.0),
+                    )
+                })
+                .collect();
+            if let Some(s) = good.iter().find_map(|x| json_text(x, "syncedLyrics")) {
+                return Ok(Some(s));
+            }
+            if best_plain.is_none() {
+                best_plain = good.iter().find_map(|x| json_text(x, "plainLyrics"));
+            }
+        }
+    }
+
+    // ── 2. SimpMusic Lyrics (videoId direct lookup, then metadata search) ───
+    if let Some(v_id) = vid {
+        let url = format!("https://api-lyrics.simpmusic.org/v1/{v_id}");
+        if let Ok(opt) = http_json(&url, &[], &[]) {
+            any_ok = true;
+            if let Some(arr) = opt.as_ref().and_then(|v| v["data"].as_array()) {
+                if let Some(s) = arr.iter().find_map(|x| json_text(x, "syncedLyrics")) {
+                    return Ok(Some(s));
+                }
+                if best_plain.is_none() {
+                    best_plain = arr
+                        .iter()
+                        .find_map(|x| json_text(x, "plainLyric").or_else(|| json_text(x, "plainLyrics")));
+                }
+            }
+        }
+    }
+    if let Ok(opt) = http_json(
+        "https://api-lyrics.simpmusic.org/v1/search",
+        &[("q", query.clone()), ("limit", "6".into())],
+        &[],
+    ) {
+        any_ok = true;
+        if let Some(arr) = opt.as_ref().and_then(|v| v["data"].as_array()) {
+            let good: Vec<&serde_json::Value> = arr
+                .iter()
+                .filter(|x| {
+                    meta_fits(
+                        &nt,
+                        &na,
+                        len,
+                        x["songTitle"].as_str().or(x["title"].as_str()).unwrap_or(""),
+                        x["artistName"].as_str().or(x["artist"].as_str()).unwrap_or(""),
+                        x["durationSeconds"].as_f64().or(x["duration"].as_f64()).unwrap_or(0.0),
+                    )
+                })
+                .collect();
+            if let Some(s) = good.iter().find_map(|x| json_text(x, "syncedLyrics")) {
+                return Ok(Some(s));
+            }
+            if best_plain.is_none() {
+                best_plain = good
+                    .iter()
+                    .find_map(|x| json_text(x, "plainLyric").or_else(|| json_text(x, "plainLyrics")));
+            }
+        }
+    }
+
+    // ── 3. NetEase Cloud Music (huge global synced LRC catalog) ─────────────
+    let ne_hdrs = ["-H", "Referer: https://music.163.com/", "-A", "Mozilla/5.0"];
+    if let Ok(opt) = http_json(
+        "https://music.163.com/api/search/get",
+        &[("s", query.clone()), ("type", "1".into()), ("limit", "6".into())],
+        &ne_hdrs,
+    ) {
+        any_ok = true;
+        if let Some(songs) = opt.as_ref().and_then(|v| v["result"]["songs"].as_array()) {
+            let matched_ids: Vec<u64> = songs
+                .iter()
+                .filter(|s| {
+                    let st = s["name"].as_str().unwrap_or("");
+                    let sa: String = s["artists"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join(" "))
+                        .unwrap_or_default();
+                    let sd = s["duration"].as_f64().unwrap_or(0.0) / 1000.0;
+                    meta_fits(&nt, &na, len, st, &sa, sd)
+                })
+                .filter_map(|s| s["id"].as_u64())
+                .take(2)
+                .collect();
+            for sid in matched_ids {
+                if let Ok(Some(lv)) = http_json(
+                    "https://music.163.com/api/song/lyric",
+                    &[
+                        ("os", "osx".into()),
+                        ("id", sid.to_string()),
+                        ("lv", "-1".into()),
+                        ("kv", "-1".into()),
+                        ("tv", "-1".into()),
+                    ],
+                    &ne_hdrs,
+                ) {
+                    if let Some(lrc) = json_text(&lv["lrc"], "lyric") {
+                        // Skip NetEase instrumental notices
+                        if lrc.contains("纯音乐") && lrc.lines().count() <= 3 {
+                            continue;
+                        }
+                        let (parsed, is_synced) = parse(&lrc);
+                        if is_synced && !parsed.is_empty() {
+                            return Ok(Some(lrc));
+                        }
+                        if best_plain.is_none() && !parsed.is_empty() {
+                            best_plain = Some(lrc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 4. Plain text fallback (best plain from above, else Lyrics.ovh) ─────
+    if best_plain.is_some() {
+        return Ok(best_plain);
+    }
+    if !a.is_empty() {
+        let ovh_url = format!("https://api.lyrics.ovh/v1/{}/{}", pct_encode(&a), pct_encode(&t));
+        if let Ok(opt) = http_json(&ovh_url, &[], &[]) {
+            any_ok = true;
+            if let Some(raw) = opt.as_ref().and_then(|v| json_text(v, "lyrics")) {
+                // Lyrics.ovh occasionally prepends a "Paroles de la chanson ..." header line
+                let cleaned = match raw.split_once('\n') {
+                    Some((first, rest)) if first.to_ascii_lowercase().starts_with("paroles de la chanson") => {
+                        rest.trim().to_string()
+                    }
+                    _ => raw,
+                };
+                if !cleaned.trim().is_empty() {
+                    return Ok(Some(cleaned));
+                }
+            }
+        }
+    }
+
+    if any_ok {
+        Ok(None)
+    } else {
+        Err(())
+    }
 }
 
 /// для сравнения названий: только буквы и цифры, строчные

@@ -814,6 +814,10 @@ fn tr_cache_file(key: &str) -> std::path::PathBuf {
 fn tr_load_cache(key: &str) -> Option<(String, Vec<String>)> {
     let bytes = yami_px::paths::read_capped(&tr_cache_file(key), 256 << 10)?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
+    // Cache v2: tagged line alignment + full Spanglish/mixed-language coverage
+    if v["v"].as_u64() != Some(2) {
+        return None;
+    }
     let lang = v["lang"].as_str().unwrap_or("").to_string();
     let lines: Vec<String> = v["lines"]
         .as_array()?
@@ -827,7 +831,7 @@ fn tr_save_cache(key: &str, lang: &str, lines: &[String]) {
     static TIDY: std::sync::Once = std::sync::Once::new();
     let dir = yami_px::paths::cache_dir().join("yami/lyrics_en");
     TIDY.call_once(|| yami_px::paths::tidy(&dir, 365, 8 << 20));
-    let payload = serde_json::json!({ "lang": lang, "lines": lines });
+    let payload = serde_json::json!({ "v": 2, "lang": lang, "lines": lines });
     if let Ok(s) = serde_json::to_string(&payload) {
         let _ = yami_px::paths::write_atomic(&tr_cache_file(key), &s);
     }
@@ -864,6 +868,96 @@ fn translate_chunk_en(chunk: &str) -> Option<(String, String)> {
     Some((lang, joined))
 }
 
+/// Match a numeric anchor tag `[0]`, `[ 12 ]`, or full-width `【3】` at the start of `s`.
+/// Returns `(parsed_index, bytes_consumed)` if matched.
+fn match_line_tag(s: &str, max_count: usize) -> Option<(usize, usize)> {
+    let mut it = s.char_indices();
+    let (_, open) = it.next()?;
+    let close_ch = match open {
+        '[' => ']',
+        '【' => '】',
+        _ => return None,
+    };
+    let mut digits = String::new();
+    let mut saw_digit = false;
+    for (idx, ch) in it {
+        if ch.is_ascii_digit() {
+            if digits.len() >= 3 {
+                return None;
+            }
+            digits.push(ch);
+            saw_digit = true;
+        } else if ch.is_whitespace() {
+            continue;
+        } else if ch == close_ch && saw_digit {
+            let n = digits.parse::<usize>().ok()?;
+            if n < max_count {
+                return Some((n, idx + ch.len_utf8()));
+            }
+            return None;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn strip_leading_tag(s: &str, max_count: usize) -> &str {
+    let t = s.trim_start();
+    if let Some((_, len)) = match_line_tag(t, max_count) {
+        t[len..].trim()
+    } else {
+        t.trim()
+    }
+}
+
+/// Parse `[k]`-anchored translated output so merged or split lines never cause alignment drift.
+fn parse_tagged_translations(translated: &str, count: usize) -> Vec<Option<String>> {
+    let mut hits: Vec<(usize, usize, usize)> = Vec::new();
+    let mut byte_pos = 0usize;
+    while byte_pos < translated.len() {
+        let rest = &translated[byte_pos..];
+        if let Some((idx, consumed)) = match_line_tag(rest, count) {
+            hits.push((idx, byte_pos, byte_pos + consumed));
+            byte_pos += consumed;
+            continue;
+        }
+        if let Some(ch) = rest.chars().next() {
+            byte_pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    let mut out: Vec<Option<String>> = vec![None; count];
+    if hits.len() * 2 >= count.max(1) {
+        for i in 0..hits.len() {
+            let (tag_idx, _, content_start) = hits[i];
+            let content_end = if i + 1 < hits.len() { hits[i + 1].1 } else { translated.len() };
+            let piece = translated[content_start..content_end]
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let clean = piece.trim();
+            if !clean.is_empty() && out[tag_idx].is_none() {
+                out[tag_idx] = Some(clean.to_string());
+            }
+        }
+        return out;
+    }
+
+    // Fallback if translator stripped markers on an unusual script
+    for (k, line) in translated.lines().take(count).enumerate() {
+        let clean = strip_leading_tag(line, count);
+        if !clean.is_empty() {
+            out[k] = Some(clean.to_string());
+        }
+    }
+    out
+}
+
 fn ensure_lyrics_translation(key: &str, lines: &[crate::lyrics::Line]) {
     let raw_lines: Vec<String> = {
         let mut s = state().lock().unwrap();
@@ -882,9 +976,9 @@ fn ensure_lyrics_translation(key: &str, lines: &[crate::lyrics::Line]) {
 
     let key_owned = key.to_string();
     std::thread::spawn(move || {
-        // 1. Instant disk cache hit
+        // 1. Instant v2 disk cache hit
         if let Some((lang, cached_lines)) = tr_load_cache(&key_owned) {
-            if cached_lines.len() == raw_lines.len() || lang == "en" {
+            if cached_lines.len() == raw_lines.len() || (lang == "en" && cached_lines.is_empty()) {
                 let mut s = state().lock().unwrap();
                 if s.tr_key == key_owned {
                     s.tr_lang = lang;
@@ -895,7 +989,7 @@ fn ensure_lyrics_translation(key: &str, lines: &[crate::lyrics::Line]) {
             }
         }
 
-        // 2. Batch non-empty lines into ~1400-byte chunks (typically 1-2 requests per song)
+        // 2. Batch all non-empty lines into ~1250-byte `[k]`-tagged chunks (fixes Spanglish & drift)
         let mut out = vec![String::new(); raw_lines.len()];
         let mut detected_lang = String::new();
         let non_empty: Vec<(usize, &str)> = raw_lines
@@ -910,37 +1004,47 @@ fn ensure_lyrics_translation(key: &str, lines: &[crate::lyrics::Line]) {
             let start = pos;
             let mut bytes = 0usize;
             while pos < non_empty.len() {
-                let add = non_empty[pos].1.len() + 2;
-                if pos > start && bytes + add > 1350 {
+                let add = non_empty[pos].1.len() + 8;
+                if pos > start && bytes + add > 1250 {
                     break;
                 }
                 bytes += add;
                 pos += 1;
             }
             let slice = &non_empty[start..pos];
-            let chunk: String = slice.iter().map(|(_, s)| *s).collect::<Vec<_>>().join("
-");
+            let chunk: String = slice
+                .iter()
+                .enumerate()
+                .map(|(k, (_, s))| format!("[{k}] {s}"))
+                .collect::<Vec<_>>()
+                .join("\n");
             let Some((lang, translated)) = translate_chunk_en(&chunk) else {
                 break;
             };
             ok_any = true;
-            if detected_lang.is_empty() && !lang.is_empty() {
-                detected_lang = lang.clone();
+            // Record the first non-English language encountered across any verse (supports Spanglish!)
+            if !lang.is_empty() && lang != "en" && (detected_lang.is_empty() || detected_lang == "en") {
+                detected_lang = lang;
+            } else if detected_lang.is_empty() && !lang.is_empty() {
+                detected_lang = lang;
             }
-            // Skip remaining requests if the song is already English
-            if start == 0 && lang == "en" {
-                out.clear();
-                break;
-            }
-            let tr_parts: Vec<&str> = translated.lines().collect();
+
+            let parsed = parse_tagged_translations(&translated, slice.len());
             for (k, (orig_idx, orig_str)) in slice.iter().enumerate() {
-                if let Some(tr_s) = tr_parts.get(k) {
-                    let clean_tr = tr_s.trim();
+                if let Some(clean_tr) = parsed.get(k).and_then(|o| o.as_deref()) {
                     if !clean_tr.is_empty() && norm_match(clean_tr) != norm_match(orig_str) {
                         out[*orig_idx] = clean_tr.to_string();
                     }
                 }
             }
+        }
+
+        let any_changed = out.iter().any(|s| !s.is_empty());
+        if !any_changed {
+            detected_lang = "en".into();
+            out.clear();
+        } else if detected_lang.is_empty() || detected_lang == "en" {
+            detected_lang = "mix".into();
         }
 
         if ok_any {
@@ -2572,7 +2676,7 @@ fn draw_lyrics_stage(
             if is_playing || st.seek.is_some() {
                 s.lyrics_prog_smooth += (target_prog - s.lyrics_prog_smooth) * k;
             }
-            let show_tr = s.lyrics_translate && s.tr_key == ly.key && s.tr_lang != "en";
+            let show_tr = s.lyrics_translate && s.tr_key == ly.key && !s.tr_lines.is_empty();
             (
                 s.lyrics_scroll_y,
                 s.lyrics_prog_smooth,
@@ -2581,7 +2685,7 @@ fn draw_lyrics_stage(
                 if show_tr { s.tr_lines.clone() } else { Vec::new() },
             )
         } else {
-            let show_tr = s.lyrics_translate && s.tr_key == ly.key && s.tr_lang != "en";
+            let show_tr = s.lyrics_translate && s.tr_key == ly.key && !s.tr_lines.is_empty();
             (
                 s.lyrics_scroll_y,
                 1.0,
@@ -2945,7 +3049,7 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, r: R, accent: C, framed: boo
         } else {
             s.w_prog_smooth = 1.0;
         }
-        let show_tr = s.lyrics_translate && s.tr_key == ly.key && s.tr_lang != "en";
+        let show_tr = s.lyrics_translate && s.tr_key == ly.key && !s.tr_lines.is_empty();
         (
             dt,
             s.w_scroll_y,
