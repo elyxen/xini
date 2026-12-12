@@ -19,7 +19,10 @@ impl App {
 
     /// всплывашка показывает текст песни с метками времени, и трек играет
     fn lyrics_live(&self) -> bool {
-        self.st.lyrics.synced && self.st.media.playing() && matches!(crate::popups::media_view(&self.st), "lyrics" | "both") && self.st.popup_is("media")
+        let widget_on = self.st.set.widgets.iter().any(|w| w.on && w.kind == "lyrics");
+        let popup_on = (self.st.popup_is("media") || self.st.popup_is("sound"))
+            && (crate::xini_sound::lyrics_mode() || matches!(crate::popups::media_view(&self.st), "lyrics" | "both"));
+        self.st.lyrics.synced && self.st.media.playing() && (widget_on || popup_on)
     }
 
     /// батарея садится: одно уведомление на 10% и одно на 5%, пока не поставят на зарядку
@@ -46,12 +49,15 @@ impl App {
             self.shed_at = None;
             yami_px::shed_code();
         }
-        // текст песни: звучит следующая строка — перерисовать
+        // текст песни: виджет на столе или всплывашка — подтянуть текст и перерисовать на смене строки
+        if self.st.set.widgets.iter().any(|w| w.on && w.kind == "lyrics") {
+            self.lyrics_want();
+        }
         if self.lyrics_live() {
             let at = self.st.lyrics.now(self.st.media.now_pos());
             if at != self.st.lyrics.shown {
                 self.st.lyrics.shown = at;
-                self.dirty(&SKind::Popup);
+                self.dirty_where(|k| matches!(k, SKind::Popup | SKind::Widget(_)));
             }
         }
         // мигание курсора ввода — раз в полсекунды

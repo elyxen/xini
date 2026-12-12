@@ -608,6 +608,13 @@ fn sys(ui: &mut Ui, st: &State, b: R) {
 
 impl App {
     pub fn popup_key(&mut self, e: &KeyEvent) {
+        if (self.st.popup_is("media") || self.st.popup_is("sound")) && crate::xini_sound::search_mode() {
+            let mods = self.mods;
+            if crate::xini_sound::on_key(e, &mods) {
+                self.dirty(&SKind::Popup);
+                return;
+            }
+        }
         if self.st.field_focus == Some("wifi") {
             match e.keysym {
                 Keysym::Escape => {

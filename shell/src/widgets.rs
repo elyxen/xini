@@ -16,7 +16,7 @@ use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
 use smithay_client_toolkit::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer};
 use smithay_client_toolkit::shell::WaylandSurface;
 
-pub const KINDS: &[(&str, &str)] = &[("clock", "часы"), ("graph", "график"), ("net", "сеть"), ("media", "музыка"), ("cal", "календарь"), ("weather", "погода"), ("bt", "bluetooth"), ("script", "скрипт")];
+pub const KINDS: &[(&str, &str)] = &[("clock", "часы"), ("graph", "график"), ("net", "сеть"), ("media", "музыка"), ("lyrics", "lyrics"), ("cal", "календарь"), ("weather", "погода"), ("bt", "bluetooth"), ("script", "скрипт")];
 pub const SOURCES: &[(&str, &str)] = &[("cpu", "процессор"), ("ram", "память"), ("temp", "температура"), ("gpu", "видеокарта")];
 pub const STYLES: &[(&str, &str)] = &[("bars", "столбики"), ("line", "линия"), ("blocks", "клетки"), ("wave", "волна"), ("dots", "точки")];
 pub const ANIMS: &[(&str, &str)] = &[("scroll", "бегущий"), ("rise", "рост"), ("flicker", "мерцание"), ("none", "без анимации")];
@@ -47,6 +47,7 @@ pub fn size_of(w: &Widget) -> (i32, i32) {
         "clock" => ((260, 100), (360, 128), (540, 190)),
         "graph" | "net" => ((220, 96), (300, 124), (440, 180)),
         "media" => ((320, 112), (400, 136), (500, 170)),
+        "lyrics" => ((720, 220), (900, 300), (1080, 360)),
         "cal" => ((236, 220), (280, 252), (350, 316)),
         "weather" => ((230, 96), (300, 150), (390, 176)),
         "bt" => ((230, 76), (300, 120), (380, 164)),
@@ -109,7 +110,7 @@ pub fn widget_menu(w: &Widget) -> Vec<MItem> {
     items.push(MItem::sub(&crate::tf!("размер: {}", "size: {}", "tamanho: {}", crate::i18n::tr(name_of(SIZES, &w.size))), "max", pick("size", SIZES, &w.size)));
     items.push(MItem::sub(&crate::tf!("цвет: {}", "color: {}", "cor: {}", crate::i18n::tr(name_of(COLORS, &w.color))), "image", pick("color", COLORS, &w.color)));
     items.push(MItem::new("подложка", "", MAct::Widget(id, "frame", String::new())).check(w.frame));
-    if matches!(w.kind.as_str(), "graph" | "net" | "media") {
+    if matches!(w.kind.as_str(), "graph" | "net" | "media" | "lyrics") {
         items.push(MItem::new("подпись", "", MAct::Widget(id, "label", String::new())).check(w.label));
     }
     items.push(MItem::sep());
@@ -431,6 +432,11 @@ fn draw_widget(ui: &mut Ui, st: &State, w: &Widget, sw: i32, sh: i32) {
     let c = color(&t, &w.color);
     let phase = st.sys_phase();
     match w.kind.as_str() {
+        "lyrics" => {
+            panel(ui, w, r);
+            ui.zone(r, Act::WDrag(id), Cur::Default);
+            crate::xini_sound::draw_desktop_lyrics(ui, st, r.inset(if w.frame { 16 } else { 8 }), c, w.frame, w.label);
+        }
         "clock" => {
             panel(ui, w, r);
             let tm = local_now();

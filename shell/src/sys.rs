@@ -72,6 +72,8 @@ pub struct Sys {
     nv_pm: Option<String>,
     /// дискретная NVIDIA спит: датчики не спрашиваем
     pub gpu_sleep: bool,
+    /// пауза перед следующим nvidia-smi (с): даёт RTD3 время увести карту из D0 в D3cold
+    gpu_cooldown: u8,
     /// батарея ноутбука; None — батареи нет
     pub bat: Option<Bat>,
 }
@@ -181,8 +183,21 @@ pub fn drm_cards() -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// карта NVIDIA: файл её состояния питания
+/// карта NVIDIA: файл её состояния питания (стабильный PCI BDF, не зависит от перенумерации cardX)
 fn find_nv_pm() -> Option<String> {
+    if let Ok(rd) = fs::read_dir("/sys/bus/pci/devices") {
+        for e in rd.flatten() {
+            let d = e.path();
+            let vend = fs::read_to_string(d.join("vendor")).unwrap_or_default();
+            let cls = fs::read_to_string(d.join("class")).unwrap_or_default();
+            if vend.trim() == "0x10de" && cls.trim().starts_with("0x03") {
+                let p = d.join("power/runtime_status");
+                if p.exists() {
+                    return Some(p.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
     for d in drm_cards() {
         if fs::read_to_string(d.join("vendor")).unwrap_or_default().trim() == "0x10de" {
             let p = d.join("power/runtime_status");
@@ -196,7 +211,7 @@ impl Sys {
     pub fn new() -> Sys {
         let gpu_sys = find_gpu();
         let has_gpu = gpu_sys.is_some() || crate::doctor::which("nvidia-smi");
-        let mut s = Sys { temp_path: find_temp(), gpu_sys, has_gpu, nv_pm: find_nv_pm(), bat: read_bat(), online: true, ..Default::default() };
+        let mut s = Sys { temp_path: find_temp(), gpu_sys, has_gpu, nv_pm: find_nv_pm(), gpu_cooldown: 12, bat: read_bat(), online: true, ..Default::default() };
         s.sample();
         s
     }
@@ -282,33 +297,59 @@ impl Sys {
             }
             self.prev_net = Some((rx, tx, now));
         }
-        // видеокарта: nvidia-smi — процесс, поэтому раз в 3 с и только если нужно
+        // видеокарта: nvidia-smi — процесс, опрашиваем только когда dGPU реально занята,
+        // чтобы не сбрасывать таймер простоя RTD3 и давать карте спокойно уходить в D3cold
         if let Some(rx) = &self.gpu_rx {
             if let Ok((t, l)) = rx.try_recv() {
                 self.gpu_temp = t;
                 self.gpu_load = l;
+                self.gpu_rx = None;
+                // Если карта реально нагружена (игра/рендер), опрашиваем раз в 3 с;
+                // если простаивает (< 2%), держим паузу ~20 с, чтобы RTD3 успел перевести её в D3cold.
+                if l >= 0.02 {
+                    self.gpu_cooldown = 0;
+                }
             }
         }
         if let (true, Some((tp, busy))) = (self.want_gpu, &self.gpu_sys) {
             self.gpu_temp = fs::read_to_string(tp).ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0) / 1000.0;
             self.gpu_load = busy.as_ref().and_then(|b| fs::read_to_string(b).ok()).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0) / 100.0;
-        } else if self.want_gpu && self.tick % 3 == 0 {
-            // спящую дискретку (ноутбук, RTD3) не будим: nvidia-smi раз в 3 с не дал бы ей уснуть
-            self.gpu_sleep = self.nv_pm.as_ref().and_then(|p| fs::read_to_string(p).ok()).map(|v| v.trim() == "suspended").unwrap_or(false);
-        }
-        if self.gpu_sleep {
-            self.gpu_temp = 0.0;
-            self.gpu_load = 0.0;
-        } else if self.want_gpu && self.gpu_sys.is_none() && self.tick % 3 == 0 {
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.gpu_rx = Some(rx);
-            std::thread::spawn(move || {
-                if let Ok(o) = std::process::Command::new("nvidia-smi").args(["--query-gpu=temperature.gpu,utilization.gpu", "--format=csv,noheader,nounits"]).output() {
-                    let s = String::from_utf8_lossy(&o.stdout);
-                    let mut it = s.trim().split(',').map(|x| x.trim().parse::<f32>().unwrap_or(0.0));
-                    let _ = tx.send((it.next().unwrap_or(0.0), it.next().unwrap_or(0.0) / 100.0));
-                }
-            });
+        } else if self.want_gpu && self.gpu_sys.is_none() {
+            if self.nv_pm.is_none() && self.tick % 10 == 0 {
+                self.nv_pm = find_nv_pm();
+            }
+            // Чтение power/runtime_status в sysfs никогда не будит видеокарту
+            let sleeping = self
+                .nv_pm
+                .as_ref()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .map(|v| v.trim() == "suspended")
+                .unwrap_or(false);
+            self.gpu_sleep = sleeping;
+            if sleeping {
+                self.gpu_temp = 0.0;
+                self.gpu_load = 0.0;
+                self.gpu_rx = None;
+                // Заряжаем паузу на случай короткого пробуждения — не мешаем карте сразу уснуть обратно
+                self.gpu_cooldown = 10;
+            } else if self.gpu_cooldown > 0 {
+                self.gpu_cooldown -= 1;
+            } else if self.tick % 3 == 0 {
+                // По умолчанию ставим паузу 20 с: если nvidia-smi вернёт нагрузку >= 2%, пауза сбросится в 0
+                self.gpu_cooldown = 20;
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.gpu_rx = Some(rx);
+                std::thread::spawn(move || {
+                    if let Ok(o) = std::process::Command::new("nvidia-smi")
+                        .args(["--query-gpu=temperature.gpu,utilization.gpu", "--format=csv,noheader,nounits"])
+                        .output()
+                    {
+                        let s = String::from_utf8_lossy(&o.stdout);
+                        let mut it = s.trim().split(',').map(|x| x.trim().parse::<f32>().unwrap_or(0.0));
+                        let _ = tx.send((it.next().unwrap_or(0.0), it.next().unwrap_or(0.0) / 100.0));
+                    }
+                });
+            }
         }
         // батарея меняется медленно: раз в 5 с (и сразу, если её вставили/вынули — тоже за 5 с)
         if self.tick % 5 == 0 {

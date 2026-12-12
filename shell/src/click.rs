@@ -126,7 +126,12 @@ impl App {
                 }
                 ("sys", RMB) => self.open_sysmon(),
                 ("profile", RMB) => self.prof_step(1),
-                _ => self.open_popup(k, &out, (ax, ay - zone.h / 2)),
+                _ => {
+                    self.open_popup(k, &out, (ax, ay - zone.h / 2));
+                    if matches!(k, "media" | "sound") {
+                        self.lyrics_want();
+                    }
+                }
             },
             // ── лаунчер и питание ───────────────────────────────────────────
             Act::LRun(i) => {
@@ -178,10 +183,18 @@ impl App {
             Act::MediaPlayer => self.media_step(if button == RMB { -1 } else { 1 }),
             Act::MediaView => self.media_view_next(),
             Act::XiniPlayer(inst) => {
-                self.st.media_pick = inst;
-                self.media_pick_sync();
+                if button == RMB {
+                    crate::xini_sound::toggle_quit_target(&inst);
+                } else {
+                    crate::xini_sound::clear_quit_target();
+                    self.st.media_pick = inst;
+                    self.media_pick_sync();
+                }
             }
-            Act::XiniQuit(inst) => crate::media::quit(&inst),
+            Act::XiniQuit(inst) => {
+                crate::xini_sound::clear_quit_target();
+                crate::media::quit(&inst);
+            }
             Act::XiniShuffle => {
                 crate::xini_sound::toggle_shuffle();
                 crate::media::shuffle_toggle(&self.st.media.inst);
@@ -192,6 +205,34 @@ impl App {
             }
             Act::XiniPanel(p) => crate::xini_sound::toggle_panel(p),
             Act::XiniVizMode(m) => crate::xini_sound::set_viz_mode(m),
+            Act::XiniLyrics => {
+                crate::xini_sound::toggle_lyrics_mode();
+                self.lyrics_want();
+            }
+            Act::XiniSearch => crate::xini_sound::toggle_search_mode(),
+            Act::XiniSearchField | Act::XiniSearchScroll => {}
+            Act::XiniSearchGo => crate::xini_sound::trigger_search_now(),
+            Act::XiniSearchClear => crate::xini_sound::clear_search(),
+            Act::XiniSearchPlay(i) => {
+                if button == RMB {
+                    crate::xini_sound::queue_result(i);
+                } else {
+                    crate::xini_sound::play_result(i);
+                }
+            }
+            Act::XiniSearchQueue(i) => crate::xini_sound::queue_result(i),
+            Act::XiniLyricsSeek(idx) => {
+                if let Some(line) = self.st.lyrics.lines.get(idx) {
+                    if line.at >= 0.0 {
+                        let t = line.at.max(0.0);
+                        self.st.media.pos = t;
+                        self.st.media.at = std::time::Instant::now();
+                        crate::media::seek(&self.st.media.inst, t);
+                        crate::xini_sound::on_lyrics_seek(idx, t);
+                    }
+                }
+            }
+            Act::XiniLyricsTranslate => crate::xini_sound::toggle_lyrics_translate(),
             Act::XiniStreamStep(idx, d) => {
                 if let Some(s) = self.st.audio.streams.iter().find(|s| s.idx == idx) {
                     audio::set_stream(idx, (s.vol + d as f64 / 100.0).clamp(0.0, 1.5));
@@ -319,6 +360,10 @@ impl App {
         let up = d < 0;
         match a {
             Act::Popup("sound" | "media") | Act::VolSlider | Act::VolMute => audio::step_volume(if up { 1 } else { -1 }),
+            Act::XiniSearchScroll | Act::XiniSearchPlay(_) | Act::XiniSearchQueue(_) => {
+                crate::xini_sound::search_wheel(d);
+                self.dirty(&SKind::Popup);
+            }
             Act::WallPick(_) | Act::WallsScroll => self.walls_scroll(if up { -1 } else { 1 }),
             // ползунки панели управления: шаг 5 %
             Act::CtlVol => audio::step_volume(if up { 1 } else { -1 }),

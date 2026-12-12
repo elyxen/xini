@@ -1,15 +1,42 @@
-// Monochrome Zenith-style Sound & Media menu + 1:1 Analytical SDF Clock & Profile Rail
+// Monochrome Zenith-style Media Player + 1:1 Analytical SDF Clock & Profile Rail
+// + Full-Width Synced Glowing Lyrics Mode + Compact Scrollable Sonora Search Mode
 // rendered directly in yami-px (wl_shm) at native monitor refresh rate while open.
 
 use crate::app::State;
 use crate::audio;
 use crate::font::{self, PX};
 use crate::gfx::{BoxStyle, C, Img, R};
-use crate::ui::{Act, Cur, Ui};
+use crate::ui::{Act, Cur, Field, Ui};
+use serde_json::Value;
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Player,
+    Lyrics,
+    Search,
+}
+
+#[derive(Clone, Debug)]
+struct SearchTrack {
+    title: String,
+    artist: String,
+    album: String,
+    duration: String,
+    /// URI / URL / ID returned by `sonora search --json` (if any)
+    play_ref: Option<String>,
+    /// Cover/thumbnail URL from Sonora JSON (falls back to online cover lookup if absent)
+    art_url: Option<String>,
+    /// Fallback query for `sonora play -s`
+    search_query: String,
+    kind: String,
+}
+
 struct UiState {
+    mode: ViewMode,
     /// 0 = visualizer, 1 = devices, 2 = app mixer
     panel: u8,
     /// 0 = Blocks, 1 = Wave, 2 = Mirror, 3 = Bars
@@ -22,16 +49,58 @@ struct UiState {
     shuffle: bool,
     /// 0 = None, 1 = Playlist, 2 = Track
     loop_idx: u8,
+    /// Player instance revealed for closing via right-click (shows small red X button)
+    quit_target: Option<String>,
     last_frame: Instant,
     /// Cached analytical SDF clock dial image + timestamp
     dial_img: Option<Img>,
     dial_at: Instant,
+    /// Smooth lyrics scroll + progressive line-glow tracking
+    lyrics_scroll_y: f32,
+    lyrics_track_key: String,
+    lyrics_last_idx: Option<usize>,
+    lyrics_line_start: f64,
+    lyrics_line_dur: f64,
+    lyrics_prog_smooth: f32,
+    /// Auto-translate non-English lyrics to English (cached per song)
+    lyrics_translate: bool,
+    tr_key: String,
+    tr_lang: String,
+    tr_loading: bool,
+    tr_lines: Vec<String>,
+    /// Independent animation state for the 900x300 Live Lyrics Desktop Widget
+    w_last_frame: Instant,
+    w_track_key: String,
+    w_scroll_y: f32,
+    w_last_idx: Option<usize>,
+    w_line_start: f64,
+    w_line_dur: f64,
+    w_prog_smooth: f32,
+    /// Cached blurred ambient backdrop generated once per track from album art
+    ambient_art_url: String,
+    ambient_bg: Option<Img>,
+    /// Sonora Search Mode state
+    search_field: Field,
+    search_last_query: String,
+    search_dirty_at: Option<Instant>,
+    search_seq: u64,
+    search_loading: bool,
+    search_results: Vec<SearchTrack>,
+    search_status: String,
+    search_sel: usize,
+    search_scroll: f32,
+    search_scroll_target: f32,
+    search_playing_idx: Option<usize>,
+    search_toast: Option<(String, Instant)>,
+    /// Cached 46x46 album cover thumbnails for Search Music rows (key -> None while fetching, Some(Img) when ready)
+    search_thumbs: std::collections::HashMap<String, Option<Img>>,
 }
 
 impl Default for UiState {
     fn default() -> Self {
         let now = Instant::now();
         Self {
+            mode: ViewMode::Player,
             panel: 0,
             viz_mode: 0,
             smooth_bars: [0.0; audio::BANDS],
@@ -39,9 +108,43 @@ impl Default for UiState {
             play_p: 0.0,
             shuffle: false,
             loop_idx: 0,
+            quit_target: None,
             last_frame: now,
             dial_img: None,
             dial_at: now,
+            lyrics_scroll_y: 0.0,
+            lyrics_track_key: String::new(),
+            lyrics_last_idx: None,
+            lyrics_line_start: 0.0,
+            lyrics_line_dur: 3.5,
+            lyrics_prog_smooth: 0.0,
+            lyrics_translate: true,
+            tr_key: String::new(),
+            tr_lang: String::new(),
+            tr_loading: false,
+            tr_lines: Vec::new(),
+            w_last_frame: now,
+            w_track_key: String::new(),
+            w_scroll_y: 0.0,
+            w_last_idx: None,
+            w_line_start: 0.0,
+            w_line_dur: 3.5,
+            w_prog_smooth: 0.0,
+            ambient_art_url: String::new(),
+            ambient_bg: None,
+            search_field: Field::default(),
+            search_last_query: String::new(),
+            search_dirty_at: None,
+            search_seq: 0,
+            search_loading: false,
+            search_results: Vec::new(),
+            search_status: String::new(),
+            search_sel: 0,
+            search_scroll: 0.0,
+            search_scroll_target: 0.0,
+            search_playing_idx: None,
+            search_toast: None,
+            search_thumbs: std::collections::HashMap::new(),
         }
     }
 }
@@ -108,7 +211,7 @@ fn load_diamond_avatar() -> Option<Img> {
         side,
     )
     .to_image();
-    let sz = 84u32;
+    let sz = 88u32;
     let mut art = image::imageops::resize(&cropped, sz, sz, image::imageops::FilterType::Triangle);
     let c = (sz as f32 - 1.0) * 0.5;
     let rad = c - 1.5;
@@ -125,9 +228,1179 @@ fn load_diamond_avatar() -> Option<Img> {
     Some(crate::icons::from_rgba(&art))
 }
 
+/// Build a tiny pre-blurred ambient backdrop once per album cover (near-zero CPU at 60fps).
+fn build_ambient_bg(src: &Img) -> Option<Img> {
+    if src.w <= 0 || src.h <= 0 || src.px.is_empty() {
+        return None;
+    }
+    let (bw, bh) = (44usize, 24usize);
+    let mut r = vec![0.0f32; bw * bh];
+    let mut g = vec![0.0f32; bw * bh];
+    let mut b = vec![0.0f32; bw * bh];
+
+    for y in 0..bh {
+        let sy = ((y as f32 + 0.5) / bh as f32 * src.h as f32) as i32;
+        let sy = sy.clamp(0, src.h - 1);
+        for x in 0..bw {
+            let sx = ((x as f32 + 0.5) / bw as f32 * src.w as f32) as i32;
+            let sx = sx.clamp(0, src.w - 1);
+            let p = src.px[(sy * src.w + sx) as usize];
+            let i = y * bw + x;
+            r[i] = ((p >> 16) & 255) as f32;
+            g[i] = ((p >> 8) & 255) as f32;
+            b[i] = (p & 255) as f32;
+        }
+    }
+
+    let mut tmp = vec![0.0f32; bw * bh];
+    for chan in [&mut r, &mut g, &mut b] {
+        for _ in 0..3 {
+            for y in 0..bh {
+                for x in 0..bw {
+                    let mut sum = 0.0;
+                    let mut cnt = 0.0;
+                    let x0 = x.saturating_sub(3);
+                    let x1 = (x + 3).min(bw - 1);
+                    for k in x0..=x1 {
+                        sum += chan[y * bw + k];
+                        cnt += 1.0;
+                    }
+                    tmp[y * bw + x] = sum / cnt;
+                }
+            }
+            for y in 0..bh {
+                for x in 0..bw {
+                    let mut sum = 0.0;
+                    let mut cnt = 0.0;
+                    let y0 = y.saturating_sub(2);
+                    let y1 = (y + 2).min(bh - 1);
+                    for k in y0..=y1 {
+                        sum += tmp[k * bw + x];
+                        cnt += 1.0;
+                    }
+                    chan[y * bw + x] = sum / cnt;
+                }
+            }
+        }
+    }
+
+    let mut out = vec![0u8; bw * bh * 4];
+    for y in 0..bh {
+        let ny = (y as f32 / (bh - 1) as f32) * 2.0 - 1.0;
+        for x in 0..bw {
+            let nx = (x as f32 / (bw - 1) as f32) * 2.0 - 1.0;
+            let vig = (1.0 - 0.38 * (nx * nx * 0.55 + ny * ny * 0.45)).clamp(0.42, 1.0);
+            let side_dim = if nx > 0.0 { 0.80 } else { 0.94 };
+            let gain = 0.46 * vig * side_dim;
+            let i = y * bw + x;
+            let o = i * 4;
+            out[o] = (r[i] * gain).round().clamp(0.0, 255.0) as u8;
+            out[o + 1] = (g[i] * gain).round().clamp(0.0, 255.0) as u8;
+            out[o + 2] = (b[i] * gain).round().clamp(0.0, 255.0) as u8;
+            out[o + 3] = 255;
+        }
+    }
+    let rgba = image::RgbaImage::from_raw(bw as u32, bh as u32, out)?;
+    Some(crate::icons::from_rgba(&rgba))
+}
+
+// ── Sonora CLI Discovery, Search Parser & Direct Playback ───────────────────
+
+#[derive(Clone)]
+enum SonoraBin {
+    Direct(String),
+    Flatpak(String),
+}
+
+fn find_sonora() -> Option<SonoraBin> {
+    if crate::doctor::which("sonora") {
+        return Some(SonoraBin::Direct("sonora".into()));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let paths = [
+            format!("{home}/.local/bin/sonora"),
+            format!("{home}/.cargo/bin/sonora"),
+            "/usr/bin/sonora".into(),
+            "/usr/local/bin/sonora".into(),
+            format!("{home}/.local/share/flatpak/exports/bin/org.sonorahq.Sonora"),
+            "/var/lib/flatpak/exports/bin/org.sonorahq.Sonora".into(),
+        ];
+        for p in paths {
+            if std::path::Path::new(&p).is_file() {
+                return Some(SonoraBin::Direct(p));
+            }
+        }
+    }
+    // Check running sonora process executable (catches AppImage / extracted installs)
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let name = e.file_name();
+            if !name.to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let p = e.path();
+            let comm = std::fs::read_to_string(p.join("comm")).unwrap_or_default();
+            if comm.trim().eq_ignore_ascii_case("sonora") {
+                if let Ok(exe) = std::fs::read_link(p.join("exe")) {
+                    let s = exe.to_string_lossy().to_string();
+                    if !s.is_empty() && !s.contains(" (deleted)") {
+                        return Some(SonoraBin::Direct(s));
+                    }
+                }
+            }
+        }
+    }
+    // Check Flatpak installation
+    if crate::doctor::which("flatpak") {
+        if let Ok(o) = Command::new("flatpak")
+            .args(["list", "--app", "--columns=application"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                let id = line.trim();
+                if id.to_ascii_lowercase().contains("sonora") {
+                    return Some(SonoraBin::Flatpak(id.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sonora_command(bin: &SonoraBin) -> Command {
+    match bin {
+        SonoraBin::Direct(path) => Command::new(path),
+        SonoraBin::Flatpak(app_id) => {
+            let mut c = Command::new("flatpak");
+            c.args(["run", app_id]);
+            c
+        }
+    }
+}
+
+fn fmt_dur_val(v: &Value) -> String {
+    if let Some(s) = v.as_str() {
+        let s = s.trim();
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    if let Some(n) = v.as_f64() {
+        let secs = if n > 10_000.0 { (n / 1000.0).round() as u64 } else { n.round() as u64 };
+        if secs > 0 {
+            return format!("{}:{:02}", secs / 60, secs % 60);
+        }
+    }
+    String::new()
+}
+
+fn str_field(obj: &Value, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(s) = obj.get(*k).and_then(|v| v.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_artist(obj: &Value) -> String {
+    let direct = str_field(obj, &["artist", "artist_name", "artistName", "author", "subtitle", "channel"]);
+    if !direct.is_empty() {
+        return direct;
+    }
+    if let Some(a) = obj.get("artist").and_then(|v| v.as_object()) {
+        if let Some(n) = a.get("name").or_else(|| a.get("title")).and_then(|v| v.as_str()) {
+            if !n.trim().is_empty() {
+                return n.trim().to_string();
+            }
+        }
+    }
+    if let Some(arr) = obj.get("artists").and_then(|v| v.as_array()) {
+        let names: Vec<String> = arr
+            .iter()
+            .filter_map(|it| {
+                it.as_str()
+                    .map(|s| s.trim().to_string())
+                    .or_else(|| {
+                        it.get("name")
+                            .or_else(|| it.get("title"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                    })
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !names.is_empty() {
+            return names.join(", ");
+        }
+    }
+    String::new()
+}
+
+fn extract_album(obj: &Value) -> String {
+    let direct = str_field(obj, &["album", "album_title", "albumTitle", "album_name"]);
+    if !direct.is_empty() {
+        return direct;
+    }
+    if let Some(a) = obj.get("album").and_then(|v| v.as_object()) {
+        if let Some(n) = a.get("title").or_else(|| a.get("name")).and_then(|v| v.as_str()) {
+            if !n.trim().is_empty() {
+                return n.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn is_yt_id(s: &str) -> bool {
+    s.len() == 11 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn extract_yt_id_from_str(s: &str) -> Option<String> {
+    let t = s.trim();
+    if let Some(pos) = t.find("v=") {
+        let cand: String = t[pos + 2..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+        if is_yt_id(&cand) {
+            return Some(cand);
+        }
+    }
+    if let Some(pos) = t.find("youtu.be/") {
+        let cand: String = t[pos + 9..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+        if is_yt_id(&cand) {
+            return Some(cand);
+        }
+    }
+    for pref in ["yt:", "youtube:", "ytm:", "ytmusic:"] {
+        if let Some(rest) = t.strip_prefix(pref) {
+            let cand: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+            if is_yt_id(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn extract_art_url(obj: &Value, item: &Value) -> Option<String> {
+    let pick_str = |v: &Value| -> Option<String> {
+        v.as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://") || s.starts_with("file://") || s.starts_with('/'))
+    };
+    let keys = [
+        "cover", "cover_url", "coverUrl", "cover_art", "coverArt",
+        "artwork", "artwork_url", "artworkUrl", "album_art", "albumArt",
+        "thumbnail", "thumbnail_url", "thumbnailUrl", "thumb", "thumb_url",
+        "image", "image_url", "imageUrl", "art", "art_url", "artUrl", "picture",
+    ];
+    for src in [obj, item] {
+        for k in keys {
+            if let Some(v) = src.get(k) {
+                if let Some(u) = pick_str(v).or_else(|| v.get("url").or_else(|| v.get("src")).and_then(pick_str)) {
+                    return Some(u);
+                }
+            }
+        }
+        if let Some(alb) = src.get("album").and_then(|v| v.as_object()) {
+            for k in keys {
+                if let Some(v) = alb.get(k) {
+                    if let Some(u) = pick_str(v).or_else(|| v.get("url").or_else(|| v.get("src")).and_then(pick_str)) {
+                        return Some(u);
+                    }
+                }
+            }
+            for ak in ["thumbnails", "images", "covers"] {
+                if let Some(arr) = alb.get(ak).and_then(|v| v.as_array()) {
+                    for entry in arr.iter().rev() {
+                        if let Some(u) = pick_str(entry).or_else(|| entry.get("url").or_else(|| entry.get("src")).and_then(pick_str)) {
+                            return Some(u);
+                        }
+                    }
+                }
+            }
+        }
+        for ak in ["thumbnails", "images", "covers"] {
+            if let Some(arr) = src.get(ak).and_then(|v| v.as_array()) {
+                for entry in arr.iter().rev() {
+                    if let Some(u) = pick_str(entry).or_else(|| entry.get("url").or_else(|| entry.get("src")).and_then(pick_str)) {
+                        return Some(u);
+                    }
+                }
+            }
+        }
+    }
+    // Derive exact unique YouTube Music thumbnail directly from videoId / watch URL when present
+    for src in [obj, item] {
+        for k in ["videoId", "video_id", "youtube_id", "yt_id"] {
+            if let Some(id) = src.get(k).and_then(|v| v.as_str()).map(str::trim) {
+                if is_yt_id(id) {
+                    return Some(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"));
+                }
+            }
+        }
+        for k in ["url", "uri", "permalink", "link", "track_uri", "id"] {
+            if let Some(s) = src.get(k).and_then(|v| v.as_str()) {
+                if let Some(vid) = extract_yt_id_from_str(s) {
+                    return Some(format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"));
+                }
+            }
+        }
+        // Bare 11-char non-numeric YouTube ID in `id` / `track_id` (even without provider field)
+        for k in ["id", "track_id", "trackId", "song_id", "songId"] {
+            if let Some(id) = src.get(k).and_then(|v| v.as_str()).map(str::trim) {
+                if is_yt_id(id) && !id.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"));
+                }
+            }
+        }
+        // Recursive scan for any nested image URL Sonora might store under another key
+        if let Some(u) = find_nested_image_url(src, 0) {
+            return Some(u);
+        }
+    }
+    None
+}
+
+fn looks_like_image_url(u: &str) -> bool {
+    let lo = u.to_ascii_lowercase();
+    if !(lo.starts_with("https://") || lo.starts_with("http://") || lo.starts_with("file://")) {
+        return false;
+    }
+    if lo.contains("youtube.com/watch") || lo.contains("music.youtube.com/watch") || lo.contains("open.spotify.com/track") {
+        return false;
+    }
+    lo.contains("ytimg.com")
+        || lo.contains("googleusercontent.com")
+        || lo.contains("ggpht.com")
+        || lo.contains("scdn.co")
+        || lo.contains("mzstatic.com")
+        || lo.contains("tidal.com")
+        || lo.contains("dzcdn.net")
+        || lo.contains("sndcdn.com")
+        || lo.contains("cover")
+        || lo.contains("thumb")
+        || lo.contains("artwork")
+        || lo.ends_with(".jpg")
+        || lo.ends_with(".jpeg")
+        || lo.ends_with(".png")
+        || lo.ends_with(".webp")
+}
+
+fn find_nested_image_url(v: &Value, depth: u8) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            looks_like_image_url(t).then(|| t.to_string())
+        }
+        Value::Array(arr) => arr.iter().rev().find_map(|x| find_nested_image_url(x, depth + 1)),
+        Value::Object(map) => {
+            for (k, val) in map {
+                let kl = k.to_ascii_lowercase();
+                if kl.contains("thumb") || kl.contains("cover") || kl.contains("art") || kl.contains("img") || kl.contains("image") || kl.contains("pic") {
+                    if let Some(u) = find_nested_image_url(val, depth + 1) {
+                        return Some(u);
+                    }
+                }
+            }
+            for val in map.values() {
+                if let Some(u) = find_nested_image_url(val, depth + 1) {
+                    return Some(u);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn norm_match(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn decode_thumb_bytes(bytes: &[u8]) -> Option<Img> {
+    let dec = crate::icons::decode(bytes, crate::icons::MAX_DECODE)?;
+    let rgba = dec.to_rgba8();
+    let side = rgba.width().min(rgba.height()).max(1);
+    let cropped = image::imageops::crop_imm(
+        &rgba,
+        (rgba.width() - side) / 2,
+        (rgba.height() - side) / 2,
+        side,
+        side,
+    )
+    .to_image();
+    let art = image::imageops::resize(&cropped, 48, 48, image::imageops::FilterType::Triangle);
+    Some(crate::icons::from_rgba(&art))
+}
+
+fn fetch_thumb_url(url: &str) -> Option<Vec<u8>> {
+    if url.starts_with("file://") || url.starts_with('/') {
+        let p = crate::icons::uri_path(url).unwrap_or_else(|| std::path::PathBuf::from(url));
+        return yami_px::paths::read_capped(&p, crate::icons::MAX_FILE);
+    }
+    if url.starts_with("https://") || url.starts_with("http://") {
+        let max = crate::icons::MAX_FILE.to_string();
+        return Command::new("curl")
+            .args([
+                "-q", "-sfL", "--max-time", "6", "--max-redirs", "3",
+                "--proto", "=http,https", "--proto-redir", "=https",
+                "--max-filesize", &max, "--", url,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+            .filter(|d| !d.is_empty() && d.len() as u64 <= crate::icons::MAX_FILE);
+    }
+    None
+}
+
+fn ensure_search_thumb(
+    key: String,
+    art_url: Option<String>,
+    title: String,
+    artist: String,
+    album: String,
+) -> Option<Img> {
+    let need_fetch = {
+        let mut s = state().lock().unwrap();
+        if let Some(cached) = s.search_thumbs.get(&key) {
+            return cached.clone();
+        }
+        if s.search_thumbs.len() >= 96 {
+            s.search_thumbs.clear();
+        }
+        s.search_thumbs.insert(key.clone(), None);
+        true
+    };
+    if need_fetch {
+        std::thread::spawn(move || {
+            let mut img = art_url
+                .as_deref()
+                .and_then(fetch_thumb_url)
+                .and_then(|b| decode_thumb_bytes(&b));
+            // Fallback: scored multi-result iTunes lookup so every track gets its own matching cover
+            if img.is_none() && !title.trim().is_empty() {
+                let term = if !album.is_empty() && !artist.is_empty() {
+                    format!("{title} {artist} {album}")
+                } else if !artist.is_empty() {
+                    format!("{title} {artist}")
+                } else {
+                    title.clone()
+                };
+                if let Ok(o) = crate::proc::curl_get(
+                    6,
+                    384_000,
+                    "https://itunes.apple.com/search",
+                    &[
+                        ("media", "music".into()),
+                        ("entity", "song".into()),
+                        ("limit", "8".into()),
+                        ("term", term),
+                    ],
+                )
+                .stderr(Stdio::null())
+                .output()
+                {
+                    if o.status.success() {
+                        if let Ok(v) = serde_json::from_slice::<Value>(&o.stdout) {
+                            if let Some(arr) = v["results"].as_array() {
+                                let nt = norm_match(&title);
+                                let na = norm_match(&artist);
+                                let nalb = norm_match(&album);
+                                let best = arr
+                                    .iter()
+                                    .filter_map(|x| {
+                                        let u = x["artworkUrl100"].as_str().or(x["artworkUrl60"].as_str())?;
+                                        let xt = norm_match(x["trackName"].as_str().unwrap_or(""));
+                                        let xa = norm_match(x["artistName"].as_str().unwrap_or(""));
+                                        let xalb = norm_match(x["collectionName"].as_str().unwrap_or(""));
+                                        let mut score = 0i32;
+                                        if xt == nt {
+                                            score += 12;
+                                        } else if !nt.is_empty() && (xt.contains(&nt) || nt.contains(&xt)) {
+                                            score += 6;
+                                        }
+                                        if !na.is_empty() {
+                                            if xa == na {
+                                                score += 10;
+                                            } else if xa.contains(&na) || na.contains(&xa) {
+                                                score += 5;
+                                            }
+                                        }
+                                        if !nalb.is_empty() {
+                                            if xalb == nalb {
+                                                score += 8;
+                                            } else if xalb.contains(&nalb) || nalb.contains(&xalb) {
+                                                score += 4;
+                                            }
+                                        }
+                                        Some((score, u))
+                                    })
+                                    .filter(|(sc, _)| {
+                                        // Prevent unrelated remixes/covers from all stealing the #1 studio hit art
+                                        let min_score = if !na.is_empty() { 12 } else { 8 };
+                                        *sc >= min_score
+                                    })
+                                    .max_by_key(|(sc, _)| *sc)
+                                    .map(|(_, u)| u);
+                                if let Some(u) = best {
+                                    img = fetch_thumb_url(u).and_then(|b| decode_thumb_bytes(&b));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(decoded) = img {
+                let mut s = state().lock().unwrap();
+                s.search_thumbs.insert(key, Some(decoded));
+            }
+        });
+    }
+    None
+}
+
+// ── Batched English Auto-Translation for Synced Lyrics (Cached on Disk) ─────
+
+fn tr_cache_file(key: &str) -> std::path::PathBuf {
+    let h = yami_px::fnv(yami_px::FNV0, key.as_bytes());
+    yami_px::paths::cache_dir().join("yami/lyrics_en").join(format!("{h:016x}.json"))
+}
+
+fn tr_load_cache(key: &str) -> Option<(String, Vec<String>)> {
+    let bytes = yami_px::paths::read_capped(&tr_cache_file(key), 256 << 10)?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    let lang = v["lang"].as_str().unwrap_or("").to_string();
+    let lines: Vec<String> = v["lines"]
+        .as_array()?
+        .iter()
+        .map(|x| x.as_str().unwrap_or("").to_string())
+        .collect();
+    Some((lang, lines))
+}
+
+fn tr_save_cache(key: &str, lang: &str, lines: &[String]) {
+    static TIDY: std::sync::Once = std::sync::Once::new();
+    let dir = yami_px::paths::cache_dir().join("yami/lyrics_en");
+    TIDY.call_once(|| yami_px::paths::tidy(&dir, 365, 8 << 20));
+    let payload = serde_json::json!({ "lang": lang, "lines": lines });
+    if let Ok(s) = serde_json::to_string(&payload) {
+        let _ = yami_px::paths::write_atomic(&tr_cache_file(key), &s);
+    }
+}
+
+fn translate_chunk_en(chunk: &str) -> Option<(String, String)> {
+    let o = crate::proc::curl_get(
+        8,
+        512_000,
+        "https://translate.googleapis.com/translate_a/single",
+        &[
+            ("client", "gtx".into()),
+            ("sl", "auto".into()),
+            ("tl", "en".into()),
+            ("dt", "t".into()),
+            ("q", chunk.to_string()),
+        ],
+    )
+    .stderr(Stdio::null())
+    .output()
+    .ok()?;
+    if !o.status.success() {
+        return None;
+    }
+    let val: Value = serde_json::from_slice(&o.stdout).ok()?;
+    let lang = val.get(2).and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+    let segs = val.get(0)?.as_array()?;
+    let mut joined = String::new();
+    for seg in segs {
+        if let Some(part) = seg.get(0).and_then(|v| v.as_str()) {
+            joined.push_str(part);
+        }
+    }
+    Some((lang, joined))
+}
+
+fn ensure_lyrics_translation(key: &str, lines: &[crate::lyrics::Line]) {
+    let raw_lines: Vec<String> = {
+        let mut s = state().lock().unwrap();
+        if !s.lyrics_translate || key.is_empty() || lines.is_empty() {
+            return;
+        }
+        if s.tr_key == key {
+            return;
+        }
+        s.tr_key = key.to_string();
+        s.tr_lang.clear();
+        s.tr_lines.clear();
+        s.tr_loading = true;
+        lines.iter().map(|l| l.text.trim().to_string()).collect()
+    };
+
+    let key_owned = key.to_string();
+    std::thread::spawn(move || {
+        // 1. Instant disk cache hit
+        if let Some((lang, cached_lines)) = tr_load_cache(&key_owned) {
+            if cached_lines.len() == raw_lines.len() || lang == "en" {
+                let mut s = state().lock().unwrap();
+                if s.tr_key == key_owned {
+                    s.tr_lang = lang;
+                    s.tr_lines = cached_lines;
+                    s.tr_loading = false;
+                }
+                return;
+            }
+        }
+
+        // 2. Batch non-empty lines into ~1400-byte chunks (typically 1-2 requests per song)
+        let mut out = vec![String::new(); raw_lines.len()];
+        let mut detected_lang = String::new();
+        let non_empty: Vec<(usize, &str)> = raw_lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (!s.is_empty()).then_some((i, s.as_str())))
+            .collect();
+
+        let mut pos = 0usize;
+        let mut ok_any = false;
+        while pos < non_empty.len() {
+            let start = pos;
+            let mut bytes = 0usize;
+            while pos < non_empty.len() {
+                let add = non_empty[pos].1.len() + 2;
+                if pos > start && bytes + add > 1350 {
+                    break;
+                }
+                bytes += add;
+                pos += 1;
+            }
+            let slice = &non_empty[start..pos];
+            let chunk: String = slice.iter().map(|(_, s)| *s).collect::<Vec<_>>().join("
+");
+            let Some((lang, translated)) = translate_chunk_en(&chunk) else {
+                break;
+            };
+            ok_any = true;
+            if detected_lang.is_empty() && !lang.is_empty() {
+                detected_lang = lang.clone();
+            }
+            // Skip remaining requests if the song is already English
+            if start == 0 && lang == "en" {
+                out.clear();
+                break;
+            }
+            let tr_parts: Vec<&str> = translated.lines().collect();
+            for (k, (orig_idx, orig_str)) in slice.iter().enumerate() {
+                if let Some(tr_s) = tr_parts.get(k) {
+                    let clean_tr = tr_s.trim();
+                    if !clean_tr.is_empty() && norm_match(clean_tr) != norm_match(orig_str) {
+                        out[*orig_idx] = clean_tr.to_string();
+                    }
+                }
+            }
+        }
+
+        if ok_any {
+            tr_save_cache(&key_owned, &detected_lang, &out);
+        }
+        let mut s = state().lock().unwrap();
+        if s.tr_key == key_owned {
+            s.tr_lang = detected_lang;
+            s.tr_lines = out;
+            s.tr_loading = false;
+        }
+    });
+}
+
+fn parse_track_obj(item: &Value) -> Option<SearchTrack> {
+    let obj = item.get("track").filter(|v| v.is_object()).unwrap_or(item);
+    let title = str_field(obj, &["title", "name", "track_title", "label"]);
+    if title.is_empty() {
+        return None;
+    }
+    let artist = extract_artist(obj);
+    let album = extract_album(obj);
+    let duration = ["duration", "duration_ms", "duration_secs", "duration_seconds", "length", "length_ms"]
+        .iter()
+        .find_map(|k| obj.get(*k).map(fmt_dur_val).filter(|s| !s.is_empty()))
+        .unwrap_or_default();
+    let play_ref = ["uri", "url", "permalink", "link", "track_uri", "id"]
+        .iter()
+        .find_map(|k| {
+            obj.get(*k)
+                .or_else(|| item.get(*k))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let kind = str_field(obj, &["kind", "type", "item_type", "category"])
+        .or_else(|| str_field(item, &["kind", "type"]))
+        .to_ascii_lowercase();
+    let art_url = extract_art_url(obj, item);
+    let search_query = if artist.is_empty() {
+        title.clone()
+    } else {
+        format!("{title} {artist}")
+    };
+    Some(SearchTrack {
+        title,
+        artist,
+        album,
+        duration,
+        play_ref,
+        art_url,
+        search_query,
+        kind,
+    })
+}
+
+trait StrOrElse {
+    fn or_else<F: FnOnce() -> String>(self, f: F) -> String;
+}
+impl StrOrElse for String {
+    fn or_else<F: FnOnce() -> String>(self, f: F) -> String {
+        if self.is_empty() { f() } else { self }
+    }
+}
+
+fn parse_sonora_search_output(raw: &str) -> Vec<SearchTrack> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return vec![];
+    }
+
+    // 1. Try JSON output from `sonora search <query> --json`
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let mut out = Vec::new();
+        let mut push_arr = |arr: &[Value], out: &mut Vec<SearchTrack>| {
+            for item in arr {
+                if let Some(t) = parse_track_obj(item) {
+                    out.push(t);
+                }
+            }
+        };
+        if let Some(arr) = val.as_array() {
+            push_arr(arr, &mut out);
+        } else if let Some(map) = val.as_object() {
+            for key in ["tracks", "songs", "results", "items", "data", "top_results"] {
+                if let Some(arr) = map.get(key).and_then(|v| v.as_array()) {
+                    push_arr(arr, &mut out);
+                }
+            }
+            if out.is_empty() {
+                for v in map.values() {
+                    if let Some(arr) = v.as_array() {
+                        push_arr(arr, &mut out);
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            // Put tracks/songs ahead of albums/playlists if Sonora returned mixed types
+            out.sort_by_key(|t| {
+                if t.kind.is_empty() || t.kind.contains("track") || t.kind.contains("song") {
+                    0u8
+                } else {
+                    1u8
+                }
+            });
+            // If 3+ tracks with different titles/albums share one identical URL (e.g. a shared
+            // artist/playlist placeholder), clear it so each row resolves its own unique cover.
+            let mut url_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            for t in &out {
+                if let Some(u) = &t.art_url {
+                    *url_counts.entry(u.clone()).or_insert(0) += 1;
+                }
+            }
+            for t in &mut out {
+                if let Some(u) = &t.art_url {
+                    if url_counts.get(u).copied().unwrap_or(0) >= 3 {
+                        t.art_url = None;
+                    }
+                }
+            }
+            return out;
+        }
+    }
+
+    // 2. Fallback: NDJSON or plain text lines ("Title - Artist" or tab-separated)
+    let mut out = Vec::new();
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if l.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<Value>(l) {
+                if let Some(t) = parse_track_obj(&v) {
+                    out.push(t);
+                    continue;
+                }
+            }
+        }
+        let parts: Vec<&str> = if l.contains('\t') {
+            l.split('\t').collect()
+        } else if l.contains(" — ") {
+            l.split(" — ").collect()
+        } else if l.contains(" - ") {
+            l.split(" - ").collect()
+        } else {
+            vec![l]
+        };
+        let title = parts.first().copied().unwrap_or("").trim().to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let artist = parts.get(1).copied().unwrap_or("").trim().to_string();
+        let album = parts.get(2).copied().unwrap_or("").trim().to_string();
+        let search_query = if artist.is_empty() {
+            title.clone()
+        } else {
+            format!("{title} {artist}")
+        };
+        out.push(SearchTrack {
+            title,
+            artist,
+            album,
+            duration: String::new(),
+            play_ref: None,
+            art_url: None,
+            search_query,
+            kind: String::new(),
+        });
+    }
+    out
+}
+
+fn spawn_sonora_search(query: String, seq: u64) {
+    std::thread::spawn(move || {
+        let Some(bin) = find_sonora() else {
+            let mut s = state().lock().unwrap();
+            if s.search_seq == seq {
+                s.search_loading = false;
+                s.search_results.clear();
+                s.search_status = "Sonora CLI not found in PATH — open Sonora or install `sonora`.".into();
+            }
+            return;
+        };
+
+        // Run `sonora search <query> --json`
+        let out = sonora_command(&bin)
+            .args(["search", &query, "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+
+        let (tracks, status) = match out {
+            Ok(o) => {
+                let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                let parsed = parse_sonora_search_output(&stdout);
+                if !parsed.is_empty() {
+                    (parsed, String::new())
+                } else if !o.status.success() {
+                    // Retry without `--json` in case an older Sonora CLI build lacks that flag
+                    let fb = sonora_command(&bin)
+                        .args(["search", &query])
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .output();
+                    if let Ok(o2) = fb {
+                        let parsed2 = parse_sonora_search_output(&String::from_utf8_lossy(&o2.stdout));
+                        if !parsed2.is_empty() {
+                            (parsed2, String::new())
+                        } else {
+                            let err = if !stderr.is_empty() {
+                                trunc(&stderr, 72)
+                            } else {
+                                "Sonora search failed — make sure Sonora is open.".into()
+                            };
+                            (vec![], err)
+                        }
+                    } else {
+                        (vec![], "Could not run Sonora search — make sure Sonora is open.".into())
+                    }
+                } else {
+                    (vec![], format!("No tracks found in Sonora for \"{query}\"."))
+                }
+            }
+            Err(_) => (vec![], "Failed to launch `sonora search`.".into()),
+        };
+
+        let mut s = state().lock().unwrap();
+        if s.search_seq == seq {
+            s.search_loading = false;
+            s.search_results = tracks;
+            s.search_status = status;
+            s.search_sel = 0;
+            s.search_scroll = 0.0;
+            s.search_scroll_target = 0.0;
+            s.search_playing_idx = None;
+        }
+    });
+}
+
+fn spawn_sonora_play(track: SearchTrack, queue_only: bool) {
+    std::thread::spawn(move || {
+        let Some(bin) = find_sonora() else {
+            let mut s = state().lock().unwrap();
+            s.search_toast = Some(("Sonora CLI not found".into(), Instant::now()));
+            return;
+        };
+
+        let sub = if queue_only { "add" } else { "play" };
+        let mut played = false;
+
+        // 1. Prefer direct URI/URL/ID when Sonora returned a valid URI or URL
+        if let Some(ref r) = track.play_ref {
+            if r.contains("://") || r.contains(':') {
+                let st = sonora_command(&bin)
+                    .args([sub, r])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                if st.is_ok_and(|c| c.success()) {
+                    played = true;
+                }
+            }
+        }
+
+        // 2. Reliable search-play in Sonora: `sonora play -s "<title> <artist>"`
+        if !played {
+            let st = sonora_command(&bin)
+                .args([sub, "-s", &track.search_query])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if st.is_ok_and(|c| c.success()) {
+                played = true;
+            }
+        }
+
+        // 3. Fallback with raw ID if `play -s` failed
+        if !played {
+            if let Some(ref r) = track.play_ref {
+                let _ = sonora_command(&bin)
+                    .args([sub, r])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    });
+}
+
+// ── Public Hooks Called From popups.rs / click.rs / media.rs ────────────────
+
+pub fn lyrics_mode() -> bool {
+    state().lock().unwrap().mode == ViewMode::Lyrics
+}
+
+pub fn search_mode() -> bool {
+    state().lock().unwrap().mode == ViewMode::Search
+}
+
+pub fn toggle_lyrics_mode() {
+    let mut s = state().lock().unwrap();
+    s.mode = if s.mode == ViewMode::Lyrics {
+        ViewMode::Player
+    } else {
+        ViewMode::Lyrics
+    };
+    s.quit_target = None;
+}
+
+pub fn toggle_lyrics_translate() {
+    let mut s = state().lock().unwrap();
+    s.lyrics_translate = !s.lyrics_translate;
+    if s.lyrics_translate {
+        s.tr_key.clear();
+    }
+}
+
+pub fn on_lyrics_seek(idx: usize, at: f64) {
+    let mut s = state().lock().unwrap();
+    s.lyrics_last_idx = Some(idx);
+    s.lyrics_line_start = at;
+    s.lyrics_prog_smooth = 0.0;
+    s.w_last_idx = Some(idx);
+    s.w_line_start = at;
+    s.w_prog_smooth = 0.0;
+}
+
+pub fn toggle_search_mode() {
+    let mut s = state().lock().unwrap();
+    s.mode = if s.mode == ViewMode::Search {
+        ViewMode::Player
+    } else {
+        ViewMode::Search
+    };
+    s.quit_target = None;
+}
+
+pub fn trigger_search_now() {
+    let (q, seq) = {
+        let mut s = state().lock().unwrap();
+        let q = s.search_field.text.trim().to_string();
+        s.search_dirty_at = None;
+        if q.is_empty() {
+            s.search_loading = false;
+            s.search_results.clear();
+            s.search_status.clear();
+            return;
+        }
+        s.search_last_query = q.clone();
+        s.search_seq += 1;
+        s.search_loading = true;
+        s.search_status.clear();
+        (q, s.search_seq)
+    };
+    spawn_sonora_search(q, seq);
+}
+
+pub fn clear_search() {
+    let mut s = state().lock().unwrap();
+    s.search_field.clear();
+    s.search_last_query.clear();
+    s.search_dirty_at = None;
+    s.search_seq += 1;
+    s.search_loading = false;
+    s.search_results.clear();
+    s.search_status.clear();
+    s.search_sel = 0;
+    s.search_scroll = 0.0;
+    s.search_scroll_target = 0.0;
+    s.search_playing_idx = None;
+}
+
+pub fn play_result(idx: usize) {
+    let track = {
+        let mut s = state().lock().unwrap();
+        let Some(t) = s.search_results.get(idx).cloned() else { return };
+        s.search_sel = idx;
+        s.search_playing_idx = Some(idx);
+        s.search_toast = Some((format!("Playing in Sonora: {}", trunc(&t.title, 28)), Instant::now()));
+        t
+    };
+    spawn_sonora_play(track, false);
+}
+
+pub fn queue_result(idx: usize) {
+    let track = {
+        let mut s = state().lock().unwrap();
+        let Some(t) = s.search_results.get(idx).cloned() else { return };
+        s.search_sel = idx;
+        s.search_toast = Some((format!("Added to Sonora queue: {}", trunc(&t.title, 24)), Instant::now()));
+        t
+    };
+    spawn_sonora_play(track, true);
+}
+
+const SEARCH_ROW_H: f32 = 58.0;
+
+pub fn search_wheel(d: i32) {
+    let mut s = state().lock().unwrap();
+    let total_h = s.search_results.len() as f32 * SEARCH_ROW_H;
+    let max_scroll = (total_h - 380.0).max(0.0);
+    s.search_scroll_target = (s.search_scroll_target + d as f32 * (SEARCH_ROW_H * 2.2)).clamp(0.0, max_scroll);
+}
+
+/// Handle keyboard typing, navigation, Enter-to-search/play, and Escape inside Search Mode.
+pub fn on_key(e: &KeyEvent, mods: &Modifiers) -> bool {
+    match e.keysym {
+        Keysym::Escape => {
+            let mut s = state().lock().unwrap();
+            s.mode = ViewMode::Player;
+            true
+        }
+        Keysym::Down => {
+            let mut s = state().lock().unwrap();
+            if !s.search_results.is_empty() {
+                s.search_sel = (s.search_sel + 1).min(s.search_results.len() - 1);
+                ensure_sel_visible(&mut s);
+            }
+            true
+        }
+        Keysym::Up => {
+            let mut s = state().lock().unwrap();
+            if !s.search_results.is_empty() {
+                s.search_sel = s.search_sel.saturating_sub(1);
+                ensure_sel_visible(&mut s);
+            }
+            true
+        }
+        Keysym::Return | Keysym::KP_Enter => {
+            let action = {
+                let s = state().lock().unwrap();
+                let q = s.search_field.text.trim().to_string();
+                if q.is_empty() {
+                    None
+                } else if q != s.search_last_query || (s.search_results.is_empty() && !s.search_loading) {
+                    Some(Err(q))
+                } else if !s.search_results.is_empty() {
+                    Some(Ok(s.search_sel.min(s.search_results.len() - 1)))
+                } else {
+                    None
+                }
+            };
+            match action {
+                Some(Err(_)) => trigger_search_now(),
+                Some(Ok(idx)) => play_result(idx),
+                None => {}
+            }
+            true
+        }
+        _ => {
+            let mut s = state().lock().unwrap();
+            if crate::app::App::edit_field(&mut s.search_field, e, mods) {
+                let q = s.search_field.text.trim().to_string();
+                if q.is_empty() {
+                    s.search_dirty_at = None;
+                    s.search_results.clear();
+                    s.search_status.clear();
+                    s.search_last_query.clear();
+                } else {
+                    s.search_dirty_at = Some(Instant::now());
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn ensure_sel_visible(s: &mut UiState) {
+    let view_h = 380.0;
+    let top = s.search_sel as f32 * SEARCH_ROW_H;
+    let bot = top + SEARCH_ROW_H;
+    if top < s.search_scroll_target {
+        s.search_scroll_target = top;
+    } else if bot > s.search_scroll_target + view_h {
+        s.search_scroll_target = (bot - view_h).max(0.0);
+    }
+}
+
 pub fn toggle_panel(p: u8) {
     let mut s = state().lock().unwrap();
     s.panel = if s.panel == p { 0 } else { p };
+    s.quit_target = None;
 }
 
 pub fn set_viz_mode(m: u8) {
@@ -149,9 +1422,22 @@ pub fn cycle_loop() -> &'static str {
     }
 }
 
-/// Unified popup size: Sound & Media workspace on left + 1:1 Zenith Clock Rail on right.
+pub fn toggle_quit_target(inst: &str) {
+    let mut s = state().lock().unwrap();
+    if s.quit_target.as_deref() == Some(inst) {
+        s.quit_target = None;
+    } else if !inst.is_empty() {
+        s.quit_target = Some(inst.to_string());
+    }
+}
+
+pub fn clear_quit_target() {
+    state().lock().unwrap().quit_target = None;
+}
+
+/// Exact Zenith 1:1 proportions (~58% width x ~54.5% height on 1080p)
 pub fn size() -> (i32, i32) {
-    (980, 540)
+    (1116, 588)
 }
 
 #[derive(Clone, Copy)]
@@ -179,10 +1465,26 @@ struct Pal {
 fn palette(ui: &Ui) -> Pal {
     let t = ui.t;
     let dark = !t.light;
-    let card = if dark { t.code_bg.lerp(t.surface, 0.35) } else { t.surface };
-    let hero = if dark { t.code_bg.lerp(t.surface, 0.22) } else { t.surface };
-    let well = if dark { C::hex(0x060608) } else { t.code_bg };
-    let side_bg = if dark { C::hex(0x090a0d).lerp(t.code_bg, 0.35) } else { t.surface };
+    let card = if dark {
+        t.code_bg.lerp(t.surface, 0.35).alpha(0.68)
+    } else {
+        t.surface.alpha(0.76)
+    };
+    let hero = if dark {
+        t.code_bg.lerp(t.surface, 0.22).alpha(0.72)
+    } else {
+        t.surface.alpha(0.80)
+    };
+    let well = if dark {
+        C::hex(0x060608).alpha(0.80)
+    } else {
+        t.code_bg.alpha(0.82)
+    };
+    let side_bg = if dark {
+        C::hex(0x050609).alpha(0.20)
+    } else {
+        C::hex(0xffffff).alpha(0.18)
+    };
     let accent = t.ember;
     let accent_dim = t.red;
     let inv_bg = if dark { t.text_hi } else { C::hex(0x14161c) };
@@ -203,7 +1505,7 @@ fn palette(ui: &Ui) -> Pal {
         text_dim: t.text_dim,
         text_mut: t.text_faint,
         ok: t.ok,
-        danger: t.red,
+        danger: C::hex(0xe5484d),
         hov: accent.alpha(0.12),
         press: accent.alpha(0.22),
     }
@@ -228,7 +1530,6 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
     let is_playing = m.playing();
     let audio_live = is_playing && !st.viz.is_empty();
 
-    // Time for both animations and the SDF clock
     let elapsed = st.started.elapsed().as_secs_f32();
     let lt = crate::clock::local_now();
     let (yr, mo, dy, hr, mn) = (lt.year as i32, lt.mon as i32, lt.day as i32, lt.hour as i32, lt.min as i32);
@@ -239,12 +1540,71 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
     let sec = ((unix_ms / 1000) % 60) as i32;
     let sec_f = (unix_ms % 60_000) as f32 / 1000.0;
 
-    // Frame-rate-independent smoothing + cached analytical SDF dial
-    let (panel, viz_mode, shuffle, loop_idx, bars, peaks, play_p, dial_img) = {
+    let live_pos = st
+        .seek
+        .map(|f| f as f64 * m.length)
+        .unwrap_or_else(|| m.now_pos());
+    let prog = if m.length > 0.5 {
+        (live_pos / m.length).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+
+    // Debounced auto-search check + frame-rate-independent smoothing
+    let mut pending_search: Option<(String, u64)> = None;
+    let (
+        dt,
+        view_mode,
+        panel,
+        viz_mode,
+        shuffle,
+        loop_idx,
+        quit_target,
+        bars,
+        peaks,
+        play_p,
+        dial_img,
+        ambient_bg,
+    ) = {
         let mut s = state().lock().unwrap();
         let now = Instant::now();
         let dt = now.duration_since(s.last_frame).as_secs_f32().clamp(0.001, 0.05);
         s.last_frame = now;
+
+        if let Some(qt) = &s.quit_target {
+            let alive = st.players.iter().any(|pl| pl.inst == *qt) || st.media.inst == *qt;
+            if !alive {
+                s.quit_target = None;
+            }
+        }
+
+        // Smooth scroll for Search Mode
+        if s.mode == ViewMode::Search {
+            let sk = 1.0 - (-18.0 * dt).exp();
+            s.search_scroll += (s.search_scroll_target - s.search_scroll) * sk;
+            if (s.search_scroll_target - s.search_scroll).abs() < 0.3 {
+                s.search_scroll = s.search_scroll_target;
+            }
+            if let Some((_, at)) = &s.search_toast {
+                if at.elapsed().as_secs_f32() > 3.2 {
+                    s.search_toast = None;
+                }
+            }
+            // Auto-trigger debounced search 450ms after user stops typing (>= 2 chars)
+            if let Some(dirty_at) = s.search_dirty_at {
+                if dirty_at.elapsed().as_millis() >= 450 {
+                    s.search_dirty_at = None;
+                    let q = s.search_field.text.trim().to_string();
+                    if q.chars().count() >= 2 && q != s.search_last_query {
+                        s.search_last_query = q.clone();
+                        s.search_seq += 1;
+                        s.search_loading = true;
+                        s.search_status.clear();
+                        pending_search = Some((q, s.search_seq));
+                    }
+                }
+            }
+        }
 
         let target_play = if is_playing { 1.0 } else { 0.0 };
         let play_k = 1.0 - (-14.0 * dt).exp();
@@ -275,8 +1635,19 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
             }
         }
 
-        // Re-render SDF dial at up to ~60Hz while popup is open
-        if s.dial_img.is_none() || now.duration_since(s.dial_at).as_millis() >= 16 {
+        if s.mode == ViewMode::Lyrics {
+            if s.ambient_art_url != m.art {
+                s.ambient_art_url = m.art.clone();
+                s.ambient_bg = None;
+            }
+            if s.ambient_bg.is_none() && !m.art.is_empty() {
+                if let Some(Some(art_img)) = st.art.get(&m.art) {
+                    s.ambient_bg = build_ambient_bg(art_img);
+                }
+            }
+        } else if s.mode == ViewMode::Player
+            && (s.dial_img.is_none() || now.duration_since(s.dial_at).as_millis() >= 16)
+        {
             let min_f = mn as f32 + sec_f / 60.0;
             let hr_f = (hr % 12) as f32 + min_f / 60.0;
             let sq_deg = (12.0 + elapsed * 7.5) % 360.0;
@@ -293,54 +1664,111 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
         }
 
         (
+            dt,
+            s.mode,
             s.panel,
             s.viz_mode,
             s.shuffle,
             s.loop_idx,
+            s.quit_target.clone(),
             s.smooth_bars,
             s.peaks,
             s.play_p,
             s.dial_img.clone(),
+            s.ambient_bg.clone(),
         )
     };
 
+    if let Some((q, seq)) = pending_search {
+        spawn_sonora_search(q, seq);
+    }
+
+    match view_mode {
+        ViewMode::Lyrics => {
+            draw_lyrics_mode(
+                ui,
+                st,
+                b,
+                dt,
+                live_pos,
+                prog,
+                is_playing,
+                audio_live,
+                play_p,
+                shuffle,
+                loop_idx > 0,
+                elapsed,
+                ambient_bg.as_ref(),
+                p,
+            );
+            return;
+        }
+        ViewMode::Search => {
+            draw_search_mode(
+                ui,
+                st,
+                b,
+                live_pos,
+                prog,
+                is_playing,
+                audio_live,
+                play_p,
+                elapsed,
+                p,
+            );
+            return;
+        }
+        ViewMode::Player => {}
+    }
+
     let live_blend = play_p.max(if audio_live { 1.0 } else { 0.0 });
     let f_sm = font::px(12);
-    let f_title = font::px(22);
+    let f_title = font::px(23);
 
-    // Split body into Left Sound Pane + Vertical Divider + Right Zenith Side Panel (264px)
-    let rail_w = 264;
-    let left_w = (b.w - rail_w - 14).max(520);
+    // Split body into Left Media Player Pane + Vertical Divider + Right Zenith Side Panel (300px)
+    let rail_w = 300;
+    let left_w = (b.w - rail_w - 16).max(560);
     let left = R::new(b.x, b.y, left_w, b.h);
-    let div_x = left.right() + 7;
+    let div_x = left.right() + 15;
     ui.cv.fill(R::new(div_x, b.y, 1, b.h), p.border);
     let rail = R::new(div_x + 1, b.y, b.right() - (div_x + 1), b.h);
 
     draw_right_rail(ui, rail, f_sm, yr, mo, dy, hr, mn, sec, sec_f, dial_img.as_ref(), p);
 
-    // ── Header (Left Sound Pane) ────────────────────────────────────────────
+    // ── Header (Left Media Player Pane) ─────────────────────────────────────
     let mut y = left.y;
     diamond(ui, left.x + 8, y + 9, 6, p.border);
     diamond(ui, left.x + 8, y + 9, 4, p.card);
-    ui.cv.text_in(ui.f, f_sm, R::new(left.x + 22, y, 160, 18), "SOUND", p.text);
-    ui.cv.text_right(
-        ui.f,
-        f_sm,
-        R::new(left.x, y, left.w, 18),
-        if panel == 1 {
-            "DEVICES  ·  ESC"
-        } else if panel == 2 {
-            "APP MIXER  ·  ESC"
-        } else {
-            "VISUALIZER  ·  ESC"
-        },
-        p.text_mut,
-    );
+    ui.cv.text_in(ui.f, f_sm, R::new(left.x + 22, y, 220, 18), "MEDIA PLAYER", p.text);
+
+    let esc_txt = if panel == 1 {
+        "DEVICES · ESC"
+    } else if panel == 2 {
+        "APP MIXER · ESC"
+    } else {
+        "ESC"
+    };
+    let esc_w = ui.f.width(f_sm, esc_txt) + 6;
+    ui.cv.text_right(ui.f, f_sm, R::new(left.x, y, left.w, 18), esc_txt, p.text_mut);
+
+    // Mode toggle pills: [SEARCH] [LYRICS]
+    let lyr_w = ui.f.width(f_sm, "LYRICS") + 28;
+    let lyr_r = R::new(left.right() - esc_w - 8 - lyr_w, y - 2, lyr_w, 21);
+    let lfg = flat_btn_frame(ui, lyr_r, false, false, Act::XiniLyrics, p);
+    ui.cv.icon("music", lyr_r.x + 6, lyr_r.cy() - 5, 1, p.accent);
+    ui.cv.text_in(ui.f, f_sm, R::new(lyr_r.x + 18, lyr_r.y, lyr_r.w - 20, lyr_r.h), "LYRICS", lfg);
+
+    let srch_w = ui.f.width(f_sm, "SEARCH") + 28;
+    let srch_r = R::new(lyr_r.x - 6 - srch_w, y - 2, srch_w, 21);
+    let sfg = flat_btn_frame(ui, srch_r, false, false, Act::XiniSearch, p);
+    ui.cv.icon("search", srch_r.x + 6, srch_r.cy() - 5, 1, p.accent);
+    ui.cv.text_in(ui.f, f_sm, R::new(srch_r.x + 18, srch_r.y, srch_r.w - 20, srch_r.h), "SEARCH", sfg);
+
     ui.cv.fill(R::new(left.x, y + 23, left.w, 1), p.border);
     y += 30;
 
     // ── 1. Hero Card ────────────────────────────────────────────────────────
-    let hero_h = if panel == 0 { 256 } else { 212 };
+    let hero_h = if panel == 0 { 300 } else { 236 };
     let hero = R::new(left.x, y, left.w, hero_h);
     ui.cv.fill(hero, p.hero);
     let rail_c = p.accent.alpha(0.35 + 0.65 * play_p);
@@ -350,29 +1778,19 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
     ui.cv.fill(R::new(hero.right() - 1, hero.y + 1, 1, hero.h - 1), side_c);
     ui.cv.fill(R::new(hero.x, hero.bottom() - 1, hero.w, 1), side_c);
 
-    let pad = 12;
+    let pad = 14;
     let inner = R::new(hero.x + pad, hero.y + pad, hero.w - pad * 2, hero.h - pad * 2);
-
-    // Live position & progress
-    let live_pos = st
-        .seek
-        .map(|f| f as f64 * m.length)
-        .unwrap_or_else(|| m.now_pos());
-    let prog = if m.length > 0.5 {
-        (live_pos / m.length).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    };
     let prog_pct = (prog * 100.0).round() as u8;
 
-    // 1A. Album box with clockwise perimeter progress + pulsing diamond spark
-    let box_sz = (inner.h - 4).clamp(152, 178);
+    // 1A. Album box with perimeter progress loader & art-fetch loader
+    let box_sz = if panel == 0 { 186 } else { 178 };
     let art_r = R::new(inner.x, inner.y + (inner.h - box_sz) / 2, box_sz, box_sz);
     draw_album_box(ui, st, art_r, prog, prog_pct, play_p, audio_live, elapsed, p);
 
-    // 1C. Right spectrum column geometry
-    let spec_w = 166;
-    let spec_r = R::new(inner.right() - spec_w, inner.y, spec_w, inner.h);
+    // 1C. Right spectrum column
+    let spec_w = 176;
+    let spec_h = inner.h.min(218);
+    let spec_r = R::new(inner.right() - spec_w, inner.y + (inner.h - spec_h) / 2, spec_w, spec_h);
     let sink_name = a
         .sinks
         .iter()
@@ -381,21 +1799,22 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
         .unwrap_or_else(|| "Default Output".into());
     draw_spectrum_col(ui, spec_r, &bars, live_blend, audio_live, &sink_name, a, p);
 
-    // Vertical divider
-    let vsep_x = spec_r.x - 12;
-    ui.cv.fill(R::new(vsep_x, inner.y + 4, 1, inner.h - 8), p.border);
+    let vsep_x = spec_r.x - 14;
+    let vsep_h = inner.h.min(224);
+    ui.cv.fill(R::new(vsep_x, inner.y + (inner.h - vsep_h) / 2, 1, vsep_h), p.border);
 
     // 1B. Middle metadata, transport & draggable timeline
     let mid_x = art_r.right() + 14;
-    let mid_w = (vsep_x - 12 - mid_x).max(160);
-    let mid_r = R::new(mid_x, inner.y + 4, mid_w, inner.h - 8);
+    let mid_w = (vsep_x - 14 - mid_x).max(200);
+    let mid_h = inner.h.min(186);
+    let mid_r = R::new(mid_x, inner.y + (inner.h - mid_h) / 2, mid_w, mid_h);
     draw_mid_controls(ui, st, mid_r, f_sm, f_title, live_pos, prog, is_playing, play_p, shuffle, loop_idx > 0, p);
 
-    y = hero.bottom() + 10;
+    y = hero.bottom() + 12;
 
     // ── 2. PipeWire Output Row ──────────────────────────────────────────────
-    let out_h = 36;
-    let mute_r = R::new(left.x, y, 36, out_h);
+    let out_h = 38;
+    let mute_r = R::new(left.x, y, 38, out_h);
     flat_btn(
         ui,
         mute_r,
@@ -409,7 +1828,7 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
 
     let sl_x = mute_r.right() + 12;
     let sl_w = left.right() - sl_x;
-    let out_lbl = format!("PIPEWIRE OUTPUT  ·  {}", trunc(&sink_name, 34).to_ascii_uppercase());
+    let out_lbl = format!("PIPEWIRE OUTPUT  ·  {}", trunc(&sink_name, 40).to_ascii_uppercase());
     ui.cv.text_in(ui.f, f_sm, R::new(sl_x, y, sl_w - 64, 16), &out_lbl, p.text_mut);
     let vol_pct = (a.volume * 100.0).round() as i32;
     let vol_txt = if a.muted { "MUTED".to_string() } else { format!("{vol_pct}%") };
@@ -421,7 +1840,7 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
         if a.muted { p.danger } else { p.text },
     );
 
-    let vol_bar = R::new(sl_x, y + 17, sl_w, 19);
+    let vol_bar = R::new(sl_x, y + 18, sl_w, 20);
     draw_orb_slider(
         ui,
         vol_bar,
@@ -430,24 +1849,1282 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
         p,
     );
 
-    y += out_h + 10;
+    y += out_h + 12;
 
     // ── 3. Players & Drawer Toggle Row ──────────────────────────────────────
-    let row_h = 26;
-    draw_players_row(ui, st, R::new(left.x, y, left.w, row_h), f_sm, panel, p);
-    y += row_h + 10;
+    let row_h = 28;
+    draw_players_row(ui, st, R::new(left.x, y, left.w, row_h), f_sm, panel, quit_target.as_deref(), p);
+    y += row_h + 12;
 
-    // ── 4. Bottom Swappable Panel (0 = Viz, 1 = Devices, 2 = App Mixer) ─────
-    let bot = R::new(left.x, y, left.w, (left.bottom() - y).max(76));
+    // ── 4. Bottom Swappable Panel ───────────────────────────────────────────
+    let bot = R::new(left.x, y, left.w, (left.bottom() - y).max(88));
     ui.cv.pxbox(bot, &BoxStyle::new(p.card, p.accent_rim));
     match panel {
         1 => draw_devices_panel(ui, st, bot.inset(8), f_sm, p),
         2 => draw_mixer_panel(ui, st, bot.inset(8), f_sm, p),
-        _ => draw_viz_panel(ui, bot.inset(6), f_sm, viz_mode, &bars, &peaks, live_blend, audio_live, elapsed, p),
+        _ => draw_viz_panel(ui, bot.inset(7), f_sm, viz_mode, &bars, &peaks, live_blend, audio_live, elapsed, p),
     }
 }
 
-// ── 1:1 Zenith Right Side Panel (Corner Slashes + Diamond Avatar + SDF Dial + Dual Bars) ─
+// ── FULL-WIDTH SEARCH MUSIC MODE (Compact Scrollable Sonora List) ───────────
+
+#[allow(clippy::too_many_arguments)]
+fn draw_search_mode(
+    ui: &mut Ui,
+    st: &State,
+    b: R,
+    live_pos: f64,
+    prog: f32,
+    is_playing: bool,
+    audio_live: bool,
+    play_p: f32,
+    elapsed: f32,
+    p: Pal,
+) {
+    let m = &st.media;
+    let f_sm = font::px(12);
+
+    // Snapshot search state cleanly before drawing
+    let (field, loading, results, status, sel, scroll_px, playing_idx, toast) = {
+        let s = state().lock().unwrap();
+        (
+            s.search_field.clone(),
+            s.search_loading,
+            s.search_results.clone(),
+            s.search_status.clone(),
+            s.search_sel,
+            s.search_scroll,
+            s.search_playing_idx,
+            s.search_toast.as_ref().map(|(t, _)| t.clone()),
+        )
+    };
+
+    // ── Top Bar ─────────────────────────────────────────────────────────────
+    let mut y = b.y;
+    diamond(ui, b.x + 8, y + 9, 6, p.border);
+    diamond(ui, b.x + 8, y + 9, 4, p.accent);
+    ui.cv.text_in(ui.f, f_sm, R::new(b.x + 22, y, 300, 18), "SEARCH MUSIC  ·  SONORA", p.text);
+
+    let esc_w = ui.f.width(f_sm, "ESC") + 6;
+    ui.cv.text_right(ui.f, f_sm, R::new(b.x, y, b.w, 18), "ESC", p.text_mut);
+
+    let lyr_w = ui.f.width(f_sm, "LYRICS") + 26;
+    let lyr_r = R::new(b.right() - esc_w - 8 - lyr_w, y - 2, lyr_w, 21);
+    let lfg = flat_btn_frame(ui, lyr_r, false, false, Act::XiniLyrics, p);
+    ui.cv.text_center(ui.f, f_sm, lyr_r, "LYRICS", lfg);
+
+    let back_w = ui.f.width(f_sm, "PLAYER") + 26;
+    let back_r = R::new(lyr_r.x - 6 - back_w, y - 2, back_w, 21);
+    let bfg = flat_btn_frame(ui, back_r, true, false, Act::XiniSearch, p);
+    ui.cv.text_center(ui.f, f_sm, back_r, "PLAYER", bfg);
+
+    ui.cv.fill(R::new(b.x, y + 23, b.w, 1), p.border);
+    y += 30;
+
+    let stage = R::new(b.x, y, b.w, (b.bottom() - y).max(200));
+
+    // ── LEFT NOW-PLAYING COLUMN (330px) with Album Progress Loader ──────────
+    let left_w = 330;
+    let left = R::new(stage.x, stage.y, left_w, stage.h);
+    ui.cv.fill(left, p.hero);
+    ui.cv.outline(left, p.border.alpha(0.75), 1);
+
+    let lcx = left.x + left.w / 2;
+    let box_sz = 224;
+    let block_h = box_sz + 16 + 24 + 20 + 22 + 28 + 38;
+    let mut ly = left.y + ((left.h - block_h) / 2).max(12);
+    let prog_pct = (prog * 100.0).round() as u8;
+
+    let art_r = R::new(lcx - box_sz / 2, ly, box_sz, box_sz);
+    draw_album_box(ui, st, art_r, prog, prog_pct, play_p, audio_live, elapsed, p);
+    ly += box_sz + 16;
+
+    let title = if m.title.is_empty() {
+        "Nothing Playing".to_string()
+    } else {
+        trunc(&m.title, 26)
+    };
+    ui.cv.text_center(ui.f, font::px(19), R::new(left.x + 12, ly, left.w - 24, 24), &title, p.text);
+    ly += 24;
+
+    let artist = if m.artist.is_empty() {
+        "SEARCH & CLICK TO PLAY IN SONORA".to_string()
+    } else {
+        trunc(&m.artist, 32)
+    };
+    ui.cv.text_center(ui.f, f_sm, R::new(left.x + 12, ly, left.w - 24, 18), &artist, p.accent);
+    ly += 26;
+
+    // Compact draggable progress bar + timestamps
+    let bar_w = left.w - 36;
+    let bx = lcx - bar_w / 2;
+    let cur_t = yami_px::clock(live_pos);
+    let tot_t = if m.length > 0.5 { yami_px::clock(m.length) } else { "--:--".into() };
+    ui.cv.text_in(ui.f, f_sm, R::new(bx, ly, 44, 14), &cur_t, p.text_dim);
+    ui.cv.text_right(ui.f, f_sm, R::new(bx, ly, bar_w, 14), &tot_t, p.text_mut);
+    ly += 15;
+
+    let tl_r = R::new(bx, ly, bar_w, 18);
+    let hov = ui.hover(tl_r) || st.seek.is_some();
+    let pad_x = 5;
+    let usable = (tl_r.w - pad_x * 2).max(1);
+    let cy = tl_r.cy();
+    let head_x = tl_r.x + pad_x + (usable as f32 * prog).round() as i32;
+    ui.cv.fill(R::new(tl_r.x + pad_x, cy, usable, 2), if hov { p.text_dim } else { p.border });
+    ui.cv.fill(R::new(tl_r.x + pad_x, cy, (head_x - (tl_r.x + pad_x)).max(0), 2), p.accent);
+    diamond(ui, head_x, cy + 1, if hov { 6 } else { 4 }, p.accent.alpha(0.35));
+    diamond(ui, head_x, cy + 1, 3, C::hex(0xffffff));
+    ui.zone(tl_r, Act::MediaSeek, Cur::Pointer);
+    ly += 26;
+
+    // Transport buttons
+    let bh = 32;
+    let grp_w = 34 + 8 + 94 + 8 + 34;
+    let mut tx = lcx - grp_w / 2;
+    flat_btn(ui, R::new(tx, ly, 34, bh), "", "prev", false, false, Act::MediaPrev, p);
+    tx += 42;
+    flat_btn_blend(
+        ui,
+        R::new(tx, ly, 94, bh),
+        if is_playing { "Pause" } else { "Play" },
+        if is_playing { "pause" } else { "play" },
+        play_p,
+        Act::MediaPlay,
+        p,
+    );
+    tx += 102;
+    flat_btn(ui, R::new(tx, ly, 34, bh), "", "next", false, false, Act::MediaNext, p);
+
+    // ── RIGHT FULL-SPACE STAGE: Search Input + Compact Scrollable Track List ─
+    let right_x = left.right() + 14;
+    let right = R::new(right_x, stage.y, (stage.right() - right_x).max(320), stage.h);
+
+    // Search Bar Row (height 34px)
+    let go_w = 78;
+    let clr_w = if field.text.is_empty() { 0 } else { 30 };
+    let inp_w = right.w - go_w - 6 - if clr_w > 0 { clr_w + 6 } else { 0 };
+    let inp_r = R::new(right.x, right.y, inp_w, 34);
+    draw_monochrome_input(ui, inp_r, &field, "Type a song or artist to search in Sonora...", elapsed, p);
+
+    let mut rx_btn = inp_r.right() + 6;
+    if clr_w > 0 {
+        let cr = R::new(rx_btn, right.y, clr_w, 34);
+        let cfg = flat_btn_frame(ui, cr, false, false, Act::XiniSearchClear, p);
+        glyph_cross(ui, cr, cfg);
+        rx_btn += clr_w + 6;
+    }
+    let go_r = R::new(rx_btn, right.y, go_w, 34);
+    let go_fg = flat_btn_frame(ui, go_r, !loading && !field.text.trim().is_empty(), false, Act::XiniSearchGo, p);
+    ui.cv.text_center(ui.f, f_sm, go_r, if loading { "..." } else { "SEARCH" }, go_fg);
+
+    // Animated slim loading progress bar directly under search input while querying Sonora
+    let bar_y = inp_r.bottom() + 4;
+    ui.cv.fill(R::new(right.x, bar_y, right.w, 2), p.border.alpha(0.45));
+    if loading {
+        let seg_w = (right.w as f32 * 0.28) as i32;
+        let phase = (elapsed * 1.45) % 1.0;
+        let sx = right.x + ((right.w + seg_w) as f32 * phase) as i32 - seg_w;
+        let clip_bar = R::new(right.x, bar_y, right.w, 2);
+        let lit = R::new(sx, bar_y, seg_w, 2).inter(&clip_bar);
+        if lit.w > 0 {
+            ui.cv.fill(lit, p.accent);
+        }
+    }
+
+    // Compact Scrollable List Container
+    let foot_h = 22;
+    let list_y = bar_y + 8;
+    let list_h = (right.bottom() - list_y - foot_h - 6).max(120);
+    let list_r = R::new(right.x, list_y, right.w, list_h);
+    ui.cv.pxbox(list_r, &BoxStyle::new(p.card, p.accent_rim));
+    ui.zone(list_r, Act::XiniSearchScroll, Cur::Default);
+
+    let inner_list = list_r.inset(6);
+    let row_h = SEARCH_ROW_H as i32;
+    let total_h = results.len() as i32 * row_h;
+    let max_scroll = (total_h - inner_list.h).max(0) as f32;
+    let scroll_y = scroll_px.clamp(0.0, max_scroll).round() as i32;
+
+    ui.cv.push_clip(inner_list);
+    if loading && results.is_empty() {
+        ui.cv.text_center(ui.f, PX, inner_list, "Searching Sonora catalogue…", p.text_dim);
+    } else if !status.is_empty() && results.is_empty() {
+        ui.cv.text_center(ui.f, PX, inner_list, &status, p.text_dim);
+    } else if results.is_empty() {
+        let cy = inner_list.cy() - 16;
+        ui.cv.text_center(
+            ui.f,
+            font::px(16),
+            R::new(inner_list.x, cy, inner_list.w, 22),
+            "Search tracks directly in Sonora",
+            p.text_dim,
+        );
+        ui.cv.text_center(
+            ui.f,
+            f_sm,
+            R::new(inner_list.x, cy + 24, inner_list.w, 18),
+            "Type above · Enter to search · Scroll for more · Click to play",
+            p.text_mut,
+        );
+    } else {
+        let sb_space = if total_h > inner_list.h { 10 } else { 0 };
+        let row_w = inner_list.w - sb_space;
+
+        let f_row_title = font::px(15);
+        for (i, tr) in results.iter().enumerate() {
+            let ry = inner_list.y + i as i32 * row_h - scroll_y;
+            if ry + row_h < inner_list.y || ry > inner_list.bottom() {
+                continue;
+            }
+            let rr = R::new(inner_list.x, ry, row_w, row_h - 4);
+            let is_sel = i == sel;
+            let is_now = playing_idx == Some(i);
+            let hov = ui.hover(rr);
+
+            let bg = if is_now {
+                p.accent.alpha(0.20)
+            } else if hov {
+                p.hov
+            } else if is_sel {
+                p.well
+            } else {
+                p.well.alpha(0.65)
+            };
+            let bc = if is_now || hov {
+                p.accent
+            } else if is_sel {
+                p.accent_rim
+            } else {
+                p.border.alpha(0.65)
+            };
+            ui.cv.pxbox(rr, &BoxStyle::new(bg, bc));
+
+            // Queue (+) button on right
+            let q_btn = R::new(rr.right() - 32, rr.cy() - 13, 26, 26);
+            let q_hov = ui.hover(q_btn);
+            ui.cv.pxbox(
+                q_btn,
+                &BoxStyle::new(
+                    if q_hov { p.accent.alpha(0.25) } else { p.card },
+                    if q_hov { p.accent } else { p.border },
+                ),
+            );
+            ui.cv.text_center(ui.f, PX, q_btn, "+", if q_hov { p.text } else { p.text_dim });
+
+            // Play zone covers everything left of the `+` button
+            let play_zone = R::new(rr.x, rr.y, q_btn.x - rr.x - 4, rr.h);
+            ui.zone(play_zone, Act::XiniSearchPlay(i), Cur::Pointer);
+            ui.zone(q_btn, Act::XiniSearchQueue(i), Cur::Pointer);
+
+            // 46x46 Album Cover Thumbnail (lazy async fetch for visible rows)
+            let thumb_sz = 46;
+            let thumb_r = R::new(rr.x + 5, rr.cy() - thumb_sz / 2, thumb_sz, thumb_sz);
+            let thumb_key = format!(
+                "tr:{}\t{}\t{}\t{}",
+                tr.title,
+                tr.artist,
+                tr.album,
+                tr.art_url.as_deref().unwrap_or("")
+            );
+            let thumb_img = ensure_search_thumb(
+                thumb_key,
+                tr.art_url.clone(),
+                tr.title.clone(),
+                tr.artist.clone(),
+                tr.album.clone(),
+            );
+            match &thumb_img {
+                Some(img) => {
+                    ui.cv.image_scaled(img, thumb_r, 1.0);
+                    ui.cv.outline(thumb_r, if is_now || hov { p.accent } else { p.border }, 1);
+                }
+                None => {
+                    ui.cv.pxbox(thumb_r, &BoxStyle::new(p.card, p.border));
+                    ui.cv.icon_in("music", thumb_r, 2, p.accent.alpha(0.70));
+                }
+            }
+            if is_now || hov {
+                ui.cv.fill(thumb_r, C::hex(0x050508).alpha(0.48));
+                ui.cv.icon_in("play", thumb_r, 2, C::hex(0xffffff));
+            }
+
+            // Duration on right (left of `+` button)
+            let dur_w = if tr.duration.is_empty() { 0 } else { 46 };
+            if dur_w > 0 {
+                ui.cv.text_right(
+                    ui.f,
+                    f_sm,
+                    R::new(q_btn.x - dur_w - 8, rr.y, dur_w, rr.h),
+                    &tr.duration,
+                    p.text_mut,
+                );
+            }
+
+            // Spacious two-line title + artist/album beside the 46x46 album cover
+            let tx = thumb_r.right() + 12;
+            let tw = (q_btn.x - dur_w - 14 - tx).max(90);
+            let title_s = trunc(&tr.title, 42);
+            ui.cv.text_in(
+                ui.f,
+                f_row_title,
+                R::new(tx, rr.y + 8, tw, 20),
+                &title_s,
+                if is_now || hov { p.text } else { p.text.alpha(0.94) },
+            );
+            let sub = if !tr.artist.is_empty() && !tr.album.is_empty() {
+                trunc(&format!("{}  ·  {}", tr.artist, tr.album), 54)
+            } else if !tr.artist.is_empty() {
+                trunc(&tr.artist, 54)
+            } else if !tr.album.is_empty() {
+                trunc(&tr.album, 54)
+            } else {
+                "Sonora".to_string()
+            };
+            ui.cv.text_in(
+                ui.f,
+                f_sm,
+                R::new(tx, rr.y + 30, tw, 16),
+                &sub,
+                if is_now { p.accent } else { p.text_dim },
+            );
+        }
+
+        // Right-side vertical scrollbar thumb when scrollable
+        if total_h > inner_list.h {
+            let track = R::new(inner_list.right() - 4, inner_list.y + 2, 4, inner_list.h - 4);
+            ui.cv.fill(track, p.border.alpha(0.45));
+            let thumb_h = ((inner_list.h as f32 / total_h as f32) * track.h as f32).round().max(24.0) as i32;
+            let frac = if max_scroll > 0.0 { scroll_y as f32 / max_scroll } else { 0.0 };
+            let thumb_y = track.y + ((track.h - thumb_h) as f32 * frac).round() as i32;
+            ui.cv.fill(R::new(track.x, thumb_y, track.w, thumb_h), p.accent.alpha(0.85));
+        }
+    }
+    ui.cv.pop_clip();
+
+    // Footer status / scroll-for-more indicator
+    let foot_r = R::new(right.x, list_r.bottom() + 6, right.w, foot_h);
+    let left_foot = if let Some(msg) = toast {
+        msg
+    } else if !results.is_empty() {
+        let vis_start = ((scroll_y / row_h) as usize + 1).min(results.len());
+        let vis_end = (((scroll_y + inner_list.h) / row_h) as usize).clamp(vis_start, results.len());
+        let more = results.len().saturating_sub(vis_end);
+        if more > 0 {
+            format!("Showing {vis_start}–{vis_end} of {}  ·  ↓ Scroll for {more} more", results.len())
+        } else {
+            format!("Showing {vis_start}–{vis_end} of {} tracks", results.len())
+        }
+    } else {
+        "Plays directly via Sonora CLI".to_string()
+    };
+    ui.cv.text_in(ui.f, f_sm, R::new(foot_r.x, foot_r.y, foot_r.w - 190, foot_h), &left_foot, p.text_dim);
+    ui.cv.text_right(
+        ui.f,
+        f_sm,
+        foot_r,
+        "CLICK PLAY · + QUEUE · ↑↓",
+        p.text_mut,
+    );
+}
+
+fn draw_monochrome_input(ui: &mut Ui, r: R, field: &Field, placeholder: &str, elapsed: f32, p: Pal) {
+    let hov = ui.hover(r);
+    ui.cv.pxbox(r, &BoxStyle::new(p.well, if hov { p.accent } else { p.accent_rim }));
+    ui.cv.icon("search", r.x + 10, r.cy() - 7, 2, p.accent);
+
+    let inner = R::new(r.x + 30, r.y, (r.w - 40).max(20), r.h);
+    let face = PX;
+    let before: String = field.text.chars().take(field.cur).collect();
+    let bw = ui.f.width(face, &before);
+    let shift = (bw - (inner.w - 10)).max(0);
+    let blink = ((elapsed * 2.0) as i32) % 2 == 0;
+
+    ui.cv.push_clip(inner);
+    if field.text.is_empty() {
+        let off = if blink { 10 } else { 0 };
+        ui.cv.text_in(ui.f, face, R::new(inner.x + off, inner.y, (inner.w - off).max(0), inner.h), placeholder, p.text_mut);
+    } else {
+        let lh = ui.f.line(face);
+        let ty = inner.y + (inner.h - lh) / 2;
+        if field.all {
+            let tw = ui.f.width(face, &field.text);
+            ui.cv.fill(R::new(inner.x - shift - 1, ty - 1, tw + 2, lh + 2), p.accent.alpha(0.32));
+        }
+        ui.cv.text(ui.f, face, inner.x - shift, ty, &field.text, p.text);
+    }
+    if blink {
+        let lh = ui.f.line(face).min(inner.h - 10);
+        ui.cv.fill(R::new(inner.x - shift + bw, r.y + (r.h - lh) / 2, 2, lh), p.accent);
+    }
+    ui.cv.pop_clip();
+    ui.zone(r, Act::XiniSearchField, Cur::Text);
+}
+
+// ── FULL-WIDTH LYRICS MODE (Album WITH Progress Loader + Glowing Synced Lyrics) ─
+
+#[allow(clippy::too_many_arguments)]
+fn draw_lyrics_mode(
+    ui: &mut Ui,
+    st: &State,
+    b: R,
+    dt: f32,
+    live_pos: f64,
+    prog: f32,
+    is_playing: bool,
+    audio_live: bool,
+    play_p: f32,
+    shuffle: bool,
+    loop_on: bool,
+    elapsed: f32,
+    ambient_bg: Option<&Img>,
+    p: Pal,
+) {
+    let m = &st.media;
+    let a = &st.audio;
+    let f_sm = font::px(12);
+
+    let full_bg = R::new(b.x - 10, b.y - 6, b.w + 20, b.h + 12);
+    if let Some(bg) = ambient_bg {
+        ui.cv.image_scaled(bg, full_bg, if p.is_light { 0.16 } else { 0.42 });
+    } else {
+        ui.cv.fill(full_bg, p.side_bg);
+    }
+
+    // ── Top Bar ─────────────────────────────────────────────────────────────
+    let mut y = b.y;
+    diamond(ui, b.x + 8, y + 9, 6, p.border);
+    diamond(ui, b.x + 8, y + 9, 4, p.accent);
+    let hdr_lbl = if m.player.is_empty() {
+        "LYRICS MODE".to_string()
+    } else {
+        format!("LYRICS MODE  ·  {}", m.player.to_ascii_uppercase())
+    };
+    ui.cv.text_in(ui.f, f_sm, R::new(b.x + 22, y, 320, 18), &hdr_lbl, p.text);
+
+    let esc_w = ui.f.width(f_sm, "ESC") + 6;
+    ui.cv.text_right(ui.f, f_sm, R::new(b.x, y, b.w, 18), "ESC", p.text_mut);
+
+    let back_w = ui.f.width(f_sm, "PLAYER") + 26;
+    let back_r = R::new(b.right() - esc_w - 8 - back_w, y - 2, back_w, 21);
+    let bfg = flat_btn_frame(ui, back_r, true, false, Act::XiniLyrics, p);
+    ui.cv.text_center(ui.f, f_sm, back_r, "PLAYER", bfg);
+
+    let srch_w = ui.f.width(f_sm, "SEARCH") + 28;
+    let srch_r = R::new(back_r.x - 6 - srch_w, y - 2, srch_w, 21);
+    let sfg = flat_btn_frame(ui, srch_r, false, false, Act::XiniSearch, p);
+    ui.cv.icon("search", srch_r.x + 6, srch_r.cy() - 5, 1, p.accent);
+    ui.cv.text_in(ui.f, f_sm, R::new(srch_r.x + 18, srch_r.y, srch_r.w - 20, srch_r.h), "SEARCH", sfg);
+
+    // Compact English translation toggle pill: [EN] / [EN · ES] / [EN …]
+    let (tr_on, tr_loading, tr_lang) = {
+        let s = state().lock().unwrap();
+        (s.lyrics_translate, s.tr_loading, s.tr_lang.clone())
+    };
+    let tr_lbl = if !tr_on {
+        "EN OFF".to_string()
+    } else if tr_loading {
+        "EN …".to_string()
+    } else if !tr_lang.is_empty() && tr_lang != "en" {
+        format!("{} → EN", tr_lang.to_ascii_uppercase())
+    } else {
+        "EN".to_string()
+    };
+    let tr_w = ui.f.width(f_sm, &tr_lbl) + 20;
+    let tr_r = R::new(srch_r.x - 6 - tr_w, y - 2, tr_w, 21);
+    let tfg = flat_btn_frame(ui, tr_r, tr_on, false, Act::XiniLyricsTranslate, p);
+    ui.cv.text_center(ui.f, f_sm, tr_r, &tr_lbl, tfg);
+
+    ui.cv.fill(R::new(b.x, y + 23, b.w, 1), p.border.alpha(0.55));
+    y += 30;
+
+    let stage = R::new(b.x, y, b.w, (b.bottom() - y).max(200));
+
+    // ── LEFT COLUMN (380px): Album Box WITH Progress Loader + Title + Bar + Controls ──
+    let left_w = 380;
+    let left = R::new(stage.x, stage.y, left_w, stage.h);
+    let box_sz = 286; // 260x260 crisp cover + clockwise perimeter progress loader & spark!
+    let block_h = box_sz + 16 + 26 + 20 + 24 + 28 + 34;
+    let mut ly = left.y + ((left.h - block_h) / 2).max(4);
+    let lcx = left.x + left.w / 2;
+    let prog_pct = (prog * 100.0).round() as u8;
+
+    let art_r = R::new(lcx - box_sz / 2, ly, box_sz, box_sz);
+    draw_album_box(ui, st, art_r, prog, prog_pct, play_p, audio_live, elapsed, p);
+    ly += box_sz + 16;
+
+    let title = if m.title.is_empty() {
+        "No Media Playing".to_string()
+    } else {
+        trunc(&m.title, 28)
+    };
+    ui.cv.text_center(ui.f, font::px(22), R::new(left.x + 12, ly, left.w - 24, 26), &title, p.text);
+    ly += 26;
+
+    let artist = if m.artist.is_empty() {
+        "PLAY AUDIO IN ANY MPRIS APP".to_string()
+    } else {
+        trunc(&m.artist, 36)
+    };
+    ui.cv.text_center(ui.f, PX, R::new(left.x + 12, ly, left.w - 24, 18), &artist, p.text_dim);
+    ly += 26;
+
+    // Progress Bar with left elapsed / right total timestamps
+    let bar_full_w = 312;
+    let bx = lcx - bar_full_w / 2;
+    let cur_t = yami_px::clock(live_pos);
+    let tot_t = if m.length > 0.5 {
+        yami_px::clock(m.length)
+    } else {
+        "--:--".into()
+    };
+    let time_w = 42;
+    ui.cv.text_in(
+        ui.f,
+        f_sm,
+        R::new(bx, ly + 2, time_w, 16),
+        &cur_t,
+        if st.seek.is_some() { p.accent } else { p.text_dim },
+    );
+    ui.cv.text_right(
+        ui.f,
+        f_sm,
+        R::new(bx + bar_full_w - time_w, ly + 2, time_w, 16),
+        &tot_t,
+        p.text_mut,
+    );
+
+    let tl_r = R::new(bx + time_w + 6, ly, bar_full_w - (time_w + 6) * 2, 20);
+    let hov = ui.hover(tl_r) || st.seek.is_some();
+    let pad_x = 5;
+    let usable = (tl_r.w - pad_x * 2).max(1);
+    let cy = tl_r.cy();
+    let head_x = tl_r.x + pad_x + (usable as f32 * prog).round() as i32;
+    ui.cv.fill(R::new(tl_r.x + pad_x, cy, usable, 3), if hov { p.text_dim } else { p.border });
+    ui.cv.fill(R::new(tl_r.x + pad_x, cy, (head_x - (tl_r.x + pad_x)).max(0), 3), p.accent);
+    diamond(ui, head_x, cy + 1, if hov { 7 } else { 5 }, p.accent.alpha(0.35));
+    diamond(ui, head_x, cy + 1, if hov { 5 } else { 4 }, C::hex(0xffffff));
+    ui.zone(tl_r, Act::MediaSeek, Cur::Pointer);
+    ly += 28;
+
+    // Transport Controls Row: [Lyrics]   [shuffle] [prev] [pause/play] [next] [repeat]   [mute]
+    let btn_h = 30;
+    let lyr_icon_r = R::new(bx, ly, 30, btn_h);
+    flat_btn(ui, lyr_icon_r, "", "music", true, false, Act::XiniLyrics, p);
+
+    let vol_icon_r = R::new(bx + bar_full_w - 30, ly, 30, btn_h);
+    flat_btn(
+        ui,
+        vol_icon_r,
+        "",
+        if a.muted { "mute" } else { "speaker" },
+        false,
+        a.muted,
+        Act::VolMute,
+        p,
+    );
+
+    let grp_w = 30 + 6 + 30 + 6 + 38 + 6 + 30 + 6 + 30;
+    let mut tx = lcx - grp_w / 2;
+    let sh_r = R::new(tx, ly, 30, btn_h);
+    let sh_fg = flat_btn_frame(ui, sh_r, shuffle, false, Act::XiniShuffle, p);
+    glyph_shuffle(ui, sh_r, sh_fg);
+    tx += 36;
+
+    flat_btn(ui, R::new(tx, ly, 30, btn_h), "", "prev", false, false, Act::MediaPrev, p);
+    tx += 36;
+
+    flat_btn_blend(
+        ui,
+        R::new(tx, ly, 38, btn_h),
+        "",
+        if is_playing { "pause" } else { "play" },
+        play_p,
+        Act::MediaPlay,
+        p,
+    );
+    tx += 44;
+
+    flat_btn(ui, R::new(tx, ly, 30, btn_h), "", "next", false, false, Act::MediaNext, p);
+    tx += 36;
+
+    let lp_r = R::new(tx, ly, 30, btn_h);
+    let lp_fg = flat_btn_frame(ui, lp_r, loop_on, false, Act::XiniLoop, p);
+    glyph_repeat(ui, lp_r, lp_fg);
+
+    // ── RIGHT FULL-SPACE STAGE (~670px): Synced Glowing Lyrics ──────────────
+    let lyr_x = left.right() + 26;
+    let lyr_r = R::new(lyr_x, stage.y + 8, (stage.right() - lyr_x - 10).max(240), stage.h - 16);
+    draw_lyrics_stage(ui, st, lyr_r, dt, live_pos, is_playing, p);
+}
+
+fn draw_lyrics_stage(
+    ui: &mut Ui,
+    st: &State,
+    r: R,
+    dt: f32,
+    live_pos: f64,
+    is_playing: bool,
+    p: Pal,
+) {
+    let m = &st.media;
+    let ly = &st.lyrics;
+    let f_sm = font::px(12);
+
+    if m.title.is_empty() {
+        ui.cv.text_center(ui.f, font::px(20), r, "Play a track to see live lyrics", p.text_mut);
+        return;
+    }
+
+    if !ly.done {
+        ui.cv.text_center(ui.f, font::px(20), r, "Searching for synced lyrics…", p.text_dim);
+        return;
+    }
+
+    if ly.lines.is_empty() {
+        let mid_y = r.cy() - 20;
+        ui.cv.text_in(ui.f, font::px(22), R::new(r.x, mid_y, r.w, 28), "No lyrics found for this track", p.text_dim);
+        let hint = if !st.set.lyrics_net {
+            "Enable 'Lyrics from network' in Settings → Agents to fetch online synced lyrics."
+        } else {
+            "No local .lrc file or online match was returned."
+        };
+        ui.cv.text_in(ui.f, PX, R::new(r.x, mid_y + 34, r.w, 22), hint, p.text_mut);
+        return;
+    }
+
+    // Trigger batched English translation once per track when enabled
+    ensure_lyrics_translation(&ly.key, &ly.lines);
+
+    let f_act = font::px(28);
+    let f_near = font::px(24);
+    let f_tr_act = font::px(16);
+    let f_tr_near = font::px(14);
+    let lh_act = ui.f.line(f_act) + 7;
+    let lh_near = ui.f.line(f_near) + 7;
+    let lh_tr_act = ui.f.line(f_tr_act) + 4;
+    let lh_tr_near = ui.f.line(f_tr_near) + 4;
+    let gap_block = 18;
+    let cur = ly.now(live_pos);
+
+    let (scroll_y_prev, line_prog, tr_on, tr_lang, tr_lines) = {
+        let mut s = state().lock().unwrap();
+        if s.lyrics_track_key != ly.key {
+            s.lyrics_track_key = ly.key.clone();
+            s.lyrics_scroll_y = 0.0;
+            s.lyrics_last_idx = None;
+            s.lyrics_prog_smooth = 0.0;
+        }
+        if ly.synced {
+            if cur != s.lyrics_last_idx || live_pos + 0.35 < s.lyrics_line_start {
+                s.lyrics_last_idx = cur;
+                s.lyrics_line_start = live_pos;
+                s.lyrics_prog_smooth = 0.0;
+                s.lyrics_line_dur = match ly.next_in(live_pos) {
+                    Some(rem) if rem > 0.15 => rem.clamp(0.45, 14.0),
+                    _ => {
+                        let tail = if m.length > live_pos { m.length - live_pos } else { 4.0 };
+                        tail.clamp(1.5, 8.0)
+                    }
+                };
+            }
+            let target_prog = if cur.is_some() {
+                let raw = ((live_pos - s.lyrics_line_start) / s.lyrics_line_dur.max(0.3)).clamp(0.0, 1.0) as f32;
+                (raw * 1.06).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let k = 1.0 - (-18.0 * dt).exp();
+            if is_playing || st.seek.is_some() {
+                s.lyrics_prog_smooth += (target_prog - s.lyrics_prog_smooth) * k;
+            }
+            let show_tr = s.lyrics_translate && s.tr_key == ly.key && s.tr_lang != "en";
+            (
+                s.lyrics_scroll_y,
+                s.lyrics_prog_smooth,
+                show_tr,
+                s.tr_lang.clone(),
+                if show_tr { s.tr_lines.clone() } else { Vec::new() },
+            )
+        } else {
+            let show_tr = s.lyrics_translate && s.tr_key == ly.key && s.tr_lang != "en";
+            (
+                s.lyrics_scroll_y,
+                1.0,
+                show_tr,
+                s.tr_lang.clone(),
+                if show_tr { s.tr_lines.clone() } else { Vec::new() },
+            )
+        }
+    };
+
+    struct Block {
+        idx: usize,
+        at: f64,
+        y: i32,
+        h: i32,
+        main_h: i32,
+        lines: Vec<String>,
+        tr_wrapped: Vec<String>,
+        is_cur: bool,
+    }
+
+    let max_text_w = (r.w - 64).max(160);
+    let mut blocks: Vec<Block> = Vec::with_capacity(ly.lines.len());
+    let mut cursor_y = 0i32;
+    let mut cur_center_y: Option<i32> = None;
+
+    for (i, l) in ly.lines.iter().enumerate() {
+        let is_cur = ly.synced && cur == Some(i);
+        let face = if is_cur { f_act } else { f_near };
+        let lh = if is_cur { lh_act } else { lh_near };
+        let raw_txt = l.text.trim();
+        let en_txt = if tr_on {
+            tr_lines.get(i).map(|s| s.trim()).filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        // When EN translation is ON for a non-English line: English is the MAIN glowing line
+        // and the original language sits softly below it.
+        let (primary_txt, sub_txt): (&str, Option<&str>) = match en_txt {
+            Some(en) if !raw_txt.is_empty() => (en, Some(raw_txt)),
+            _ => {
+                let d = if raw_txt.is_empty() {
+                    if is_cur { "• • •" } else { "" }
+                } else {
+                    raw_txt
+                };
+                (d, None)
+            }
+        };
+        let wrapped: Vec<String> = if primary_txt.is_empty() {
+            vec![String::new()]
+        } else {
+            ui.f.wrap(face, primary_txt, max_text_w, 3)
+        };
+        let main_h = (wrapped.len() as i32 * lh).max(lh);
+        let tr_wrapped: Vec<String> = match sub_txt {
+            Some(sub) => ui.f.wrap(if is_cur { f_tr_act } else { f_tr_near }, sub, max_text_w, 2),
+            None => Vec::new(),
+        };
+        let tr_h = if tr_wrapped.is_empty() {
+            0
+        } else {
+            2 + tr_wrapped.len() as i32 * if is_cur { lh_tr_act } else { lh_tr_near }
+        };
+        let bh = main_h + tr_h;
+        if is_cur {
+            cur_center_y = Some(cursor_y + bh / 2);
+        }
+        blocks.push(Block {
+            idx: i,
+            at: l.at,
+            y: cursor_y,
+            h: bh,
+            main_h,
+            lines: wrapped,
+            tr_wrapped,
+            is_cur,
+        });
+        cursor_y += bh + gap_block;
+    }
+    let total_h = cursor_y.max(1);
+
+    let focal_offset = (r.h as f32 * 0.44) as i32;
+    let target_scroll = if ly.synced {
+        match cur_center_y {
+            Some(cy) => (cy - focal_offset) as f32,
+            None => -40.0,
+        }
+    } else {
+        let k = if m.length > 0.5 {
+            (live_pos / m.length).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        (total_h - r.h).max(0) as f32 * k
+    };
+
+    let scroll_y = {
+        let mut s = state().lock().unwrap();
+        let k = 1.0 - (-8.5 * dt).exp();
+        s.lyrics_scroll_y = scroll_y_prev + (target_scroll - scroll_y_prev) * k;
+        if (target_scroll - s.lyrics_scroll_y).abs() < 0.35 {
+            s.lyrics_scroll_y = target_scroll;
+        }
+        s.lyrics_scroll_y.round() as i32
+    };
+
+    let base_ink = if p.is_light { C::hex(0x12151c) } else { C::hex(0xffffff) };
+    let glow_col = if p.is_light { p.accent } else { C::hex(0xffffff).lerp(p.accent, 0.25) };
+    let tr_ink = base_ink.lerp(p.accent, 0.35);
+
+    ui.cv.push_clip(r);
+
+    for blk in &blocks {
+        let draw_y = r.y + blk.y - scroll_y;
+        if draw_y + blk.h < r.y - 40 || draw_y > r.bottom() + 40 {
+            continue;
+        }
+
+        let mid_y = draw_y + blk.h / 2;
+        let top_fade = ((mid_y - r.y) as f32 / 78.0).clamp(0.0, 1.0);
+        let bot_fade = ((r.bottom() - mid_y) as f32 / 78.0).clamp(0.0, 1.0);
+        let edge_fade = top_fade.min(bot_fade);
+
+        // Click-to-seek zone + subtle hover highlight & timestamp readout for synced lines
+        let row_r = R::new(r.x, draw_y - 4, r.w - 4, blk.h + 8);
+        let can_seek = ly.synced && blk.at >= 0.0;
+        let hov = can_seek && ui.hover(row_r);
+        if can_seek {
+            if hov {
+                ui.cv.fill(row_r, p.accent.alpha(0.10 * edge_fade));
+                let ts = yami_px::clock(blk.at);
+                ui.cv.text_right(
+                    ui.f,
+                    f_sm,
+                    R::new(r.x, draw_y + 4, r.w - 10, 16),
+                    &ts,
+                    p.accent.alpha(0.92 * edge_fade),
+                );
+            }
+            ui.zone(row_r, Act::XiniLyricsSeek(blk.idx), Cur::Pointer);
+        }
+
+        if blk.is_cur {
+            let widths: Vec<i32> = blk.lines.iter().map(|s| ui.f.width(f_act, s)).collect();
+            let total_w: i32 = widths.iter().sum::<i32>().max(1);
+            let mut lit_px = (total_w as f32 * line_prog).round() as i32;
+
+            for (li, (line_str, lw)) in blk.lines.iter().zip(widths.iter()).enumerate() {
+                if line_str.is_empty() {
+                    continue;
+                }
+                let ly_pos = draw_y + li as i32 * lh_act;
+                let lx_pos = r.x + 6;
+
+                ui.cv.text(ui.f, f_act, lx_pos, ly_pos, line_str, base_ink.alpha(0.34 * edge_fade));
+
+                let sung_w = lit_px.clamp(0, *lw + 8);
+                lit_px = (lit_px - *lw).max(0);
+                if sung_w > 0 {
+                    let clip_r = R::new(lx_pos - 4, ly_pos - 4, sung_w + 6, lh_act + 8).inter(&r);
+                    if clip_r.w > 0 && clip_r.h > 0 {
+                        ui.cv.push_clip(clip_r);
+                        let h2 = glow_col.alpha(0.09 * edge_fade);
+                        ui.cv.text(ui.f, f_act, lx_pos - 2, ly_pos, line_str, h2);
+                        ui.cv.text(ui.f, f_act, lx_pos + 2, ly_pos, line_str, h2);
+                        ui.cv.text(ui.f, f_act, lx_pos, ly_pos - 2, line_str, h2);
+                        ui.cv.text(ui.f, f_act, lx_pos, ly_pos + 2, line_str, h2);
+                        let h1 = glow_col.alpha(0.24 * edge_fade);
+                        ui.cv.text(ui.f, f_act, lx_pos - 1, ly_pos, line_str, h1);
+                        ui.cv.text(ui.f, f_act, lx_pos + 1, ly_pos, line_str, h1);
+                        ui.cv.text(ui.f, f_act, lx_pos, ly_pos - 1, line_str, h1);
+                        ui.cv.text(ui.f, f_act, lx_pos, ly_pos + 1, line_str, h1);
+                        ui.cv.text(ui.f, f_act, lx_pos, ly_pos, line_str, base_ink.alpha(0.98 * edge_fade));
+                        ui.cv.pop_clip();
+                    }
+                }
+            }
+            // English translation softly glowing directly beneath active line
+            for (ti, tr_str) in blk.tr_wrapped.iter().enumerate() {
+                let ty_pos = draw_y + blk.main_h + 2 + ti as i32 * lh_tr_act;
+                ui.cv.text(ui.f, f_tr_act, r.x + 8, ty_pos, tr_str, tr_ink.alpha(0.84 * edge_fade));
+            }
+        } else {
+            let alpha_base = if hov {
+                0.78
+            } else if let Some(c) = cur {
+                let dist = blk.idx.abs_diff(c);
+                let is_past = blk.idx < c;
+                match (dist, is_past) {
+                    (1, false) => 0.46,
+                    (1, true) => 0.28,
+                    (2, false) => 0.26,
+                    (2, true) => 0.17,
+                    (3, _) => 0.12,
+                    _ => 0.08,
+                }
+            } else {
+                0.55
+            };
+            let a_fin = (alpha_base * edge_fade).clamp(0.0, 1.0);
+            if a_fin > 0.02 {
+                let soft_blur = !hov && cur.is_some_and(|c| blk.idx.abs_diff(c) >= 2);
+                for (li, line_str) in blk.lines.iter().enumerate() {
+                    if line_str.is_empty() {
+                        continue;
+                    }
+                    let ly_pos = draw_y + li as i32 * lh_near;
+                    let lx_pos = r.x + 6;
+                    if soft_blur {
+                        let bcol = base_ink.alpha(a_fin * 0.42);
+                        ui.cv.text(ui.f, f_near, lx_pos - 1, ly_pos, line_str, bcol);
+                        ui.cv.text(ui.f, f_near, lx_pos + 1, ly_pos, line_str, bcol);
+                    }
+                    ui.cv.text(ui.f, f_near, lx_pos, ly_pos, line_str, base_ink.alpha(a_fin));
+                }
+                for (ti, tr_str) in blk.tr_wrapped.iter().enumerate() {
+                    let ty_pos = draw_y + blk.main_h + 2 + ti as i32 * lh_tr_near;
+                    ui.cv.text(ui.f, f_tr_near, r.x + 8, ty_pos, tr_str, tr_ink.alpha(a_fin * 0.72));
+                }
+            }
+        }
+    }
+
+    let foot_y = r.y + total_h - scroll_y + 4;
+    if foot_y >= r.y && foot_y < r.bottom() - 16 {
+        let foot = if ly.synced && tr_on && !tr_lang.is_empty() && tr_lang != "en" {
+            format!("Synced lyrics · Click any line to seek · {} → EN", tr_lang.to_ascii_uppercase())
+        } else if ly.synced {
+            "Synced lyrics · Click any line to seek".to_string()
+        } else {
+            "Plain lyrics".to_string()
+        };
+        ui.cv.text_in(ui.f, f_sm, R::new(r.x + 6, foot_y, r.w - 12, 16), &foot, p.text_mut.alpha(0.70));
+    }
+
+    ui.cv.pop_clip();
+}
+
+// ── 900x300 LIVE GLOWING LYRICS DESKTOP WIDGET (Zero Idle CPU When Paused) ──
+
+pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, r: R, accent: C, framed: bool, show_label: bool) {
+    let m = &st.media;
+    let ly = &st.lyrics;
+    let is_playing = m.playing();
+    let live_pos = st
+        .seek
+        .map(|f| f as f64 * m.length)
+        .unwrap_or_else(|| m.now_pos());
+
+    let f_sm = font::px(12);
+    let compact = r.h < 250;
+    let f_act = font::px(if compact { 26 } else { 32 });
+    let f_near = font::px(if compact { 19 } else { 22 });
+    let f_sub_act = font::px(if compact { 14 } else { 16 });
+    let f_sub_near = font::px(if compact { 12 } else { 14 });
+    let lh_act = ui.f.line(f_act) + 6;
+    let lh_near = ui.f.line(f_near) + 6;
+    let lh_sub_act = ui.f.line(f_sub_act) + 4;
+    let lh_sub_near = ui.f.line(f_sub_near) + 4;
+    let gap_block = if compact { 12 } else { 16 };
+
+    let base_ink = if ui.t.light { C::hex(0x111318) } else { C::hex(0xffffff) };
+    let glow_col = if ui.t.light { accent } else { C::hex(0xffffff).lerp(accent, 0.25) };
+    let sub_ink = base_ink.lerp(accent, 0.32);
+    let hov_widget = ui.hover(r);
+
+    // Optional slim floating header (track title + [EN] toggle pill) on hover or when label is enabled
+    let mut stage = r;
+    if show_label || hov_widget {
+        let (tr_on, tr_loading, tr_lang) = {
+            let s = state().lock().unwrap();
+            (s.lyrics_translate, s.tr_loading, s.tr_lang.clone())
+        };
+        let tr_lbl = if !tr_on {
+            "EN OFF".to_string()
+        } else if tr_loading {
+            "EN …".to_string()
+        } else if !tr_lang.is_empty() && tr_lang != "en" {
+            format!("{} → EN", tr_lang.to_ascii_uppercase())
+        } else {
+            "EN".to_string()
+        };
+        let tr_w = ui.f.width(f_sm, &tr_lbl) + 18;
+        let tr_r = R::new(r.right() - tr_w, r.y, tr_w, 20);
+        let p_tmp = palette(ui);
+        let tfg = flat_btn_frame(ui, tr_r, tr_on, false, Act::XiniLyricsTranslate, p_tmp);
+        ui.cv.text_center(ui.f, f_sm, tr_r, &tr_lbl, tfg);
+
+        if !m.title.is_empty() {
+            let hdr = if m.artist.is_empty() {
+                trunc(&m.title, 48)
+            } else {
+                trunc(&format!("{}  ·  {}", m.title, m.artist), 56)
+            };
+            ui.cv.text_in(
+                ui.f,
+                f_sm,
+                R::new(r.x + 2, r.y + 2, (tr_r.x - r.x - 10).max(60), 18),
+                &hdr,
+                base_ink.alpha(if framed { 0.58 } else { 0.70 }),
+            );
+        }
+        stage = R::new(r.x, r.y + 26, r.w, (r.h - 26).max(80));
+    }
+
+    if m.title.is_empty() {
+        ui.cv.text_center(ui.f, font::px(18), stage, "Play music to see live lyrics", base_ink.alpha(0.45));
+        return;
+    }
+
+    if !ly.done {
+        ui.anim = true;
+        ui.cv.text_center(ui.f, font::px(18), stage, "Loading synced lyrics…", base_ink.alpha(0.55));
+        return;
+    }
+
+    if ly.lines.is_empty() {
+        ui.cv.text_center(ui.f, font::px(18), stage, &trunc(&m.title, 44), base_ink.alpha(0.55));
+        return;
+    }
+
+    ensure_lyrics_translation(&ly.key, &ly.lines);
+    let cur = ly.now(live_pos);
+
+    let (dt, scroll_prev, line_prog, tr_on, tr_loading, tr_lines) = {
+        let mut s = state().lock().unwrap();
+        let now = Instant::now();
+        let dt = now.duration_since(s.w_last_frame).as_secs_f32().clamp(0.001, 0.05);
+        s.w_last_frame = now;
+
+        if s.w_track_key != ly.key {
+            s.w_track_key = ly.key.clone();
+            s.w_scroll_y = 0.0;
+            s.w_last_idx = None;
+            s.w_prog_smooth = 0.0;
+        }
+        if ly.synced {
+            if cur != s.w_last_idx || live_pos + 0.35 < s.w_line_start {
+                s.w_last_idx = cur;
+                s.w_line_start = live_pos;
+                s.w_prog_smooth = 0.0;
+                s.w_line_dur = match ly.next_in(live_pos) {
+                    Some(rem) if rem > 0.15 => rem.clamp(0.45, 14.0),
+                    _ => {
+                        let tail = if m.length > live_pos { m.length - live_pos } else { 4.0 };
+                        tail.clamp(1.5, 8.0)
+                    }
+                };
+            }
+            let target_prog = if cur.is_some() {
+                let raw = ((live_pos - s.w_line_start) / s.w_line_dur.max(0.3)).clamp(0.0, 1.0) as f32;
+                (raw * 1.06).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let k = 1.0 - (-18.0 * dt).exp();
+            if is_playing || st.seek.is_some() {
+                s.w_prog_smooth += (target_prog - s.w_prog_smooth) * k;
+            }
+        } else {
+            s.w_prog_smooth = 1.0;
+        }
+        let show_tr = s.lyrics_translate && s.tr_key == ly.key && s.tr_lang != "en";
+        (
+            dt,
+            s.w_scroll_y,
+            s.w_prog_smooth,
+            show_tr,
+            s.tr_loading,
+            if show_tr { s.tr_lines.clone() } else { Vec::new() },
+        )
+    };
+
+    struct WBlock {
+        idx: usize,
+        at: f64,
+        y: i32,
+        h: i32,
+        main_h: i32,
+        lines: Vec<String>,
+        sub_lines: Vec<String>,
+        is_cur: bool,
+    }
+
+    let max_text_w = (stage.w - 32).max(200);
+    let mut blocks: Vec<WBlock> = Vec::with_capacity(ly.lines.len());
+    let mut cursor_y = 0i32;
+    let mut cur_center_y: Option<i32> = None;
+
+    for (i, l) in ly.lines.iter().enumerate() {
+        let is_cur = ly.synced && cur == Some(i);
+        let face = if is_cur { f_act } else { f_near };
+        let lh = if is_cur { lh_act } else { lh_near };
+        let raw_txt = l.text.trim();
+        let en_txt = if tr_on {
+            tr_lines.get(i).map(|s| s.trim()).filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let (primary_txt, sub_txt): (&str, Option<&str>) = match en_txt {
+            Some(en) if !raw_txt.is_empty() => (en, Some(raw_txt)),
+            _ => {
+                let d = if raw_txt.is_empty() {
+                    if is_cur { "• • •" } else { "" }
+                } else {
+                    raw_txt
+                };
+                (d, None)
+            }
+        };
+        let wrapped: Vec<String> = if primary_txt.is_empty() {
+            vec![String::new()]
+        } else {
+            ui.f.wrap(face, primary_txt, max_text_w, 2)
+        };
+        let main_h = (wrapped.len() as i32 * lh).max(lh);
+        let sub_lines: Vec<String> = match sub_txt {
+            Some(sub) => ui.f.wrap(if is_cur { f_sub_act } else { f_sub_near }, sub, max_text_w, 2),
+            None => Vec::new(),
+        };
+        let sub_h = if sub_lines.is_empty() {
+            0
+        } else {
+            2 + sub_lines.len() as i32 * if is_cur { lh_sub_act } else { lh_sub_near }
+        };
+        let bh = main_h + sub_h;
+        if is_cur {
+            cur_center_y = Some(cursor_y + bh / 2);
+        }
+        blocks.push(WBlock {
+            idx: i,
+            at: l.at,
+            y: cursor_y,
+            h: bh,
+            main_h,
+            lines: wrapped,
+            sub_lines,
+            is_cur,
+        });
+        cursor_y += bh + gap_block;
+    }
+    let total_h = cursor_y.max(1);
+
+    let focal_offset = stage.h / 2;
+    let target_scroll = if ly.synced {
+        match cur_center_y {
+            Some(cy) => (cy - focal_offset) as f32,
+            None => -(stage.h as f32 * 0.15),
+        }
+    } else {
+        let k = if m.length > 0.5 {
+            (live_pos / m.length).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        (total_h - stage.h).max(0) as f32 * k
+    };
+
+    let (scroll_y, scroll_moving) = {
+        let mut s = state().lock().unwrap();
+        let k = 1.0 - (-9.0 * dt).exp();
+        s.w_scroll_y = scroll_prev + (target_scroll - scroll_prev) * k;
+        let moving = (target_scroll - s.w_scroll_y).abs() >= 0.4;
+        if !moving {
+            s.w_scroll_y = target_scroll;
+        }
+        (s.w_scroll_y.round() as i32, moving)
+    };
+
+    // Only animate at vsync when music is actively playing, translating, or settling scroll
+    if is_playing || scroll_moving || tr_loading {
+        ui.anim = true;
+    }
+
+    ui.cv.push_clip(stage);
+    for blk in &blocks {
+        let draw_y = stage.y + blk.y - scroll_y;
+        if draw_y + blk.h < stage.y - 24 || draw_y > stage.bottom() + 24 {
+            continue;
+        }
+        let mid_y = draw_y + blk.h / 2;
+        let top_fade = ((mid_y - stage.y) as f32 / 56.0).clamp(0.0, 1.0);
+        let bot_fade = ((stage.bottom() - mid_y) as f32 / 56.0).clamp(0.0, 1.0);
+        let edge_fade = top_fade.min(bot_fade);
+
+        let row_r = R::new(stage.x + 8, draw_y - 3, stage.w - 16, blk.h + 6);
+        let can_seek = ly.synced && blk.at >= 0.0;
+        let hov = can_seek && ui.hover(row_r);
+        if can_seek {
+            if hov {
+                ui.cv.fill(row_r, accent.alpha(0.10 * edge_fade));
+            }
+            ui.zone(row_r, Act::XiniLyricsSeek(blk.idx), Cur::Pointer);
+        }
+
+        if blk.is_cur {
+            let widths: Vec<i32> = blk.lines.iter().map(|s| ui.f.width(f_act, s)).collect();
+            let total_w: i32 = widths.iter().sum::<i32>().max(1);
+            let mut lit_px = (total_w as f32 * line_prog).round() as i32;
+
+            for (li, (line_str, lw)) in blk.lines.iter().zip(widths.iter()).enumerate() {
+                if line_str.is_empty() {
+                    continue;
+                }
+                let ly_pos = draw_y + li as i32 * lh_act;
+                let lx_pos = stage.x + (stage.w - *lw) / 2;
+
+                // Unsung muted text
+                ui.cv.text(ui.f, f_act, lx_pos, ly_pos, line_str, base_ink.alpha(0.34 * edge_fade));
+
+                // Progressive glowing sweep clipped left-to-right
+                let sung_w = lit_px.clamp(0, *lw + 8);
+                lit_px = (lit_px - *lw).max(0);
+                if sung_w > 0 {
+                    let clip_r = R::new(lx_pos - 4, ly_pos - 4, sung_w + 6, lh_act + 8).inter(&stage);
+                    if clip_r.w > 0 && clip_r.h > 0 {
+                        ui.cv.push_clip(clip_r);
+                        let h2 = glow_col.alpha(0.11 * edge_fade);
+                        ui.cv.text(ui.f, f_act, lx_pos - 2, ly_pos, line_str, h2);
+                        ui.cv.text(ui.f, f_act, lx_pos + 2, ly_pos, line_str, h2);
+                        ui.cv.text(ui.f, f_act, lx_pos, ly_pos - 2, line_str, h2);
+                        ui.cv.text(ui.f, f_act, lx_pos, ly_pos + 2, line_str, h2);
+                        let h1 = glow_col.alpha(0.26 * edge_fade);
+                        ui.cv.text(ui.f, f_act, lx_pos - 1, ly_pos, line_str, h1);
+                        ui.cv.text(ui.f, f_act, lx_pos + 1, ly_pos, line_str, h1);
+                        ui.cv.text(ui.f, f_act, lx_pos, ly_pos - 1, line_str, h1);
+                        ui.cv.text(ui.f, f_act, lx_pos, ly_pos + 1, line_str, h1);
+                        ui.cv.text(ui.f, f_act, lx_pos, ly_pos, line_str, base_ink.alpha(0.98 * edge_fade));
+                        ui.cv.pop_clip();
+                    }
+                }
+            }
+            for (si, sub_str) in blk.sub_lines.iter().enumerate() {
+                let sw = ui.f.width(f_sub_act, sub_str);
+                let sx = stage.x + (stage.w - sw) / 2;
+                let sy = draw_y + blk.main_h + 2 + si as i32 * lh_sub_act;
+                ui.cv.text(ui.f, f_sub_act, sx, sy, sub_str, sub_ink.alpha(0.76 * edge_fade));
+            }
+        } else {
+            let alpha_base = if hov {
+                0.78
+            } else if let Some(c) = cur {
+                let dist = blk.idx.abs_diff(c);
+                let is_past = blk.idx < c;
+                match (dist, is_past) {
+                    (1, false) => 0.44,
+                    (1, true) => 0.28,
+                    (2, _) => 0.16,
+                    _ => 0.08,
+                }
+            } else {
+                0.55
+            };
+            let a_fin = (alpha_base * edge_fade).clamp(0.0, 1.0);
+            if a_fin > 0.02 {
+                for (li, line_str) in blk.lines.iter().enumerate() {
+                    if line_str.is_empty() {
+                        continue;
+                    }
+                    let lw = ui.f.width(f_near, line_str);
+                    let lx_pos = stage.x + (stage.w - lw) / 2;
+                    let ly_pos = draw_y + li as i32 * lh_near;
+                    ui.cv.text(ui.f, f_near, lx_pos, ly_pos, line_str, base_ink.alpha(a_fin));
+                }
+                for (si, sub_str) in blk.sub_lines.iter().enumerate() {
+                    let sw = ui.f.width(f_sub_near, sub_str);
+                    let sx = stage.x + (stage.w - sw) / 2;
+                    let sy = draw_y + blk.main_h + 2 + si as i32 * lh_sub_near;
+                    ui.cv.text(ui.f, f_sub_near, sx, sy, sub_str, sub_ink.alpha(a_fin * 0.68));
+                }
+            }
+        }
+    }
+    ui.cv.pop_clip();
+}
+
+// ── 1:1 Zenith Right Side Panel (300px wide, Translucent Glass Blur Preserved) ─
 
 #[allow(clippy::too_many_arguments)]
 fn draw_right_rail(
@@ -467,30 +3144,30 @@ fn draw_right_rail(
     let meta = host_meta();
     ui.cv.fill(r, p.side_bg);
 
-    // Top-left & bottom-right diagonal corner slashes (matching HubSidePanel)
     let slash_c = p.accent.alpha(0.55);
-    for i in 0..=22 {
-        ui.cv.fill(R::new(r.x + 12 + i, r.y + 34 - i, 1, 1), slash_c);
-        ui.cv.fill(R::new(r.right() - 34 + i, r.bottom() - 12 - i, 1, 1), slash_c);
+    for i in 0..=24 {
+        ui.cv.fill(R::new(r.x + 12 + i, r.y + 36 - i, 1, 1), slash_c);
+        ui.cv.fill(R::new(r.right() - 36 + i, r.bottom() - 12 - i, 1, 1), slash_c);
     }
 
     let cx = r.x + r.w / 2;
-    let bar_w = (r.w - 36).clamp(160, 224);
-    let mut y = r.y + 18;
+    let bar_w = (r.w - 60).clamp(180, 240);
 
-    // Diamond Avatar (or Zenith double-outlined initial emblem)
-    let av_sz = 84;
+    let content_h = 446;
+    let mut y = r.y + ((r.h - content_h) / 2).max(20);
+
+    let av_sz = 88;
     let av_cy = y + av_sz / 2;
     if let Some(img) = &meta.avatar {
-        diamond(ui, cx, av_cy, 43, p.accent.alpha(0.85));
-        diamond(ui, cx, av_cy, 41, p.well);
+        diamond(ui, cx, av_cy, 45, p.accent.alpha(0.85));
+        diamond(ui, cx, av_cy, 43, p.well);
         ui.cv.image(img, cx - av_sz / 2, av_cy - av_sz / 2, 1.0);
-        diamond_outline(ui, cx, av_cy, 42, p.accent.alpha(0.85));
+        diamond_outline(ui, cx, av_cy, 44, p.accent.alpha(0.85));
     } else {
-        diamond(ui, cx, av_cy, 41, p.well);
-        diamond_outline(ui, cx, av_cy, 41, p.accent.alpha(0.85));
-        diamond_outline(ui, cx, av_cy, 35, p.text.alpha(0.20));
-        diamond(ui, cx, av_cy + 39, 3, p.accent);
+        diamond(ui, cx, av_cy, 43, p.well);
+        diamond_outline(ui, cx, av_cy, 43, p.accent.alpha(0.85));
+        diamond_outline(ui, cx, av_cy, 37, p.text.alpha(0.20));
+        diamond(ui, cx, av_cy + 41, 3, p.accent);
         ui.cv.text_center(
             ui.f,
             font::px(28),
@@ -501,7 +3178,6 @@ fn draw_right_rail(
     }
     y += av_sz + 12;
 
-    // user@host + compositor · uptime
     ui.cv.text_center(ui.f, PX, R::new(r.x, y, r.w, 18), &meta.user_host, p.text);
     y += 18;
     let up_secs = std::fs::read_to_string("/proc/uptime")
@@ -512,18 +3188,15 @@ fn draw_right_rail(
     ui.cv.text_center(ui.f, f_sm, R::new(r.x, y, r.w, 16), &sub_txt, p.text_mut);
     y += 22;
 
-    // Divider
     ui.cv.fill(R::new(cx - bar_w / 2, y, bar_w, 1), p.border);
-    y += 14;
+    y += 16;
 
-    // 1:1 Analytical SDF Analog Clock Dial (158x158)
     let dial_sz = DIAL_SZ as i32;
     if let Some(img) = dial_img {
         ui.cv.image(img, cx - dial_sz / 2, y, 1.0);
     }
-    y += dial_sz + 14;
+    y += dial_sz + 16;
 
-    // Digital Clock: "6:34" (32px) + ":31" (14px muted) + "PM" (12px secondary)
     let ampm = if hr >= 12 { "PM" } else { "AM" };
     let h12 = match hr % 12 {
         0 => 12,
@@ -531,19 +3204,19 @@ fn draw_right_rail(
     };
     let hm_txt = format!("{h12}:{mn:02}");
     let sec_txt = format!(":{sec:02}");
-    let f_big = font::px(32);
-    let f_sec = font::px(14);
+    let f_big = font::px(34);
+    let f_sec = font::px(15);
+    let f_am = font::px(13);
     let hm_w = ui.f.width(f_big, &hm_txt);
     let sec_w = ui.f.width(f_sec, &sec_txt);
-    let am_w = ui.f.width(f_sm, ampm);
-    let tot_w = hm_w + 5 + sec_w + 5 + am_w;
+    let am_w = ui.f.width(f_am, ampm);
+    let tot_w = hm_w + 6 + sec_w + 6 + am_w;
     let tx = cx - tot_w / 2;
-    ui.cv.text_in(ui.f, f_big, R::new(tx, y, hm_w + 4, 36), &hm_txt, p.text);
-    ui.cv.text_in(ui.f, f_sec, R::new(tx + hm_w + 5, y + 13, sec_w + 4, 20), &sec_txt, p.text_mut);
-    ui.cv.text_in(ui.f, f_sm, R::new(tx + hm_w + 5 + sec_w + 5, y + 15, am_w + 4, 18), ampm, p.text_dim);
-    y += 38;
+    ui.cv.text_in(ui.f, f_big, R::new(tx, y, hm_w + 4, 38), &hm_txt, p.text);
+    ui.cv.text_in(ui.f, f_sec, R::new(tx + hm_w + 6, y + 14, sec_w + 4, 20), &sec_txt, p.text_mut);
+    ui.cv.text_in(ui.f, f_am, R::new(tx + hm_w + 6 + sec_w + 6, y + 16, am_w + 4, 18), ampm, p.text_dim);
+    y += 40;
 
-    // Date line: "Saturday · Dec 12, 2026"
     let wday = weekday_sun0(yr, mo, dy);
     let wname = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][wday];
     let mname = [
@@ -553,7 +3226,6 @@ fn draw_right_rail(
     ui.cv.text_center(ui.f, PX, R::new(r.x, y, r.w, 18), &date_txt, p.accent);
     y += 20;
 
-    // Week, Day-of-Year, % of Day
     let doy = day_of_year(yr, mo, dy);
     let week = ((doy + 6) / 7).clamp(1, 53);
     let day_prog = ((hr * 3600 + mn * 60 + sec) as f32 / 86_400.0).clamp(0.0, 1.0);
@@ -562,7 +3234,6 @@ fn draw_right_rail(
     ui.cv.text_center(ui.f, f_sm, R::new(r.x, y, r.w, 16), &meta_txt, p.text_mut);
     y += 22;
 
-    // Dual Progress Bars (Day Bar + Minute Sweep Bar)
     let bx = cx - bar_w / 2;
     let day_fill = ((bar_w as f32 * day_prog).round() as i32).clamp(4, bar_w);
     ui.cv.fill(R::new(bx, y, bar_w, 3), p.border);
@@ -572,7 +3243,7 @@ fn draw_right_rail(
     ui.cv.fill(R::new(bx, y, min_fill, 2), p.text);
 }
 
-// ── Analytical SDF Anti-Aliased Clock Dial (1:1 port of zenith-ui/src/dial.rs) ─
+// ── Analytical SDF Anti-Aliased Clock Dial ──────────────────────────────────
 
 const DIAL_SZ: usize = 158;
 const DIAL_S: f32 = DIAL_SZ as f32 / 164.0;
@@ -763,17 +3434,13 @@ fn render_sdf_dial(
     let mut buf = vec![0u8; DIAL_SZ * DIAL_SZ * 4];
     let hand_pri: (u8, u8, u8) = if is_light { (18, 22, 32) } else { (255, 255, 255) };
 
-    // 1. Subtle dark backdrop + crisp outer & inner rings
     if !is_light {
-        sdf_disc(&mut buf, DIAL_C, DIAL_C, 75.0 * DIAL_S, (0, 0, 0), 0.55);
+        sdf_disc(&mut buf, DIAL_C, DIAL_C, 75.0 * DIAL_S, (0, 0, 0), 0.45);
     }
     sdf_ring(&mut buf, DIAL_C, DIAL_C, 75.0 * DIAL_S, 0.72 * DIAL_S, ac_rgb, 0.54);
     sdf_ring(&mut buf, DIAL_C, DIAL_C, 55.0 * DIAL_S, 0.52 * DIAL_S, hand_pri, 0.16);
-
-    // 2. Smoothly rotating inner square
     sdf_rotated_square(&mut buf, DIAL_C, DIAL_C, 39.0 * DIAL_S, sq_deg, 0.55 * DIAL_S, ac_b_rgb, 0.24);
 
-    // 3. 8 non-cardinal hour ticks
     for i in 0..12 {
         if i % 3 == 0 {
             continue;
@@ -792,7 +3459,6 @@ fn render_sdf_dial(
         );
     }
 
-    // 4. 4 Cardinal Accent Diamonds (12, 3, 6, 9)
     let card_r = 66.8 * DIAL_S;
     let d_sz = 3.8 * DIAL_S;
     sdf_diamond(&mut buf, DIAL_C, DIAL_C - card_r, d_sz, ac_b_rgb, 0.96);
@@ -800,7 +3466,6 @@ fn render_sdf_dial(
     sdf_diamond(&mut buf, DIAL_C, DIAL_C + card_r, d_sz, ac_b_rgb, 0.96);
     sdf_diamond(&mut buf, DIAL_C - card_r, DIAL_C, d_sz, ac_b_rgb, 0.96);
 
-    // 5. Hour Hand
     let hr_ang = (hr * 30.0).to_radians();
     sdf_segment(
         &mut buf,
@@ -813,7 +3478,6 @@ fn render_sdf_dial(
         0.96,
     );
 
-    // 6. Minute Hand
     let min_ang = (min * 6.0).to_radians();
     sdf_segment(
         &mut buf,
@@ -826,7 +3490,6 @@ fn render_sdf_dial(
         0.96,
     );
 
-    // 7. Second Hand + Crisp Tip Dot
     let sec_ang = (sec * 6.0).to_radians();
     let (ss, sc) = (sec_ang.sin(), sec_ang.cos());
     sdf_segment(
@@ -848,7 +3511,6 @@ fn render_sdf_dial(
         0.98,
     );
 
-    // 8. Center Diamond Pivot
     sdf_diamond(&mut buf, DIAL_C, DIAL_C, 5.5 * DIAL_S, ac_b_rgb, 0.98);
     sdf_diamond(&mut buf, DIAL_C, DIAL_C, 3.8 * DIAL_S, hand_pri, 0.98);
 
@@ -878,7 +3540,33 @@ fn weekday_sun0(mut y: i32, m: i32, d: i32) -> usize {
     ((y + y / 4 - y / 100 + y / 400 + t[(m - 1).clamp(0, 11) as usize] + d).rem_euclid(7)) as usize
 }
 
-// ── Left Sound Pane Sections ────────────────────────────────────────────────
+// ── Shared Album Box WITH Clockwise Progress Loader + Artwork Fetch Loader ──
+
+fn perim_pt(tr: R, dist: i32) -> (i32, i32) {
+    let side = tr.w.max(1);
+    let perim = side * 4;
+    let d = dist.rem_euclid(perim);
+    if d <= side {
+        (tr.x + d, tr.y)
+    } else if d <= side * 2 {
+        (tr.right() - 1, tr.y + (d - side))
+    } else if d <= side * 3 {
+        (tr.right() - (d - side * 2), tr.bottom() - 1)
+    } else {
+        (tr.x, tr.bottom() - (d - side * 3))
+    }
+}
+
+fn draw_perim_arc(ui: &mut Ui, tr: R, start: i32, len: i32, c: C) {
+    let side = tr.w.max(1);
+    let perim = side * 4;
+    let steps = (len / 2).max(1);
+    for k in 0..=steps {
+        let d = (start + (k * len) / steps).rem_euclid(perim);
+        let (x, y) = perim_pt(tr, d);
+        ui.cv.fill(R::new(x - 1, y - 1, 2, 2), c);
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn draw_album_box(
@@ -893,13 +3581,27 @@ fn draw_album_box(
     p: Pal,
 ) {
     ui.cv.fill(r, p.well);
-    let tr = r.inset(4);
+    let tr = r.inset(6);
     ui.cv.outline(tr, p.border, 1);
+
+    let art = st.art.get(&st.media.art).cloned().flatten();
+    let art_loading = !st.media.art.is_empty() && art.is_none();
 
     let side = tr.w.max(1);
     let perim = side * 4;
     let lit = (perim as f32 * prog).round() as i32;
-    if lit > 0 || play_p > 0.04 {
+
+    if art_loading {
+        // Active orbiting perimeter progress loader while artwork downloads/decodes
+        let head = ((elapsed * 0.85).fract() * perim as f32).round() as i32;
+        let arc_len = (perim / 4).max(24);
+        draw_perim_arc(ui, tr, head - arc_len, arc_len, p.accent.alpha(0.85));
+        let (tx, ty) = perim_pt(tr, head);
+        diamond(ui, tx, ty, 5, p.accent.alpha(0.32));
+        diamond(ui, tx, ty, 3, p.accent);
+        diamond(ui, tx, ty, 1, C::hex(0xffffff));
+    } else if lit > 0 || play_p > 0.04 {
+        // Clockwise track progress loader around all 4 edges + pulsing diamond spark tip
         let col = p.accent.alpha(0.75 + 0.25 * play_p);
         let top_w = lit.min(side);
         if top_w > 0 {
@@ -917,42 +3619,52 @@ fn draw_album_box(
         if left_h > 0 {
             ui.cv.fill(R::new(tr.x, tr.bottom() - left_h, 2, left_h), col);
         }
-        let (tx, ty) = if lit <= side {
-            (tr.x + lit, tr.y)
-        } else if lit <= side * 2 {
-            (tr.right() - 1, tr.y + (lit - side))
-        } else if lit <= side * 3 {
-            (tr.right() - (lit - side * 2), tr.bottom() - 1)
-        } else {
-            (tr.x, tr.bottom() - (lit - side * 3))
-        };
+        let (tx, ty) = perim_pt(tr, lit);
         let pulse = 0.85 + 0.15 * play_p * (0.5 + 0.5 * (elapsed * 4.8).sin());
-        diamond(ui, tx, ty, (5.5 * pulse).round() as i32, col.alpha(0.28));
-        diamond(ui, tx, ty, (3.4 * pulse).round() as i32, col);
-        diamond(ui, tx, ty, 1, C::hex(0xffffff));
+        diamond(ui, tx, ty, (5.8 * pulse).round() as i32, col.alpha(0.28));
+        diamond(ui, tx, ty, (3.8 * pulse).round() as i32, col);
+        diamond(ui, tx, ty, 2, C::hex(0xffffff));
     }
 
-    let art_r = r.inset(11);
-    let art = st.art.get(&st.media.art).cloned().flatten();
+    let art_r = r.inset(13);
     match &art {
         Some(img) => {
             ui.cv.image_scaled(img, art_r, 1.0);
         }
         None => {
             ui.cv.fill(art_r, p.card);
-            diamond(ui, art_r.x + art_r.w / 2, art_r.cy(), 30, p.accent.alpha(0.14));
-            ui.cv.icon_in("music", R::new(art_r.x, art_r.y - 8, art_r.w, art_r.h), 3, p.accent);
-            ui.cv.text_center(
-                ui.f,
-                font::px(12),
-                R::new(art_r.x, art_r.cy() + 14, art_r.w, 16),
-                if audio_live || play_p > 0.2 { "LIVE" } else { "IDLE" },
-                p.text_mut,
-            );
+            let cx = art_r.x + art_r.w / 2;
+            let cy = art_r.cy();
+            diamond(ui, cx, cy, (art_r.w / 5).clamp(24, 42), p.accent.alpha(0.14));
+            ui.cv.icon_in("music", R::new(art_r.x, art_r.y - 10, art_r.w, art_r.h), 3, p.accent);
+            if art_loading {
+                // Indeterminate slim progress loader bar inside cover while fetching
+                let lw = (art_r.w - 40).max(50);
+                let lx = cx - lw / 2;
+                let ly = cy + 20;
+                ui.cv.fill(R::new(lx, ly, lw, 3), p.border);
+                let seg = (lw / 3).max(16);
+                let ph = (elapsed * 1.4).fract();
+                let sx = lx + ((lw + seg) as f32 * ph) as i32 - seg;
+                let lit_r = R::new(sx, ly, seg, 3).inter(&R::new(lx, ly, lw, 3));
+                if lit_r.w > 0 {
+                    ui.cv.fill(lit_r, p.accent);
+                }
+                ui.cv.text_center(ui.f, font::px(11), R::new(art_r.x, ly + 8, art_r.w, 14), "LOADING", p.text_mut);
+            } else {
+                ui.cv.text_center(
+                    ui.f,
+                    font::px(12),
+                    R::new(art_r.x, cy + 16, art_r.w, 16),
+                    if audio_live || play_p > 0.2 { "LIVE" } else { "IDLE" },
+                    p.text_mut,
+                );
+            }
         }
     }
 
-    let badge = R::new(art_r.right() - 40, art_r.bottom() - 21, 36, 17);
+    // Bottom-right percentage progress badge
+    let badge = R::new(art_r.right() - 42, art_r.bottom() - 22, 37, 17);
     ui.cv.pxbox(badge, &BoxStyle::new(p.well.alpha(0.90), p.accent_rim));
     let pct_s = format!("{prog_pct}%");
     ui.cv.text_center(ui.f, font::px(12), badge, &pct_s, p.text);
@@ -985,53 +3697,51 @@ fn draw_mid_controls(
     };
     let status_lbl = format!("{}  ·  {}", if is_playing { "NOW PLAYING" } else { "PAUSED" }, player_up);
     ui.cv.text_in(ui.f, f_sm, R::new(r.x + 12, y, r.w - 12, 16), &status_lbl, p.text_mut);
-    y += 20;
+    y += 22;
 
     let title = if m.title.is_empty() {
         "No Media Playing".to_string()
     } else {
-        trunc(&m.title, 28)
+        trunc(&m.title, 34)
     };
     ui.cv.text_in(ui.f, f_title, R::new(r.x, y, r.w, 28), &title, p.text);
-    y += 30;
+    y += 32;
 
     let artist = if m.artist.is_empty() {
         "PLAY AUDIO IN ANY MPRIS APP".to_string()
     } else {
-        trunc(&m.artist, 34)
+        trunc(&m.artist, 40)
     };
     ui.cv.text_in(ui.f, PX, R::new(r.x, y, r.w, 18), &artist, p.accent);
-    y += 26;
+    y += 28;
 
-    // Transport buttons
-    let bh = 30;
+    let bh = 34;
     let mut bx = r.x;
-    flat_btn(ui, R::new(bx, y, 30, bh), "", "prev", false, false, Act::MediaPrev, p);
-    bx += 36;
+    flat_btn(ui, R::new(bx, y, 34, bh), "", "prev", false, false, Act::MediaPrev, p);
+    bx += 40;
     flat_btn_blend(
         ui,
-        R::new(bx, y, 92, bh),
+        R::new(bx, y, 100, bh),
         if is_playing { "Pause" } else { "Play" },
         if is_playing { "pause" } else { "play" },
         play_p,
         Act::MediaPlay,
         p,
     );
-    bx += 98;
-    flat_btn(ui, R::new(bx, y, 30, bh), "", "next", false, false, Act::MediaNext, p);
-    bx += 36;
+    bx += 106;
+    flat_btn(ui, R::new(bx, y, 34, bh), "", "next", false, false, Act::MediaNext, p);
+    bx += 40;
 
-    let sh_r = R::new(bx, y, 30, bh);
+    let sh_r = R::new(bx, y, 34, bh);
     let sh_fg = flat_btn_frame(ui, sh_r, shuffle, false, Act::XiniShuffle, p);
     glyph_shuffle(ui, sh_r, sh_fg);
-    bx += 36;
+    bx += 40;
 
-    let lp_r = R::new(bx, y, 30, bh);
+    let lp_r = R::new(bx, y, 34, bh);
     let lp_fg = flat_btn_frame(ui, lp_r, loop_on, false, Act::XiniLoop, p);
     glyph_repeat(ui, lp_r, lp_fg);
 
-    // Timeline
-    let ty = (r.bottom() - 36).max(y + bh + 12);
+    let ty = (r.bottom() - 38).max(y + bh + 14);
     ui.cv.text_in(ui.f, f_sm, R::new(r.x, ty, 100, 15), "TIMELINE", p.text_mut);
     let total_s = if m.length > 0.5 {
         yami_px::clock(m.length)
@@ -1047,9 +3757,9 @@ fn draw_mid_controls(
         if st.seek.is_some() { p.accent } else { p.text },
     );
 
-    let tl_r = R::new(r.x, ty + 16, r.w, 18);
+    let tl_r = R::new(r.x, ty + 18, r.w, 20);
     let hov = ui.hover(tl_r) || st.seek.is_some();
-    let pad_x = 6;
+    let pad_x = 8;
     let usable = (tl_r.w - pad_x * 2).max(1);
     let cy = tl_r.cy();
     let head_x = tl_r.x + pad_x + (usable as f32 * prog).round() as i32;
@@ -1081,7 +3791,8 @@ fn draw_spectrum_col(
         p.text_mut.lerp(p.accent, live_blend),
     );
 
-    let well = R::new(r.x, r.y + 22, r.w, (r.h - 44).max(80));
+    let well_h = (r.h - 46).clamp(90, 166);
+    let well = R::new(r.x, r.y + 22, r.w, well_h);
     ui.cv.pxbox(well, &BoxStyle::new(p.well, p.border));
     let mid_y = well.cy();
     ui.cv.fill(R::new(well.x + 6, mid_y, well.w - 12, 1), p.border.alpha(0.6));
@@ -1103,8 +3814,8 @@ fn draw_spectrum_col(
         ui.cv.fill(R::new(x, y, 4, h.max(2)), p.accent.alpha(alpha));
     }
 
-    let foot_y = well.bottom() + 6;
-    let sink_s = trunc(sink_name, 14);
+    let foot_y = well.bottom() + 8;
+    let sink_s = trunc(sink_name, 16);
     ui.cv.text_in(ui.f, f_sm, R::new(r.x, foot_y, r.w - 48, 16), &sink_s, p.text_mut);
     let v_txt = if a.muted {
         "MUTE".to_string()
@@ -1134,7 +3845,16 @@ fn draw_orb_slider(ui: &mut Ui, r: R, v: f32, act: Act, p: Pal) {
     ui.zone(r, act, Cur::Pointer);
 }
 
-fn draw_players_row(ui: &mut Ui, st: &State, r: R, f_sm: crate::font::Face, panel: u8, p: Pal) {
+#[allow(clippy::too_many_arguments)]
+fn draw_players_row(
+    ui: &mut Ui,
+    st: &State,
+    r: R,
+    f_sm: crate::font::Face,
+    panel: u8,
+    quit_target: Option<&str>,
+    p: Pal,
+) {
     let m = &st.media;
     let a = &st.audio;
 
@@ -1143,8 +3863,8 @@ fn draw_players_row(ui: &mut Ui, st: &State, r: R, f_sm: crate::font::Face, pane
     } else {
         format!("App Mixer ({})", a.streams.len())
     };
-    let mix_w = ui.f.width(f_sm, &mix_lbl) + 34;
-    let dev_w = ui.f.width(f_sm, "Devices") + 34;
+    let mix_w = ui.f.width(f_sm, &mix_lbl) + 46;
+    let dev_w = ui.f.width(f_sm, "Devices") + 46;
     let mic_w = 28;
 
     let mix_r = R::new(r.right() - mix_w, r.y, mix_w, r.h);
@@ -1184,44 +3904,48 @@ fn draw_players_row(ui: &mut Ui, st: &State, r: R, f_sm: crate::font::Face, pane
     };
 
     for (inst, pname) in list {
-        let disp = cap_first(&trunc(&pname, 12));
-        let pw = ui.f.width(f_sm, &disp) + 18;
+        let disp = cap_first(&trunc(&pname, 14));
+        let pw = ui.f.width(f_sm, &disp) + 22;
         if x + pw > limit_x {
             break;
         }
         let active = inst == m.inst;
+        let show_x = quit_target == Some(inst.as_str());
         let pr = R::new(x, r.y, pw, r.h);
-        let fg = flat_btn_frame(ui, pr, active, false, Act::XiniPlayer(inst), p);
+        let fg = flat_btn_frame(ui, pr, active, false, Act::XiniPlayer(inst.clone()), p);
         ui.cv.text_center(ui.f, f_sm, pr, &disp, fg);
-        x += pw + 6;
-    }
+        x += pw;
 
-    if !m.inst.is_empty() {
-        let qlbl = format!("× Quit {}", trunc(&m.player, 10));
-        let qw = ui.f.width(f_sm, &qlbl) + 16;
-        if x + qw <= limit_x {
-            let qr = R::new(x, r.y, qw, r.h);
-            let hov = ui.hover(qr);
-            ui.cv.pxbox(
-                qr,
-                &BoxStyle::new(
-                    if hov { p.danger.alpha(0.18) } else { p.card },
-                    if hov { p.danger } else { p.border },
-                ),
-            );
-            ui.cv.text_center(ui.f, f_sm, qr, &qlbl, p.danger);
-            ui.zone(qr, Act::XiniQuit(m.inst.clone()), Cur::Pointer);
+        if show_x {
+            let xw = 24;
+            if x + 2 + xw <= limit_x {
+                let xr = R::new(x + 2, r.y, xw, r.h);
+                let hov = ui.hover(xr);
+                let prs = hov && ui.down;
+                let bg = if prs {
+                    p.danger.alpha(0.95)
+                } else if hov {
+                    p.danger.alpha(0.32)
+                } else {
+                    p.danger.alpha(0.16)
+                };
+                ui.cv.pxbox(xr, &BoxStyle::new(bg, p.danger));
+                glyph_cross(ui, xr, if prs { C::hex(0xffffff) } else { p.danger });
+                ui.zone(xr, Act::XiniQuit(inst), Cur::Pointer);
+                x += 2 + xw;
+            }
         }
+        x += 6;
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_drawer_chip(ui: &mut Ui, r: R, lbl: &str, icon: &str, active: bool, act: Act, f_sm: crate::font::Face, p: Pal) {
     let fg = flat_btn_frame(ui, r, active, false, act, p);
-    ui.cv.icon(icon, r.x + 6, r.cy() - 7, 2, if active { fg } else { p.accent });
-    ui.cv.text_in(ui.f, f_sm, R::new(r.x + 23, r.y, r.w - 36, r.h), lbl, fg);
+    ui.cv.icon(icon, r.x + 7, r.cy() - 7, 2, if active { fg } else { p.accent });
+    ui.cv.text_in(ui.f, f_sm, R::new(r.x + 24, r.y, (r.w - 36).max(8), r.h), lbl, fg);
     let chv = if active { "v" } else { "^" };
-    ui.cv.text_right(ui.f, f_sm, R::new(r.x, r.y, r.w - 6, r.h), chv, if active { fg } else { p.text_mut });
+    ui.cv.text_right(ui.f, f_sm, R::new(r.x, r.y, r.w - 7, r.h), chv, if active { fg } else { p.text_mut });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1256,7 +3980,7 @@ fn draw_viz_panel(
     );
 
     let labels = ["Blocks", "Wave", "Mirror", "Bars"];
-    let widths: Vec<i32> = labels.iter().map(|l| ui.f.width(f_sm, l) + 14).collect();
+    let widths: Vec<i32> = labels.iter().map(|l| ui.f.width(f_sm, l) + 16).collect();
     let total_w: i32 = widths.iter().sum();
     let grp = R::new(r.right() - total_w, r.y, total_w, hdr_h);
     ui.cv.pxbox(grp, &BoxStyle::new(p.well, p.border));
@@ -1275,7 +3999,7 @@ fn draw_viz_panel(
         mx += *bw;
     }
 
-    let vr = R::new(r.x, r.y + hdr_h + 6, r.w, (r.h - hdr_h - 6).max(26));
+    let vr = R::new(r.x, r.y + hdr_h + 6, r.w, (r.h - hdr_h - 6).max(32));
     let n = audio::BANDS;
     let is_live = live_blend > 0.03;
 
@@ -1403,7 +4127,7 @@ fn draw_dev_col(
     if list.is_empty() {
         ui.cv.text_in(ui.f, PX, R::new(r.x, y + 6, r.w, 20), "No PipeWire devices found", p.text_mut);
     } else {
-        for d in list.iter().take(4) {
+        for d in list.iter().take(5) {
             if y + 26 > r.bottom() {
                 break;
             }
@@ -1424,7 +4148,7 @@ fn draw_dev_col(
                 2,
                 if active { p.ok } else { p.text_mut },
             );
-            let lbl = trunc(&audio::label(&st.set, d), 28);
+            let lbl = trunc(&audio::label(&st.set, d), 32);
             ui.cv.text_in(
                 ui.f,
                 PX,
@@ -1442,7 +4166,7 @@ fn draw_dev_col(
 fn draw_mixer_panel(ui: &mut Ui, st: &State, r: R, f_sm: crate::font::Face, p: Pal) {
     let a = &st.audio;
     ui.cv.text_in(ui.f, f_sm, R::new(r.x, r.y, 260, 18), "APP MIXER  ·  ACTIVE STREAMS", p.accent);
-    let back_w = ui.f.width(f_sm, "BACK TO VISUALIZER") + 16;
+    let back_w = ui.f.width(f_sm, "BACK TO VISUALIZER") + 18;
     let back_r = R::new(r.right() - back_w, r.y - 1, back_w, 20);
     let bfg = flat_btn_frame(ui, back_r, false, false, Act::XiniPanel(0), p);
     ui.cv.text_center(ui.f, f_sm, back_r, "BACK TO VISUALIZER", bfg);
@@ -1453,12 +4177,12 @@ fn draw_mixer_panel(ui: &mut Ui, st: &State, r: R, f_sm: crate::font::Face, p: P
         ui.cv.text_center(
             ui.f,
             PX,
-            R::new(r.x, y + 20, r.w, 24),
+            R::new(r.x, y + 24, r.w, 24),
             "No active app audio streams playing right now.",
             p.text_mut,
         );
     } else {
-        for s in a.streams.iter().take(4) {
+        for s in a.streams.iter().take(5) {
             if y + 32 > r.bottom() {
                 break;
             }
@@ -1469,11 +4193,11 @@ fn draw_mixer_panel(ui: &mut Ui, st: &State, r: R, f_sm: crate::font::Face, p: P
             flat_btn(ui, mr, "", if s.muted { "mute" } else { "speaker" }, false, s.muted, Act::AppMute(s.idx), p);
 
             let name = if s.title.is_empty() || s.title == s.app {
-                trunc(&s.app, 18)
+                trunc(&s.app, 20)
             } else {
-                trunc(&format!("{} · {}", s.app, s.title), 20)
+                trunc(&format!("{} · {}", s.app, s.title), 22)
             };
-            ui.cv.text_in(ui.f, PX, R::new(mr.right() + 8, rr.y, 155, rr.h), &name, p.text);
+            ui.cv.text_in(ui.f, PX, R::new(mr.right() + 8, rr.y, 175, rr.h), &name, p.text);
 
             let pct_r = R::new(rr.right() - 44, rr.y, 40, rr.h);
             let pct = (s.vol * 100.0).round() as i32;
@@ -1490,7 +4214,7 @@ fn draw_mixer_panel(ui: &mut Ui, st: &State, r: R, f_sm: crate::font::Face, p: P
             let pfg = flat_btn_frame(ui, plus_r, false, false, Act::XiniStreamStep(s.idx, 10), p);
             ui.cv.text_center(ui.f, PX, plus_r, "+", pfg);
 
-            let minus_x = mr.right() + 170;
+            let minus_x = mr.right() + 190;
             let minus_r = R::new(minus_x, rr.y + 4, 24, 22);
             let mfg = flat_btn_frame(ui, minus_r, false, false, Act::XiniStreamStep(s.idx, -10), p);
             ui.cv.text_center(ui.f, PX, minus_r, "-", mfg);
@@ -1606,6 +4330,15 @@ fn diamond_outline(ui: &mut Ui, cx: i32, cy: i32, rad: i32, c: C) {
         let span = rad - dy.abs();
         ui.cv.fill(R::new(cx - span, cy + dy, 1, 1), c);
         ui.cv.fill(R::new(cx + span, cy + dy, 1, 1), c);
+    }
+}
+
+fn glyph_cross(ui: &mut Ui, r: R, c: C) {
+    let cx = r.x + r.w / 2;
+    let cy = r.cy();
+    for d in -4..=4 {
+        ui.cv.fill(R::new(cx + d - 1, cy + d, 2, 2), c);
+        ui.cv.fill(R::new(cx + d - 1, cy - d, 2, 2), c);
     }
 }
 

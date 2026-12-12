@@ -199,7 +199,7 @@ pub fn fetch_art(url: String, net: bool, tx: Sender<Msg>) {
                 side,
             )
             .to_image();
-            let art = image::imageops::resize(&cropped, 160, 160, image::imageops::FilterType::Triangle);
+            let art = image::imageops::resize(&cropped, 264, 264, image::imageops::FilterType::Triangle);
             crate::icons::from_rgba(&art)
         });
         let _ = tx.send(Msg::Art(url, img));
@@ -314,7 +314,10 @@ impl App {
 
     /// текст песни нужен (всплывашка музыки открыта в виде с текстом) и ещё не искался для этого трека
     pub fn lyrics_want(&mut self) {
-        if !self.st.popup_is("media") || !matches!(self.st.set.media_view.as_str(), "lyrics" | "both") || self.st.media.title.is_empty() {
+        let widget_on = self.st.set.widgets.iter().any(|w| w.on && w.kind == "lyrics");
+        let popup_on = (self.st.popup_is("media") || self.st.popup_is("sound"))
+            && (crate::xini_sound::lyrics_mode() || matches!(self.st.set.media_view.as_str(), "lyrics" | "both"));
+        if (!widget_on && !popup_on) || self.st.media.title.is_empty() {
             return;
         }
         let k = crate::lyrics::key(&self.st.media);
