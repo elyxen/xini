@@ -98,6 +98,7 @@ mod welcome;
 mod widgets;
 mod wizinst;
 mod wizpages;
+mod xini_sound;
 
 fn main() {
     // sudo спрашивает пароль для установки модулей из первой настройки (wizinst.rs)

@@ -72,6 +72,32 @@ pub fn seek(inst: &str, secs: f64) {
     playerctl(inst, vec!["position".into(), format!("{:.2}", secs.max(0.0))]);
 }
 
+pub fn shuffle_toggle(inst: &str) {
+    playerctl(inst, vec!["shuffle".into(), "Toggle".into()]);
+}
+
+pub fn set_loop(inst: &str, mode: &str) {
+    playerctl(inst, vec!["loop".into(), mode.into()]);
+}
+
+pub fn quit(inst: &str) {
+    if inst.is_empty() {
+        return;
+    }
+    let dest = format!("{MPRIS}{inst}");
+    std::thread::spawn(move || {
+        if let Ok(c) = zbus::blocking::Connection::session() {
+            let _ = c.call_method(
+                Some(dest.as_str()),
+                "/org/mpris/MediaPlayer2",
+                Some("org.mpris.MediaPlayer2"),
+                "Quit",
+                &(),
+            );
+        }
+    });
+}
+
 const MPRIS: &str = "org.mpris.MediaPlayer2.";
 
 /// живые плееры по шине: сразу и при каждом приходе или уходе (NameOwnerChanged их имён); соединение
@@ -163,9 +189,18 @@ pub fn fetch_art(url: String, net: bool, tx: Sender<Msg>) {
             None
         };
         let img = data.and_then(|d| crate::icons::decode(&d, crate::icons::MAX_DECODE)).map(|i| {
-            let small = image::imageops::resize(&i.to_rgba8(), 32, 32, image::imageops::FilterType::Triangle);
-            let big = image::imageops::resize(&small, 64, 64, image::imageops::FilterType::Nearest);
-            crate::icons::from_rgba(&big)
+            let rgba = i.to_rgba8();
+            let side = rgba.width().min(rgba.height()).max(1);
+            let cropped = image::imageops::crop_imm(
+                &rgba,
+                (rgba.width() - side) / 2,
+                (rgba.height() - side) / 2,
+                side,
+                side,
+            )
+            .to_image();
+            let art = image::imageops::resize(&cropped, 160, 160, image::imageops::FilterType::Triangle);
+            crate::icons::from_rgba(&art)
         });
         let _ = tx.send(Msg::Art(url, img));
     });

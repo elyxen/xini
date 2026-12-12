@@ -177,6 +177,26 @@ impl App {
             // шапка всплывашки музыки: ЛКМ — следующий плеер, ПКМ — прошлый
             Act::MediaPlayer => self.media_step(if button == RMB { -1 } else { 1 }),
             Act::MediaView => self.media_view_next(),
+            Act::XiniPlayer(inst) => {
+                self.st.media_pick = inst;
+                self.media_pick_sync();
+            }
+            Act::XiniQuit(inst) => crate::media::quit(&inst),
+            Act::XiniShuffle => {
+                crate::xini_sound::toggle_shuffle();
+                crate::media::shuffle_toggle(&self.st.media.inst);
+            }
+            Act::XiniLoop => {
+                let mode = crate::xini_sound::cycle_loop();
+                crate::media::set_loop(&self.st.media.inst, mode);
+            }
+            Act::XiniPanel(p) => crate::xini_sound::toggle_panel(p),
+            Act::XiniVizMode(m) => crate::xini_sound::set_viz_mode(m),
+            Act::XiniStreamStep(idx, d) => {
+                if let Some(s) = self.st.audio.streams.iter().find(|s| s.idx == idx) {
+                    audio::set_stream(idx, (s.vol + d as f64 / 100.0).clamp(0.0, 1.5));
+                }
+            }
             Act::Wifi(on) => net::wifi_cmd(vec!["radio".into(), "wifi".into(), if on { "on" } else { "off" }.into()], self.tx.clone(), self.st.net.clone()),
             Act::WifiNet(ssid) => self.wifi_connect(&ssid),
             Act::WifiRescan => {

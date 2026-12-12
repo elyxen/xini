@@ -405,7 +405,7 @@ fn viz_thread(tx: Sender<Msg>) {
                 }
                 let Ok(mut c) = crate::proc::owned(
                     Command::new("parec")
-                        .args(["--raw", "--format=s16le", "--rate=44100", "--channels=1", "--latency-msec=20", "-d", "@DEFAULT_MONITOR@"])
+                        .args(["--raw", "--format=s16le", "--rate=44100", "--channels=1", "--latency-msec=12", "-d", "@DEFAULT_MONITOR@"])
                         .stdout(Stdio::piped())
                         .stderr(Stdio::null()),
                 )
@@ -433,7 +433,7 @@ fn viz_thread(tx: Sender<Msg>) {
                         *d = i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0;
                     }
                     // спектр — раз в кадр (~30 мс), а не на каждый кусок: втрое меньше работы
-                    if last_send.elapsed().as_millis() < 30 {
+                    if last_send.elapsed().as_millis() < 16 {
                         continue;
                     }
                     last_send = std::time::Instant::now();

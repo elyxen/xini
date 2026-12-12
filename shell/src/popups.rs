@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 // Всплывашки бара (ЛКМ по модулю): календарь + история уведомлений, звук (выход, микрофон,
 // громкость программ), музыка (обложка, кнопки, перемотка, эквалайзер), сеть (график ↓↑, Wi-Fi),
 // bluetooth, система, трей (trayMode = arrow: значки программ списком).
@@ -27,7 +28,7 @@ pub fn shows_player(st: &State) -> bool {
 
 /// открытая всплывашка рисует эквалайзер (ему нужен захват звука)
 pub fn shows_viz(st: &State) -> bool {
-    st.set.media_viz != "off" && ((st.popup_is("media") && media_view(st) == "cover") || (st.popup_is("sound") && sound_media(st)))
+    st.popup_is("media") || st.popup_is("sound")
 }
 
 /// вид всплывашки музыки (#13); текста у трека нет — обложка
@@ -52,27 +53,8 @@ const LYR_SHORT: i32 = 160;
 pub fn size(kind: &str, st: &State) -> (i32, i32) {
     match kind {
         "cal" => (660, 372),
-        "sound" => {
-            let apps = st.audio.streams.len().min(6) as i32;
-            let list = |n: usize| if n > 1 { n.min(5) as i32 * 26 + 30 } else { 0 };
-            let media = if sound_media(st) { 170 } else { 0 };
-            let ports = sink_ports(st).map_or(0, |s| list(s.ports.len()));
-            (420, 44 + 56 + list(st.audio.sinks.len()) + ports + 60 + list(st.audio.sources.len()) + if apps > 0 { 30 + apps * 46 } else { 0 } + media + 50)
-        }
-        "media" => {
-            let time = if st.media.length > 0.0 { 24 } else { 0 };
-            let card = match media_view(st) {
-                "cover" if st.set.media_viz != "off" => 156,
-                _ => 70,
-            };
-            let rest = match media_view(st) {
-                "lyrics" => LYR_TALL,
-                "both" => LYR_SHORT,
-                _ if lyrics_none(st) => 22,
-                _ => 0,
-            };
-            (420, 44 + 36 + card + time + rest + 4)
-        }
+        "sound" => crate::xini_sound::size(),
+        "media" => crate::xini_sound::size(),
         "net" => {
             let msg = if st.net.msg.is_empty() { 0 } else { 24 };
             let wifi = if st.net.wifi_present { 40 + msg + if st.net.wifi_on { st.net.nets.len().min(8) as i32 * 28 + if st.wifi_target.is_empty() { 0 } else { 44 } } else { 0 } } else { 0 };
@@ -103,8 +85,8 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let body = R::new(16, 12, fr.w - 32, fr.h - 24);
     match p.kind {
         "cal" => cal(ui, st, body),
-        "sound" => sound(ui, st, body),
-        "media" => media(ui, st, body),
+        "sound" => crate::xini_sound::draw(ui, st, body),
+        "media" => crate::xini_sound::draw(ui, st, body),
         "net" => net(ui, st, body),
         "bt" => bt(ui, st, body),
         "privacy" => crate::privacy::popup(ui, st, body),

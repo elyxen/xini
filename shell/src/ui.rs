@@ -6,6 +6,7 @@ pub use yami_px::ui::{Cur, Field, Tone};
 pub type Ui<'a, 'b> = yami_px::ui::Ui<'a, 'b, Act>;
 pub type Zone = yami_px::ui::Zone<Act>;
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
     /// глушит клики (фон панели)
@@ -135,6 +136,14 @@ pub enum Act {
     MediaView,
     /// шапка всплывашки музыки: другой плеер (#24)
     MediaPlayer,
+    // xini monochrome sound menu (xini_sound.rs)
+    XiniPlayer(String),
+    XiniQuit(String),
+    XiniShuffle,
+    XiniLoop,
+    XiniPanel(u8),
+    XiniVizMode(u8),
+    XiniStreamStep(u32, i32),
     Wifi(bool),
     WifiNet(String),
     WifiRescan,
