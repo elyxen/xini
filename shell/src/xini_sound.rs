@@ -409,7 +409,7 @@ fn str_field(obj: &Value, keys: &[&str]) -> String {
 }
 
 fn extract_artist(obj: &Value) -> String {
-    let direct = str_field(obj, &["artist", "artist_name", "artistName", "author", "subtitle", "channel"]);
+    let direct = str_field(obj, &["by", "artist", "artist_name", "artistName", "author", "subtitle", "channel"]);
     if !direct.is_empty() {
         return direct;
     }
@@ -458,32 +458,72 @@ fn extract_album(obj: &Value) -> String {
 }
 
 fn is_yt_id(s: &str) -> bool {
-    s.len() == 11 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    s.len() == 11
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !s.bytes().all(|b| b.is_ascii_digit())
+        && s.bytes().any(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 fn extract_yt_id_from_str(s: &str) -> Option<String> {
     let t = s.trim();
-    if let Some(pos) = t.find("v=") {
-        let cand: String = t[pos + 2..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-        if is_yt_id(&cand) {
-            return Some(cand);
+    for needle in ["v=", "youtu.be/", "/shorts/", "/embed/", "/vi/"] {
+        if let Some(pos) = t.find(needle) {
+            let cand: String = t[pos + needle.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if cand.len() == 11 && cand.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+                return Some(cand);
+            }
         }
     }
-    if let Some(pos) = t.find("youtu.be/") {
-        let cand: String = t[pos + 9..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-        if is_yt_id(&cand) {
-            return Some(cand);
-        }
-    }
-    for pref in ["yt:", "youtube:", "ytm:", "ytmusic:"] {
-        if let Some(rest) = t.strip_prefix(pref) {
-            let cand: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    // Handles Sonora colon-delimited URIs like:
+    // `youtube:track:<11id>`, `ytmusic:track:<11id>`, `youtube_music:song:<11id>`, `yt:<11id>`
+    let lo = t.to_ascii_lowercase();
+    if t.contains(':') && (lo.contains("yt") || lo.contains("youtube")) {
+        if let Some(last) = t.rsplit(':').next() {
+            let cand: String = last
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
             if is_yt_id(&cand) {
                 return Some(cand);
             }
         }
     }
     None
+}
+
+fn find_nested_yt_id(v: &Value, depth: u8) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    match v {
+        Value::String(s) => extract_yt_id_from_str(s),
+        Value::Array(arr) => arr.iter().find_map(|x| find_nested_yt_id(x, depth + 1)),
+        Value::Object(map) => {
+            for (k, val) in map {
+                let kl = k.to_ascii_lowercase();
+                if kl == "videoid" || kl == "video_id" || kl == "youtube_id" || kl == "yt_id" || kl == "source_id" || kl == "provider_id" || kl == "id" || kl == "track_id" || kl == "trackid" {
+                    if let Some(s) = val.as_str().map(str::trim) {
+                        if is_yt_id(s) {
+                            return Some(s.to_string());
+                        }
+                        if let Some(id) = extract_yt_id_from_str(s) {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+            for val in map.values() {
+                if let Some(id) = find_nested_yt_id(val, depth + 1) {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn extract_art_url(obj: &Value, item: &Value) -> Option<String> {
@@ -534,33 +574,16 @@ fn extract_art_url(obj: &Value, item: &Value) -> Option<String> {
             }
         }
     }
-    // Derive exact unique YouTube Music thumbnail directly from videoId / watch URL when present
+    // 1. Prefer any nested native image URL returned by Sonora (e.g. lh3.googleusercontent.com)
     for src in [obj, item] {
-        for k in ["videoId", "video_id", "youtube_id", "yt_id"] {
-            if let Some(id) = src.get(k).and_then(|v| v.as_str()).map(str::trim) {
-                if is_yt_id(id) {
-                    return Some(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"));
-                }
-            }
-        }
-        for k in ["url", "uri", "permalink", "link", "track_uri", "id"] {
-            if let Some(s) = src.get(k).and_then(|v| v.as_str()) {
-                if let Some(vid) = extract_yt_id_from_str(s) {
-                    return Some(format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"));
-                }
-            }
-        }
-        // Bare 11-char non-numeric YouTube ID in `id` / `track_id` (even without provider field)
-        for k in ["id", "track_id", "trackId", "song_id", "songId"] {
-            if let Some(id) = src.get(k).and_then(|v| v.as_str()).map(str::trim) {
-                if is_yt_id(id) && !id.bytes().all(|b| b.is_ascii_digit()) {
-                    return Some(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"));
-                }
-            }
-        }
-        // Recursive scan for any nested image URL Sonora might store under another key
         if let Some(u) = find_nested_image_url(src, 0) {
             return Some(u);
+        }
+    }
+    // 2. Otherwise derive exact unique YouTube Music video thumbnail from any nested videoId / URI
+    for src in [obj, item] {
+        if let Some(vid) = find_nested_yt_id(src, 0) {
+            return Some(format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"));
         }
     }
     None
@@ -677,6 +700,7 @@ fn ensure_search_thumb(
     title: String,
     artist: String,
     album: String,
+    kind: String,
 ) -> Option<Img> {
     let need_fetch = {
         let mut s = state().lock().unwrap();
@@ -695,14 +719,15 @@ fn ensure_search_thumb(
                 .as_deref()
                 .and_then(fetch_thumb_url)
                 .and_then(|b| decode_thumb_bytes(&b));
-            // Fallback: scored multi-result iTunes lookup so every track gets its own matching cover
-            if img.is_none() && !title.trim().is_empty() {
-                let term = if !album.is_empty() && !artist.is_empty() {
+            // Fallback: only query iTunes when we have an artist (prevents duplicate generic covers on playlists/untagged rows)
+            let is_album = kind.contains("album");
+            let is_playlist = kind.contains("playlist");
+            if img.is_none() && !is_playlist && !title.trim().is_empty() && !artist.trim().is_empty() {
+                let entity = if is_album { "album" } else { "song" };
+                let term = if !album.is_empty() {
                     format!("{title} {artist} {album}")
-                } else if !artist.is_empty() {
-                    format!("{title} {artist}")
                 } else {
-                    title.clone()
+                    format!("{title} {artist}")
                 };
                 if let Ok(o) = crate::proc::curl_get(
                     6,
@@ -710,8 +735,8 @@ fn ensure_search_thumb(
                     "https://itunes.apple.com/search",
                     &[
                         ("media", "music".into()),
-                        ("entity", "song".into()),
-                        ("limit", "8".into()),
+                        ("entity", entity.into()),
+                        ("limit", "10".into()),
                         ("term", term),
                     ],
                 )
@@ -728,21 +753,27 @@ fn ensure_search_thumb(
                                     .iter()
                                     .filter_map(|x| {
                                         let u = x["artworkUrl100"].as_str().or(x["artworkUrl60"].as_str())?;
-                                        let xt = norm_match(x["trackName"].as_str().unwrap_or(""));
+                                        let xt = norm_match(
+                                            x["trackName"]
+                                                .as_str()
+                                                .or_else(|| x["collectionName"].as_str())
+                                                .unwrap_or(""),
+                                        );
                                         let xa = norm_match(x["artistName"].as_str().unwrap_or(""));
                                         let xalb = norm_match(x["collectionName"].as_str().unwrap_or(""));
-                                        let mut score = 0i32;
+                                        // Artist MUST match so different artists never steal the #1 hit cover
+                                        let artist_score = if xa == na {
+                                            14
+                                        } else if xa.contains(&na) || na.contains(&xa) {
+                                            8
+                                        } else {
+                                            return None;
+                                        };
+                                        let mut score = artist_score;
                                         if xt == nt {
                                             score += 12;
                                         } else if !nt.is_empty() && (xt.contains(&nt) || nt.contains(&xt)) {
                                             score += 6;
-                                        }
-                                        if !na.is_empty() {
-                                            if xa == na {
-                                                score += 10;
-                                            } else if xa.contains(&na) || na.contains(&xa) {
-                                                score += 5;
-                                            }
                                         }
                                         if !nalb.is_empty() {
                                             if xalb == nalb {
@@ -753,11 +784,7 @@ fn ensure_search_thumb(
                                         }
                                         Some((score, u))
                                     })
-                                    .filter(|(sc, _)| {
-                                        // Prevent unrelated remixes/covers from all stealing the #1 studio hit art
-                                        let min_score = if !na.is_empty() { 12 } else { 8 };
-                                        *sc >= min_score
-                                    })
+                                    .filter(|(sc, _)| *sc >= 14)
                                     .max_by_key(|(sc, _)| *sc)
                                     .map(|(_, u)| u);
                                 if let Some(u) = best {
@@ -988,7 +1015,7 @@ fn parse_sonora_search_output(raw: &str) -> Vec<SearchTrack> {
     // 1. Try JSON output from `sonora search <query> --json`
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
         let mut out = Vec::new();
-        let mut push_arr = |arr: &[Value], out: &mut Vec<SearchTrack>| {
+        let push_arr = |arr: &[Value], out: &mut Vec<SearchTrack>| {
             for item in arr {
                 if let Some(t) = parse_track_obj(item) {
                     out.push(t);
@@ -2121,9 +2148,9 @@ fn draw_search_mode(
             let thumb_r = R::new(rr.x + 5, rr.cy() - thumb_sz / 2, thumb_sz, thumb_sz);
             let thumb_key = format!(
                 "tr:{}\t{}\t{}\t{}",
+                tr.play_ref.as_deref().unwrap_or(""),
                 tr.title,
                 tr.artist,
-                tr.album,
                 tr.art_url.as_deref().unwrap_or("")
             );
             let thumb_img = ensure_search_thumb(
@@ -2132,6 +2159,7 @@ fn draw_search_mode(
                 tr.title.clone(),
                 tr.artist.clone(),
                 tr.album.clone(),
+                tr.kind.clone(),
             );
             match &thumb_img {
                 Some(img) => {
@@ -2148,14 +2176,21 @@ fn draw_search_mode(
                 ui.cv.icon_in("play", thumb_r, 2, C::hex(0xffffff));
             }
 
-            // Duration on right (left of `+` button)
-            let dur_w = if tr.duration.is_empty() { 0 } else { 46 };
+            // Duration or type badge (ALBUM / PLAYLIST / ARTIST) on right (left of `+` button)
+            let right_tag = if !tr.duration.is_empty() {
+                tr.duration.clone()
+            } else if !tr.kind.is_empty() && !tr.kind.contains("song") && !tr.kind.contains("track") {
+                tr.kind.to_ascii_uppercase()
+            } else {
+                String::new()
+            };
+            let dur_w = if right_tag.is_empty() { 0 } else { ui.f.width(f_sm, &right_tag).max(44) + 4 };
             if dur_w > 0 {
                 ui.cv.text_right(
                     ui.f,
                     f_sm,
                     R::new(q_btn.x - dur_w - 8, rr.y, dur_w, rr.h),
-                    &tr.duration,
+                    &right_tag,
                     p.text_mut,
                 );
             }
