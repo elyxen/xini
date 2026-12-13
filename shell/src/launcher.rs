@@ -68,9 +68,9 @@ pub fn page_size(st: &State) -> usize {
 /// миниатюра картинки из буфера в строке списка
 const TW: i32 = 48;
 const TH: i32 = 24;
-const YT_TW: i32 = 64;
-const YT_TH: i32 = 36;
-const YT_ROW: i32 = 48;
+const YT_TW: i32 = 40;
+const YT_TH: i32 = 40;
+const YT_ROW: i32 = 50;
 /// больше картинок за одно открытие не декодируем
 const MAX_THUMBS: usize = 60;
 
@@ -110,6 +110,15 @@ pub struct LDrag {
     pub x: f64,
     pub y: f64,
     pub active: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RichPreview {
+    pub title: String,
+    pub subtitle: String,
+    pub extract: String,
+    #[allow(dead_code)]
+    pub url: String,
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +175,8 @@ pub struct LState {
     pub ytgen: Arc<AtomicU64>,
     pub web: (String, Vec<WebHit>),
     pub webgen: Arc<AtomicU64>,
+    pub previews: HashMap<String, RichPreview>,
+    pub preview_gen: Arc<AtomicU64>,
     /// миниатюры картинок буфера (ключ — thumb_key; None — не картинка или не декодируется).
     /// Только в памяти и только пока лаунчер открыт: на диске картинка пережила бы `cliphist wipe`
     pub thumbs: HashMap<String, Option<Img>>,
@@ -303,6 +314,7 @@ impl LState {
         self.files = (String::new(), vec![]);
         self.yt = (String::new(), vec![]);
         self.web = (String::new(), vec![]);
+        self.previews.clear();
         self.refresh(apps, wins);
     }
     pub fn set_mode(&mut self, clip: bool, apps: &[DApp], wins: &[Win]) {
@@ -318,8 +330,34 @@ impl LState {
     pub fn is_yt_list(&self) -> bool {
         !self.clip && matches!(split_keyword(&self.field.text), Some(("yt" | "ytm", _)))
     }
+    pub fn toggle_cur_preview(&self) {
+        if let Some(Item { kind: Kind::Yt(id), .. }) = self.items.get(self.cur) {
+            let music = matches!(split_keyword(&self.field.text), Some(("ytm", _)));
+            let _ = toggle_yt_audio_preview(id, music);
+        }
+    }
     pub fn is_web_list(&self) -> bool {
         !self.clip && split_keyword(&self.field.text).is_some()
+    }
+    pub fn sync_preview(&self, tx: Sender<Msg>) {
+        if self.clip {
+            return;
+        }
+        let Some((kw, _)) = split_keyword(&self.field.text) else {
+            return;
+        };
+        if !matches!(kw, "wb" | "wk") {
+            return;
+        }
+        let Some(it) = self.items.get(self.cur) else {
+            return;
+        };
+        if let Kind::Web(url) = &it.kind {
+            let key = format!("{kw}|{}|{url}", it.name);
+            if !self.previews.contains_key(&key) {
+                fetch_rich_preview(tx, self.preview_gen.clone(), key, kw, it.name.clone(), url.clone());
+            }
+        }
     }
     pub fn keep_visible(&mut self) {
         let vis = if self.is_yt_list() { 7 } else { ROWS };
@@ -367,6 +405,7 @@ impl LState {
         self.tgen.fetch_add(1, Ordering::Relaxed);
         self.ytgen.fetch_add(1, Ordering::Relaxed);
         self.webgen.fetch_add(1, Ordering::Relaxed);
+        self.preview_gen.fetch_add(1, Ordering::Relaxed);
         self.thumbs = HashMap::new();
     }
 
@@ -813,14 +852,52 @@ fn split_keyword(q: &str) -> Option<(&'static str, &str)> {
     None
 }
 
+#[allow(dead_code)]
 fn is_prefixed_query(q: &str) -> bool {
     let t = q.trim();
     matches!(t.chars().next(), Some('=' | '>' | '/' | '?')) || split_keyword(t).is_some()
 }
 
+fn push_yt_renderer(vr: &serde_json::Map<String, serde_json::Value>, out: &mut Vec<YtHit>, music_hint: bool) {
+    let id = vr.get("videoId").and_then(|x| x.as_str()).unwrap_or("");
+    if !is_valid_yt_id(id) || out.iter().any(|h| h.id == id) { return; }
+    let title = vr.get("title").and_then(|t| t.get("runs")).and_then(|r| r.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.get("text").and_then(|s| s.as_str())).collect::<Vec<_>>().join(""))
+        .or_else(|| vr.get("title").and_then(|t| t.get("simpleText")).and_then(|s| s.as_str()).map(String::from))
+        .unwrap_or_default();
+    let title = clean_remote_text(&title, 110);
+    if title.is_empty() { return; }
+    let channel = vr.get("ownerText").or_else(|| vr.get("longBylineText"))
+        .and_then(|o| o.get("runs")).and_then(|r| r.as_array()).and_then(|a| a.first())
+        .and_then(|x| x.get("text")).and_then(|s| s.as_str()).map(|s| clean_remote_text(s, 48)).unwrap_or_default();
+    let dur = vr.get("lengthText").and_then(|l| l.get("simpleText")).and_then(|s| s.as_str())
+        .map(|s| clean_remote_text(s, 16)).unwrap_or_else(|| "LIVE".into());
+    let is_music = music_hint || channel.ends_with("- Topic") || title.to_lowercase().contains("official audio") || title.to_lowercase().contains("official music");
+    out.push(YtHit { id: id.to_string(), title, channel, dur, music: is_music });
+}
+
+/// Strictly walk YouTube primary search results in top-to-bottom relevance order.
+fn collect_top_yt_videos(v: &serde_json::Value, out: &mut Vec<YtHit>, music_hint: bool) {
+    if let Some(sections) = v.pointer("/contents/twoColumnSearchResultsRenderer/primaryContents/sectionListRenderer/contents").and_then(|x| x.as_array()) {
+        for sec in sections {
+            if let Some(items) = sec.pointer("/itemSectionRenderer/contents").and_then(|x| x.as_array()) {
+                for item in items {
+                    if out.len() >= 18 { return; }
+                    if let Some(vr) = item.get("videoRenderer").and_then(|x| x.as_object()) {
+                        push_yt_renderer(vr, out, music_hint);
+                    }
+                }
+            }
+        }
+    }
+    if out.len() < 15 {
+        collect_yt_videos(v, out, music_hint);
+    }
+}
+
 /// Extract `videoRenderer` entries recursively from YouTube's youtubei search JSON.
 fn collect_yt_videos(v: &serde_json::Value, out: &mut Vec<YtHit>, music_hint: bool) {
-    if out.len() >= 10 {
+    if out.len() >= 18 {
         return;
     }
     match v {
@@ -873,7 +950,7 @@ fn collect_yt_videos(v: &serde_json::Value, out: &mut Vec<YtHit>, music_hint: bo
                 }
             }
             for val in map.values() {
-                if out.len() >= 10 {
+                if out.len() >= 18 {
                     break;
                 }
                 collect_yt_videos(val, out, music_hint);
@@ -881,7 +958,7 @@ fn collect_yt_videos(v: &serde_json::Value, out: &mut Vec<YtHit>, music_hint: bo
         }
         serde_json::Value::Array(arr) => {
             for val in arr {
-                if out.len() >= 10 {
+                if out.len() >= 18 {
                     break;
                 }
                 collect_yt_videos(val, out, music_hint);
@@ -943,7 +1020,7 @@ pub fn search_youtube(tx: Sender<Msg>, gen: Arc<AtomicU64>, q: String, music_onl
                     return;
                 }
                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                    collect_yt_videos(&val, &mut hits, music_only);
+                    collect_top_yt_videos(&val, &mut hits, music_only);
                 }
             }
         }
@@ -961,7 +1038,7 @@ pub fn search_youtube(tx: Sender<Msg>, gen: Arc<AtomicU64>, q: String, music_onl
             if !is_valid_yt_id(&id) {
                 continue;
             }
-            let url = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+            let url = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
             let data = crate::proc::curl(5, 262_144)
                 .args(["-f", &url])
                 .output()
@@ -974,8 +1051,8 @@ pub fn search_youtube(tx: Sender<Msg>, gen: Arc<AtomicU64>, q: String, music_onl
                 .then(|| crate::icons::decode(&data, crate::icons::MAX_DECODE))
                 .flatten()
                 .map(|d| {
-                    let (x, y, cw, ch) = crate::wall::cover_rect(d.width(), d.height(), YT_TW as u32, YT_TH as u32);
-                    crate::icons::from_rgba(&d.crop_imm(x, y, cw, ch).thumbnail_exact(YT_TW as u32, YT_TH as u32).to_rgba8())
+                    let (x, y, cw, ch) = crate::wall::cover_rect(d.width(), d.height(), PREV_TW as u32, PREV_TH as u32);
+                    crate::icons::from_rgba(&d.crop_imm(x, y, cw, ch).thumbnail_exact(PREV_TW as u32, PREV_TH as u32).to_rgba8())
                 });
             drop(data);
             if tx.send(Msg::ClipThumb(format!("yt:{id}"), img)).is_err() {
@@ -1161,23 +1238,38 @@ fn draw_keyword_results(ui: &mut Ui, st: &State, area: R, framed: bool) {
     let t = ui.t;
     let l = &st.launcher;
     if framed {
-        ui.cv.pxbox(area, &BoxStyle::new(t.surface.alpha(0.92), t.border).bevel(true));
+        ui.cv.pxbox(area, &BoxStyle::new(t.glass_bg(), t.border).bevel(true).shadow(6));
     }
-    let inner = area.inset(if framed { 10 } else { 4 });
+    let inner = area.inset(if framed { 12 } else { 4 });
+    if framed && l.is_yt_list() && inner.w >= 700 {
+        draw_floating_yt_showcase(ui, st, inner);
+        return;
+    }
+    let active_kw = split_keyword(&l.field.text).map(|(k, _)| k).unwrap_or("wb");
+    let show_pane = inner.w >= 460;
+    let pane_w = if show_pane { (inner.w * 36 / 100).clamp(240, 440) } else { 0 };
+    let list_area = if show_pane {
+        let la = R::new(inner.x, inner.y, (inner.w - pane_w - 10).max(180), inner.h);
+        let pane_r = R::new(la.right() + 10, inner.y, pane_w, inner.h);
+        draw_detail_pane(ui, st, pane_r, active_kw);
+        la
+    } else {
+        inner
+    };
     let yt_list = l.is_yt_list();
     let row_h = if yt_list { YT_ROW } else { 34 };
-    let rows = (inner.h / row_h).max(1) as usize;
+    let rows = (list_area.h / row_h).max(1) as usize;
     let scroll = l.scroll.min(l.items.len().saturating_sub(rows));
 
-    ui.cv.push_clip(inner);
+    ui.cv.push_clip(list_area);
     for (vi, it) in l.items.iter().enumerate().skip(scroll).take(rows + 1) {
-        let r = R::new(inner.x, inner.y + (vi - scroll) as i32 * row_h, inner.w, row_h);
+        let r = R::new(list_area.x, list_area.y + (vi - scroll) as i32 * row_h, list_area.w, row_h);
         let cur = vi == l.cur;
         let hov = ui.hover(r);
         if cur || hov {
             ui.cv.pxbox(
                 R::new(r.x, r.y, r.w, r.h - 2),
-                &BoxStyle::new(if cur { t.selection } else { t.surface_hi }, if cur { t.red } else { t.border }).bevel(cur),
+                &BoxStyle::new(if cur { t.selection.alpha(0.88) } else { t.glass_panel() }, if cur { t.red } else { t.border }).bevel(cur),
             );
         }
         if cur {
@@ -1201,7 +1293,7 @@ fn draw_keyword_results(ui: &mut Ui, st: &State, area: R, framed: bool) {
                 ui.cv.fill(b, if cur { t.ember } else { t.border });
                 let tk = format!("yt:{id}");
                 match l.thumbs.get(&tk) {
-                    Some(Some(img)) => ui.cv.blit(img, b.x + 1, b.y + 1),
+                    Some(Some(img)) => ui.cv.image_scaled(img, R::new(b.x + 1, b.y + 1, YT_TW, YT_TH), 1.0),
                     _ => {
                         ui.cv.fill(R::new(b.x + 1, b.y + 1, YT_TW, YT_TH), t.surface);
                         draw_yt_icon(ui, b.x + (b.w - 22) / 2, b.y + b.h / 2);
@@ -1220,6 +1312,11 @@ fn draw_keyword_results(ui: &mut Ui, st: &State, area: R, framed: bool) {
             if !it.sub.is_empty() {
                 ui.cv.text_in(ui.f, PX, R::new(x, r.y + 24, text_w, 16), &it.sub, sc);
             }
+        } else if show_pane {
+            ui.cv.text_in(ui.f, PX, R::new(x, r.y + 2, text_w, 16), &it.name, nc);
+            if !it.sub.is_empty() {
+                ui.cv.text_in(ui.f, PX, R::new(x, r.y + 18, text_w, 14), &it.sub, sc);
+            }
         } else {
             let nw = ui.f.width(PX, &it.name).min((text_w * 58 / 100).max(120));
             ui.cv.text_in(ui.f, PX, R::new(x, r.y, nw, r.h - 2), &it.name, nc);
@@ -1231,6 +1328,461 @@ fn draw_keyword_results(ui: &mut Ui, st: &State, area: R, framed: bool) {
         }
     }
     ui.cv.pop_clip();
+}
+
+
+const PREV_TW: i32 = 360;
+const PREV_TH: i32 = 360;
+
+struct PreviewAudioState {
+    child: Option<std::process::Child>,
+    playing_id: Option<String>,
+}
+
+fn preview_audio_mtx() -> &'static std::sync::Mutex<PreviewAudioState> {
+    static ST: std::sync::OnceLock<std::sync::Mutex<PreviewAudioState>> = std::sync::OnceLock::new();
+    ST.get_or_init(|| std::sync::Mutex::new(PreviewAudioState { child: None, playing_id: None }))
+}
+
+/// Stop any active `Space` audio preview immediately and reap the child process.
+pub fn stop_yt_preview() {
+    let mut st = preview_audio_mtx().lock().unwrap();
+    if let Some(mut ch) = st.child.take() {
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+    st.playing_id = None;
+}
+
+/// Toggle audio-only preview playback for a validated 11-char YouTube ID via Spacebar.
+pub fn toggle_yt_audio_preview(id: &str, music_mode: bool) -> Option<String> {
+    if !is_valid_yt_id(id) {
+        return None;
+    }
+    let mut st = preview_audio_mtx().lock().unwrap();
+    if let Some(mut ch) = st.child.take() {
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+    if st.playing_id.as_deref() == Some(id) {
+        st.playing_id = None;
+        return None;
+    }
+    st.playing_id = None;
+    let url = if music_mode {
+        format!("https://music.youtube.com/watch?v={id}")
+    } else {
+        format!("https://www.youtube.com/watch?v={id}")
+    };
+
+    let mut cmd = if crate::proc::have("mpv") {
+        let mut c = std::process::Command::new("mpv");
+        c.args([
+            "--no-video",
+            "--really-quiet",
+            "--ytdl-format=bestaudio[ext=m4a]/bestaudio/best",
+            &url,
+        ]);
+        c
+    } else if crate::proc::have("yt-dlp") && crate::proc::have("ffplay") {
+        let mut c = std::process::Command::new("sh");
+        c.args([
+            "-c",
+            "exec ffplay -nodisp -autoexit -loglevel quiet \"$(yt-dlp -f 'bestaudio[ext=m4a]/bestaudio/best' -g \"$1\")\"",
+            "_",
+            &url,
+        ]);
+        c
+    } else {
+        return None;
+    };
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::proc::owned(&mut cmd);
+
+    if let Ok(child) = cmd.spawn() {
+        st.child = Some(child);
+        st.playing_id = Some(id.to_string());
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+/// Fetch rich summary + portrait/album thumbnail for the selected item (`wb` or `wk`).
+pub fn fetch_rich_preview(
+    tx: Sender<Msg>,
+    gen: Arc<AtomicU64>,
+    key: String,
+    kind_tag: &'static str,
+    title_or_q: String,
+    url: String,
+) {
+    let my = gen.fetch_add(1, Ordering::Relaxed) + 1;
+    let _ = std::thread::Builder::new().name("rich-preview".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        if gen.load(Ordering::Relaxed) != my {
+            return;
+        }
+        let mut detail = RichPreview {
+            title: clean_remote_text(&title_or_q, 96),
+            subtitle: if kind_tag == "wk" {
+                "Wikipedia".into()
+            } else {
+                "DuckDuckGo".into()
+            },
+            extract: String::new(),
+            url: url.clone(),
+        };
+        let mut thumb_url: Option<String> = None;
+
+        if kind_tag == "wk" {
+            let slug = url
+                .split("/wiki/")
+                .nth(1)
+                .map(|s| s.split('#').next().unwrap_or(s).split('?').next().unwrap_or(s))
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| pct_encode(&title_or_q));
+            let api_url = format!("https://en.wikipedia.org/api/rest_v1/page/summary/{slug}");
+            if let Ok(o) = crate::proc::curl(5, 262_144).args(["-f", &api_url]).output() {
+                if gen.load(Ordering::Relaxed) != my {
+                    return;
+                }
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&o.stdout) {
+                    if let Some(t) = v.get("title").and_then(|x| x.as_str()) {
+                        let ct = clean_remote_text(t, 96);
+                        if !ct.is_empty() {
+                            detail.title = ct;
+                        }
+                    }
+                    if let Some(desc) = v.get("description").and_then(|x| x.as_str()) {
+                        let cd = clean_remote_text(desc, 64);
+                        if !cd.is_empty() {
+                            detail.subtitle = cd;
+                        }
+                    }
+                    if let Some(ex) = v.get("extract").and_then(|x| x.as_str()) {
+                        detail.extract = clean_remote_text(ex, 420);
+                    }
+                    if let Some(src) = v
+                        .get("thumbnail")
+                        .and_then(|t| t.get("source"))
+                        .and_then(|s| s.as_str())
+                    {
+                        if is_safe_https_url(src) {
+                            thumb_url = Some(src.to_string());
+                        }
+                    }
+                }
+            }
+        } else if kind_tag == "wb" {
+            let query = title_or_q
+                .strip_prefix("DuckDuckGo: ")
+                .or_else(|| title_or_q.strip_prefix("DuckDuckGo Lite (No-JS): "))
+                .unwrap_or(&title_or_q)
+                .to_string();
+            if let Ok(o) = crate::proc::curl_get(
+                5,
+                262_144,
+                "https://api.duckduckgo.com/",
+                &[
+                    ("q", query),
+                    ("format", "json".into()),
+                    ("no_redirect", "1".into()),
+                    ("no_html", "1".into()),
+                    ("skip_disambig", "1".into()),
+                ],
+            )
+            .output()
+            {
+                if gen.load(Ordering::Relaxed) != my {
+                    return;
+                }
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&o.stdout) {
+                    if let Some(h) = v.get("Heading").and_then(|x| x.as_str()) {
+                        let ch = clean_remote_text(h, 96);
+                        if !ch.is_empty() {
+                            detail.title = ch;
+                        }
+                    }
+                    if let Some(ab) = v.get("AbstractText").and_then(|x| x.as_str()) {
+                        detail.extract = clean_remote_text(ab, 400);
+                    }
+                    if let Some(img) = v.get("Image").and_then(|x| x.as_str()) {
+                        let full = if img.starts_with("https://") {
+                            Some(img.to_string())
+                        } else if img.starts_with('/') {
+                            Some(format!("https://duckduckgo.com{img}"))
+                        } else {
+                            None
+                        };
+                        if let Some(u) = full {
+                            if is_safe_https_url(&u) {
+                                thumb_url = Some(u);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if gen.load(Ordering::Relaxed) != my {
+            return;
+        }
+        let _ = tx.send(Msg::LPreview(key.clone(), detail));
+
+        if let Some(u) = thumb_url {
+            if let Ok(o) = crate::proc::curl(5, 393_216).args(["-f", &u]).output() {
+                if gen.load(Ordering::Relaxed) != my {
+                    return;
+                }
+                let data = if o.status.success() { o.stdout } else { vec![] };
+                let img = (!data.is_empty() && mime_of(&data).0.starts_with("image/"))
+                    .then(|| crate::icons::decode(&data, crate::icons::MAX_DECODE))
+                    .flatten()
+                    .map(|d| {
+                        let (x, y, cw, ch) = crate::wall::cover_rect(d.width(), d.height(), PREV_TW as u32, PREV_TH as u32);
+                        crate::icons::from_rgba(&d.crop_imm(x, y, cw, ch).thumbnail_exact(PREV_TW as u32, PREV_TH as u32).to_rgba8())
+                    });
+                drop(data);
+                if gen.load(Ordering::Relaxed) == my {
+                    let _ = tx.send(Msg::ClipThumb(format!("prev:{key}"), img));
+                }
+                yami_px::trim_heap();
+            }
+        }
+    });
+}
+
+fn pthumb_k_has_img(l: &LState, k: &str) -> bool {
+    matches!(l.thumbs.get(k), Some(Some(_)))
+}
+
+
+fn draw_marquee_centered(ui: &mut Ui, r: R, txt: &str, col: crate::gfx::C) {
+    let tw = ui.f.width(PX, txt);
+    if tw <= r.w {
+        ui.cv.text_center(ui.f, PX, r, txt, col);
+        return;
+    }
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let gap = 40;
+    let cycle = (tw + gap).max(1);
+    let ms = T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as i32;
+    let step = (ms / 28) % (cycle + 42);
+    let off = (step - 42).max(0);
+    ui.cv.push_clip(r);
+    ui.cv.text_in(ui.f, PX, R::new(r.x - off, r.y, tw + 8, r.h), txt, col);
+    ui.cv.text_in(ui.f, PX, R::new(r.x - off + cycle, r.y, tw + 8, r.h), txt, col);
+    ui.cv.pop_clip();
+}
+
+fn draw_floating_yt_showcase(ui: &mut Ui, st: &State, inner: R) {
+    let t = ui.t;
+    let l = &st.launcher;
+    let pane_w = (inner.w * 30 / 100).clamp(300, 460);
+    let grid_r = R::new(inner.x, inner.y, (inner.w - pane_w - 14).max(300), inner.h);
+    let pane_r = R::new(grid_r.right() + 14, inner.y, pane_w, inner.h);
+
+    // Left: mouse-first album card grid
+    let cols: i32 = if grid_r.w >= 1040 { 5 } else if grid_r.w >= 760 { 4 } else { 3 };
+    let gap = 10;
+    let card_w = (grid_r.w - gap * (cols - 1)) / cols;
+    let thumb_s = (card_w - 16).clamp(96, 200);
+    let card_h = thumb_s + 54;
+    let vis_rows = ((grid_r.h + gap) / (card_h + gap)).max(1) as usize;
+    let cur_row = l.cur / cols as usize;
+    let start_row = cur_row.saturating_sub(vis_rows.saturating_sub(1));
+    let start_idx = start_row * cols as usize;
+    let max_cards = vis_rows * cols as usize;
+
+    ui.cv.push_clip(grid_r);
+    for (k, (vi, it)) in l.items.iter().enumerate().skip(start_idx).take(max_cards).enumerate() {
+        let col = (k as i32) % cols;
+        let row = (k as i32) / cols;
+        let card = R::new(grid_r.x + col * (card_w + gap), grid_r.y + row * (card_h + gap), card_w, card_h);
+        if card.y > grid_r.bottom() { break; }
+        let cur = vi == l.cur;
+        let hov = ui.hover(card);
+        let bg = if cur { t.selection.alpha(0.88) } else if hov { t.glass_panel() } else { t.bg.alpha((t.glass * 0.72).clamp(0.32, 0.72)) };
+        let bd = if cur { t.ember } else if hov { t.border } else { t.border.alpha(0.55) };
+        ui.cv.pxbox(card, &BoxStyle::new(bg, bd).bevel(cur));
+        ui.zone(card, Act::LSelect(vi), Cur::Pointer);
+
+        let tr = R::new(card.x + (card.w - thumb_s) / 2, card.y + 8, thumb_s, thumb_s);
+        ui.cv.pxbox(tr, &BoxStyle::new(t.surface, if cur { t.ember } else { t.border }).bevel(true));
+        match &it.kind {
+            Kind::Yt(id) => {
+                let tk = format!("yt:{id}");
+                if let Some(Some(img)) = l.thumbs.get(&tk) {
+                    ui.cv.image_scaled(img, tr.inset(2), 1.0);
+                } else {
+                    draw_yt_icon(ui, tr.x + tr.w / 2 - 11, tr.cy());
+                }
+            }
+            _ => draw_yt_icon(ui, tr.x + tr.w / 2 - 11, tr.cy()),
+        }
+        let nc = if cur { t.text_hi } else { t.text };
+        let title_r = R::new(card.x + 8, tr.bottom() + 6, card.w - 16, 17);
+        if cur {
+            draw_marquee_centered(ui, title_r, &it.name, nc);
+        } else {
+            ui.cv.text_center(ui.f, PX, title_r, &it.name, nc);
+        }
+        if !it.sub.is_empty() {
+            ui.cv.text_center(ui.f, PX, R::new(card.x + 8, tr.bottom() + 24, card.w - 16, 15), &it.sub, t.text_dim);
+        }
+    }
+    ui.cv.pop_clip();
+
+    // Right: exclusive centered showcase stage
+    ui.cv.pxbox(pane_r, &BoxStyle::new(t.glass_panel(), t.border).bevel(true));
+    let pi = pane_r.inset(16);
+    let Some(it) = l.items.get(l.cur) else { return };
+
+    let art_s = (pi.w - 16).min((pi.h - 130).max(160)).clamp(180, 380);
+    let art_r = R::new(pi.x + (pi.w - art_s) / 2, pi.y + 6, art_s, art_s);
+    ui.cv.pxbox(art_r, &BoxStyle::new(t.surface, t.ember).bevel(true));
+    if let Kind::Yt(id) = &it.kind {
+        let tk = format!("yt:{id}");
+        if let Some(Some(img)) = l.thumbs.get(&tk) {
+            ui.cv.image_scaled(img, art_r.inset(3), 1.0);
+        } else {
+            draw_yt_icon(ui, art_r.x + art_r.w / 2 - 11, art_r.cy());
+        }
+    } else {
+        draw_yt_icon(ui, art_r.x + art_r.w / 2 - 11, art_r.cy());
+    }
+
+    let ty = art_r.bottom() + 14;
+    draw_marquee_centered(ui, R::new(pi.x, ty, pi.w, 20), &it.name, t.text_hi);
+    if !it.sub.is_empty() {
+        draw_marquee_centered(ui, R::new(pi.x, ty + 22, pi.w, 16), &it.sub, t.text_dim);
+    }
+
+    // Bottom-center mouse action pills + chibi dancer in the showcase gap
+    let btn_y = (pi.bottom() - 32).max(ty + 46);
+    let chibi_y = ty + 44;
+    if btn_y - chibi_y >= 74 {
+        let chibi_r = R::new(pi.x, chibi_y, pi.w, btn_y - chibi_y - 8);
+        crate::xini_sound::draw_launcher_chibi(ui, st, chibi_r);
+    }
+    if let Kind::Yt(id) = &it.kind {
+        let playing = preview_audio_mtx().lock().unwrap().playing_id.as_deref() == Some(id.as_str());
+        let bw = ((pi.w - 10) / 2).clamp(96, 150);
+        let bx = pi.x + (pi.w - (bw * 2 + 10)) / 2;
+        let b1 = R::new(bx, btn_y, bw, 30);
+        let b2 = R::new(bx + bw + 10, btn_y, bw, 30);
+        let h1 = ui.hover(b1);
+        let h2 = ui.hover(b2);
+        ui.cv.pxbox(b1, &BoxStyle::new(if playing || h1 { t.selection } else { t.bg.alpha(0.65) }, if playing { t.ember } else { t.border }).bevel(playing || h1));
+        ui.cv.text_center(ui.f, PX, b1, if playing { "■ Stop" } else { "▶ Preview" }, if playing { t.text_hi } else { t.text });
+        ui.zone(b1, Act::LPrevPlay, Cur::Pointer);
+
+        ui.cv.pxbox(b2, &BoxStyle::new(if h2 { t.selection } else { t.bg.alpha(0.65) }, if h2 { t.ember } else { t.border }).bevel(h2));
+        ui.cv.text_center(ui.f, PX, b2, "↗ Open", t.text_hi);
+        ui.zone(b2, Act::LRun(l.cur), Cur::Pointer);
+    } else {
+        let bw = 132;
+        let b = R::new(pi.x + (pi.w - bw) / 2, btn_y, bw, 30);
+        let hov = ui.hover(b);
+        ui.cv.pxbox(b, &BoxStyle::new(if hov { t.selection } else { t.surface }, if hov { t.ember } else { t.border }).bevel(hov));
+        ui.cv.text_center(ui.f, PX, b, "↗ Open", t.text_hi);
+        ui.zone(b, Act::LRun(l.cur), Cur::Pointer);
+    }
+}
+
+/// Draw the right-hand rich info & preview pane for `wb`, `wk`, and `yt`/`ytm`.
+fn draw_detail_pane(ui: &mut Ui, st: &State, pane: R, active_kw: &str) {
+    let t = ui.t;
+    let l = &st.launcher;
+    ui.cv.pxbox(pane, &BoxStyle::new(t.glass_panel(), t.border).bevel(true));
+    let inner = pane.inset(12);
+    let Some(it) = l.items.get(l.cur) else { return };
+
+    match &it.kind {
+        Kind::Yt(id) => {
+            let art_w = (inner.h - 62).min(inner.w - 4).clamp(112, 220);
+            let art_h = art_w;
+            let art_r = R::new(inner.x + (inner.w - art_w) / 2, inner.y, art_w, art_h);
+            ui.cv.pxbox(art_r, &BoxStyle::new(t.surface, t.ember).bevel(true));
+
+            let tk = format!("yt:{id}");
+            if let Some(Some(img)) = l.thumbs.get(&tk) {
+                ui.cv.image_scaled(img, art_r.inset(2), 1.0);
+            } else {
+                draw_yt_icon(ui, art_r.x + art_r.w / 2 - 11, art_r.cy());
+            }
+
+            let mut ty = art_r.bottom() + 10;
+            for line in ui.f.wrap(PX, &it.name, inner.w, 2) {
+                ui.cv.text_in(ui.f, PX, R::new(inner.x, ty, inner.w, 16), &line, t.text_hi);
+                ty += 17;
+            }
+            if !it.sub.is_empty() {
+                ui.cv.text_in(ui.f, PX, R::new(inner.x, ty + 2, inner.w, 15), &it.sub, t.text_dim);
+                ty += 20;
+            }
+
+            let is_prev_playing = preview_audio_mtx().lock().unwrap().playing_id.as_deref() == Some(id.as_str());
+            if is_prev_playing {
+                let badge_r = R::new(inner.x, ty + 4, inner.w, 24);
+                ui.cv.pxbox(badge_r, &BoxStyle::new(t.selection, t.ember).bevel(true));
+                ui.cv.text_center(ui.f, PX, badge_r, "■ PLAYING PREVIEW · Alt+Space stop", t.text_hi);
+            }
+        }
+        Kind::Web(url) => {
+            let key = format!("{active_kw}|{}|{url}", it.name);
+            let det = l.previews.get(&key);
+            let mut ty = inner.y;
+
+            let pthumb_k = format!("prev:{key}");
+            if let Some(Some(img)) = l.thumbs.get(&pthumb_k) {
+                let tw = (inner.h - 72).min(inner.w - 4).clamp(112, 200);
+                let th = tw;
+                let tr = R::new(inner.x + (inner.w - tw) / 2, ty, tw, th);
+                ui.cv.pxbox(tr, &BoxStyle::new(t.surface, t.border).bevel(true));
+                ui.cv.image_scaled(img, tr.inset(2), 1.0);
+                ty = tr.bottom() + 10;
+            } else {
+                draw_kw_badge(ui, active_kw, R::new(inner.x, ty, 28, 24));
+                let h_txt = det.map(|d| d.title.as_str()).unwrap_or(&it.name);
+                ui.cv.text_in(ui.f, PX, R::new(inner.x + 36, ty + 4, (inner.w - 36).max(60), 18), h_txt, t.text_hi);
+                ty += 28;
+            }
+
+            if let Some(d) = det {
+                if pthumb_k_has_img(l, &pthumb_k) {
+                    for line in ui.f.wrap(PX, &d.title, inner.w, 2) {
+                        if ty + 16 > inner.bottom() { break; }
+                        ui.cv.text_in(ui.f, PX, R::new(inner.x, ty, inner.w, 16), &line, t.text_hi);
+                        ty += 17;
+                    }
+                }
+                if !d.subtitle.is_empty() && ty + 16 <= inner.bottom() {
+                    ui.cv.text_in(ui.f, PX, R::new(inner.x, ty, inner.w, 15), &d.subtitle, t.ember);
+                    ty += 18;
+                }
+                if !d.extract.is_empty() {
+                    let avail_h = (inner.bottom() - ty).max(0);
+                    let max_l = (avail_h / 16).clamp(1, 8) as usize;
+                    for line in ui.f.wrap(PX, &d.extract, inner.w, max_l) {
+                        if ty + 15 > inner.bottom() { break; }
+                        ui.cv.text_in(ui.f, PX, R::new(inner.x, ty, inner.w, 15), &line, t.text);
+                        ty += 16;
+                    }
+                } else if ty + 16 <= inner.bottom() {
+                    ui.text_in(PX, R::new(inner.x, ty, inner.w, 16), &it.sub, t.text_dim);
+                }
+            } else if ty + 18 <= inner.bottom() {
+                ui.text_in(PX, R::new(inner.x, ty, inner.w, 18), "Loading preview…", t.text_faint);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// команда в терминале (Terminal=true в .desktop и «>» в поиске)
@@ -1756,7 +2308,32 @@ impl App {
             Keysym::Escape => self.close_modal(),
             Keysym::Return | Keysym::KP_Enter => {
                 let c = l.cur;
+                stop_yt_preview();
                 self.launcher_run(c);
+            }
+            Keysym::space if self.mods.ctrl && !l.clip && l.is_yt_list() => {
+                let pick = l.items.get(l.cur).and_then(|it| match &it.kind {
+                    Kind::Yt(id) => Some((
+                        id.clone(),
+                        it.name.clone(),
+                        it.sub.split(" · ").next().unwrap_or("").to_string(),
+                        matches!(split_keyword(&l.field.text), Some(("ytm", _))),
+                    )),
+                    _ => None,
+                });
+                if let Some((id, name, ch, music)) = pick {
+                    stop_yt_preview();
+                    crate::xini_sound::play_yt_in_sonora(&id, &name, &ch, music);
+                    self.close_modal();
+                }
+            }
+            Keysym::space if self.mods.alt && !l.clip && l.is_yt_list() => {
+                if let Some(Item { kind: Kind::Yt(id), .. }) = l.items.get(l.cur).cloned() {
+                    let music = matches!(split_keyword(&l.field.text), Some(("ytm", _)));
+                    let _ = toggle_yt_audio_preview(&id, music);
+                    self.dirty(&SKind::Modal);
+                }
+                return;
             }
             Keysym::Right if grid && l.field.text.is_empty() => {
                 l.cur = (l.cur + 1).min(n.saturating_sub(1));
@@ -1833,6 +2410,7 @@ impl App {
             }
         }
         self.st.launcher.keep_visible();
+        self.st.launcher.sync_preview(self.tx.clone());
         self.dirty(&SKind::Modal);
     }
 
@@ -1955,7 +2533,7 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
         let cur = vi == l.cur;
         let hov = ui.hover(r);
         if cur || hov {
-            ui.cv.pxbox(R::new(r.x, r.y, r.w, r.h - 2), &BoxStyle::new(if cur { t.selection } else { t.surface_hi }, if cur { t.red } else { t.border }).bevel(cur));
+            ui.cv.pxbox(R::new(r.x, r.y, r.w, r.h - 2), &BoxStyle::new(if cur { t.selection.alpha(0.88) } else { t.glass_panel() }, if cur { t.red } else { t.border }).bevel(cur));
         }
         if cur {
             ui.cv.fill(R::new(r.x, r.y + 2, 2, r.h - 6), t.ember);
@@ -1989,7 +2567,7 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
                 ui.cv.fill(b, if cur { t.ember } else { t.border });
                 let tk = format!("yt:{id}");
                 match l.thumbs.get(&tk) {
-                    Some(Some(img)) => ui.cv.blit(img, b.x + 1, b.y + 1),
+                    Some(Some(img)) => ui.cv.image_scaled(img, R::new(b.x + 1, b.y + 1, YT_TW, YT_TH), 1.0),
                     _ => {
                         ui.cv.fill(R::new(b.x + 1, b.y + 1, YT_TW, YT_TH), t.surface);
                         draw_yt_icon(ui, b.x + (b.w - 22) / 2, b.y + b.h / 2);
@@ -2005,7 +2583,7 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
             let b = R::new(x, cy - TH / 2 - 1, TW + 2, TH + 2);
             ui.cv.fill(b, t.border);
             match l.thumbs.get(k) {
-                Some(Some(img)) => ui.cv.blit(img, b.x + 1, b.y + 1),
+                Some(Some(img)) => ui.cv.image_scaled(img, R::new(b.x + 1, b.y + 1, YT_TW, YT_TH), 1.0),
                 _ => {
                     ui.cv.fill(R::new(b.x + 1, b.y + 1, TW, TH), t.surface);
                     ui.cv.icon("image", b.x + (b.w - 14) / 2, b.y + (b.h - 14) / 2, 2, t.text_faint);
@@ -2074,10 +2652,10 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
     }
 
     // строка подсказок внизу
-    let hint = if l.clip { "Enter — скопировать · Ctrl+P — закрепить · Del — удалить · Tab — программы" } else { "Enter — launch · wb — DuckDuckGo · wk — Wikipedia · yt — YouTube · = calc · > cmd · / files · ? settings" };
-    ui.text_in(PX, R::new(fx, fr.bottom() - 30, fr.w - 28, 20), hint, t.text_faint);
+    let hint = if l.clip { "Enter — скопировать · Ctrl+P — закрепить · Del — удалить · Tab — программы" } else { "Enter — launch · wb — DuckDuckGo · wk — Wikipedia · yt — YouTube (Ctrl+Space preview) · = calc · > cmd · / files · ? settings" };
+    let _ = hint;
 }
-fn draw_grid(ui: &mut Ui, st: &State, area: R, fr: R, fx: i32) {
+fn draw_grid(ui: &mut Ui, st: &State, area: R, _fr: R, _fx: i32) {
     let t = ui.t;
     let l = &st.launcher;
     let n = l.items.len();
@@ -2085,7 +2663,7 @@ fn draw_grid(ui: &mut Ui, st: &State, area: R, fr: R, fx: i32) {
     if n == 0 {
         ui.text_center(PX, R::new(area.x, area.y + 36, area.w, 20), "ничего не нашлось", t.text_faint);
         let hint = "Enter — launch · ←↑↓→ — select · = calc · > cmd · / files · ? settings · Tab — clip";
-        ui.text_in(PX, R::new(fx, fr.bottom() - 30, fr.w - 28, 20), hint, t.text_faint);
+        let _ = hint;
         return;
     }
 
@@ -2211,7 +2789,7 @@ fn draw_grid(ui: &mut Ui, st: &State, area: R, fr: R, fx: i32) {
     } else {
         "Enter — launch · ←↑↓→ — select · = calc · > cmd · / files · ? settings · Tab — clip"
     };
-    ui.text_in(PX, R::new(fx, fr.bottom() - 30, fr.w - 28, 20), hint, t.text_faint);
+    let _ = hint;
 }
 fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let t = ui.t;
@@ -2244,9 +2822,9 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
         Act::Block,
     );
     if kw_active.is_some() {
-        let pw = (w * 56 / 100).clamp(540, 820).min(w - 48);
+        let pw = (w - 36).max(640);
         let top = field.bottom() + 20;
-        let ph = (h - top - 88).clamp(180, 480);
+        let ph = (h - top - 24).max(360);
         let panel = R::new((w - pw) / 2, top, pw, ph);
         draw_keyword_results(ui, st, panel, true);
         return;
@@ -2316,7 +2894,7 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
             let badge = if matches!(it.kind, Kind::Folder(_)) { "+ add" } else { "+ folder" };
             ui.cv.text_center(ui.f, PX, R::new(r.x, r.y + 3, r.w, 14), badge, t.text_hi);
         } else if (cur || hov) && !is_drag_src && active_drag.is_none() {
-            let bg = if cur { t.selection } else { t.surface_hi };
+            let bg = if cur { t.selection.alpha(0.88) } else { t.glass_panel() };
             let bd = if cur { t.red } else { t.border };
             ui.cv.pxbox(r, &BoxStyle::new(bg, bd).bevel(cur));
             if cur {
@@ -2486,7 +3064,7 @@ fn draw_folder_overlay(ui: &mut Ui, st: &State, w: i32, h: i32, fid: &str) {
         let cur = !l.editing_folder_name && idx == l.folder_cur;
         let hov = ui.hover(r);
         if (cur || hov) && !is_drag_src && fdrag.is_none() {
-            let bg = if cur { t.selection } else { t.surface_hi };
+            let bg = if cur { t.selection.alpha(0.88) } else { t.glass_panel() };
             let bd = if cur { t.red } else { t.border };
             ui.cv.pxbox(r, &BoxStyle::new(bg, bd).bevel(cur));
             if cur {
@@ -2591,7 +3169,7 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
         let cur = slot == l.cur;
         let hov = ui.hover(r);
         if cur || hov {
-            let bg = if cur { t.selection } else { t.surface_hi };
+            let bg = if cur { t.selection.alpha(0.88) } else { t.glass_panel() };
             let bd = if cur { t.red } else { t.border };
             ui.cv.pxbox(r, &BoxStyle::new(bg, bd).bevel(cur));
             if cur {

@@ -141,6 +141,21 @@ impl App {
                     self.launcher_run(i);
                 }
             }
+            Act::LSelect(i) => {
+                if self.st.launcher.cur == i {
+                    crate::launcher::stop_yt_preview();
+                    self.launcher_run(i);
+                } else {
+                    self.st.launcher.cur = i;
+                    self.st.launcher.keep_visible();
+                    self.st.launcher.sync_preview(self.tx.clone());
+                    self.dirty(&SKind::Modal);
+                }
+            }
+            Act::LPrevPlay => {
+                self.st.launcher.toggle_cur_preview();
+                self.dirty(&SKind::Modal);
+            }
             Act::LTab(clip) => self.toggle_modal(Modal::Launcher, clip),
             Act::LPin(i) => self.launcher_pin(i),
             Act::LDel(i) => self.launcher_del(i),
@@ -418,7 +433,7 @@ impl App {
                 self.st.cal_month += if up { -1 } else { 1 };
                 self.dirty(&SKind::Popup);
             }
-            Act::LRun(_) | Act::LFloat(_) | Act::LPage(_) => {
+            Act::LRun(_) | Act::LSelect(_) | Act::LFloat(_) | Act::LPage(_) => {
                 if self.st.launcher.open_folder.is_some() {
                     return;
                 }
@@ -439,6 +454,7 @@ impl App {
                         self.st.launcher.cur = c.clamp(0, n as i32 - 1) as usize;
                         self.st.launcher.keep_visible();
                     }
+                    self.st.launcher.sync_preview(self.tx.clone());
                     self.dirty(&SKind::Modal);
                 }
             }

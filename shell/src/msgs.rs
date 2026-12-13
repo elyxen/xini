@@ -169,9 +169,9 @@ impl App {
             }
             Msg::ClipThumb(k, img) => {
                 if self.st.modal == Some(Modal::Launcher) {
-                    let is_yt = k.starts_with("yt:");
+                    let refresh_now = k.starts_with("yt:") || k.starts_with("prev:");
                     self.st.launcher.thumbs.insert(k, img);
-                    if self.st.launcher.clip || is_yt {
+                    if self.st.launcher.clip || refresh_now {
                         self.dirty(&SKind::Modal);
                     }
                 }
@@ -200,6 +200,13 @@ impl App {
                 self.st.launcher.web = (key, hits);
                 if self.st.modal == Some(Modal::Launcher) {
                     self.st.launcher.refresh(&self.st.apps, &self.st.niri.wins);
+                    self.st.launcher.sync_preview(self.tx.clone());
+                    self.dirty(&SKind::Modal);
+                }
+            }
+            Msg::LPreview(key, det) => {
+                self.st.launcher.previews.insert(key, det);
+                if self.st.modal == Some(Modal::Launcher) {
                     self.dirty(&SKind::Modal);
                 }
             }

@@ -175,6 +175,7 @@ pub enum Msg {
     LYt(String, Vec<crate::launcher::YtHit>),
     /// DuckDuckGo / Wikipedia live suggestions for `wb` / `wk` in launcher
     LWeb(String, Vec<crate::launcher::WebHit>),
+    LPreview(String, crate::launcher::RichPreview),
     Art(String, Option<crate::gfx::Img>),
     /// текст песни нашёлся (или нет) для трека Lyrics.key
     Lyrics(crate::lyrics::Lyrics),

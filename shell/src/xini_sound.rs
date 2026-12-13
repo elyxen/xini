@@ -1367,6 +1367,38 @@ fn spawn_sonora_play(track: SearchTrack, queue_only: bool) {
 
 // ── Public Hooks Called From popups.rs / click.rs / media.rs ────────────────
 
+
+pub fn play_yt_in_sonora(id: &str, title: &str, channel: &str, music: bool) {
+    let url = if music {
+        format!("https://music.youtube.com/watch?v={id}")
+    } else {
+        format!("https://www.youtube.com/watch?v={id}")
+    };
+    let q = if channel.is_empty() { title.to_string() } else { format!("{title} {channel}") };
+    spawn_sonora_play(
+        SearchTrack {
+            title: title.to_string(),
+            artist: channel.to_string(),
+            album: String::new(),
+            duration: String::new(),
+            play_ref: Some(url),
+            art_url: None,
+            search_query: q,
+            kind: if music { "song".into() } else { "video".into() },
+        },
+        false,
+    );
+}
+
+pub fn draw_launcher_chibi(ui: &mut Ui, st: &State, slot: R) {
+    if !dancer_has_frames() || slot.h < 68 || slot.w < 68 {
+        return;
+    }
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+    draw_chibi_stage(ui, st, slot, 0.96, t, ui.t.ember, true, false);
+}
+
 pub fn lyrics_mode() -> bool {
     state().lock().unwrap().mode == ViewMode::Lyrics
 }

@@ -24,6 +24,8 @@ pub enum Act {
     Popup(&'static str),
     // лаунчер
     LRun(usize),
+    LSelect(usize),
+    LPrevPlay,
     LTab(bool),
     LPin(usize),
     LDel(usize),

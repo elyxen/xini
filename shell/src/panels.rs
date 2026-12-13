@@ -150,6 +150,7 @@ impl App {
         }
         if self.st.modal == Some(Modal::Launcher) {
             self.st.launcher.thumbs_free();
+            crate::launcher::stop_yt_preview();
         }
         // код настроек и выбора обоев велик, а нужен изредка: через полминуты — из памяти. После
         // лаунчера и прочих частых окон — нет: выгрузка задевает и горячий код (бар, тик), а он
