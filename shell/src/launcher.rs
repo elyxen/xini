@@ -23,7 +23,7 @@ use std::time::Instant;
 
 pub const SIZE: (i32, i32) = (648, 478);
 pub const GRID_SIZE: (i32, i32) = (780, 560);
-pub const GRID_COLS: usize = 10;
+pub const GRID_COLS: usize = 8;
 pub const GRID_ROWS: usize = 4;
 pub const GRID_PAGE: usize = GRID_COLS * GRID_ROWS;
 pub const DRAWER_COLS: usize = 10;
@@ -86,6 +86,25 @@ pub enum Kind {
     /// команда в терминале
     Cmd(String),
     File(PathBuf),
+    Folder(usize),
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct AppFolder {
+    pub id: String,
+    pub name: String,
+    pub apps: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LDrag {
+    pub from_folder: bool,
+    pub index: usize,
+    pub icon: String,
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
+    pub active: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +145,16 @@ pub struct LState {
     pub thumbs: HashMap<String, Option<Img>>,
     /// номер нити миниатюр: закрыли лаунчер — старая нить бросает работу
     pub tgen: Arc<AtomicU64>,
+    /// папки приложений (только в режиме Floating)
+    pub use_folders: bool,
+    pub folders: Vec<AppFolder>,
+    pub open_folder: Option<String>,
+    pub folder_cur: usize,
+    pub folder_name: Field,
+    pub editing_folder_name: bool,
+    pub drag: Option<LDrag>,
+    pub tile_rects: std::cell::RefCell<Vec<(usize, R)>>,
+    pub folder_rect: std::cell::Cell<R>,
 }
 
 /// откуда взять картинку для миниатюры
@@ -173,6 +202,33 @@ fn clip_dir() -> std::path::PathBuf {
     config::data_dir().join("yami-clip")
 }
 
+fn folders_path() -> std::path::PathBuf {
+    config::config_dir().join("yami/launcher-folders.json")
+}
+
+fn load_folders() -> Vec<AppFolder> {
+    std::fs::read_to_string(folders_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_folders(folders: &[AppFolder]) {
+    let _ = config::write_atomic(
+        &folders_path(),
+        &(serde_json::to_string_pretty(folders).unwrap_or_default() + "
+"),
+    );
+}
+
+fn folder_app_indices(st: &State, fid: &str) -> Vec<usize> {
+    let Some(f) = st.launcher.folders.iter().find(|f| f.id == fid) else { return vec![] };
+    f.apps
+        .iter()
+        .filter_map(|id| st.apps.iter().position(|a| &a.id == id))
+        .collect()
+}
+
 /// папка закреплённого: только своя (0700) — там бывают пароли и ключи; старая папка с правами
 /// по умолчанию закрывается при первой записи
 fn clip_dir_private() -> std::path::PathBuf {
@@ -212,6 +268,11 @@ impl LState {
         self.clip = clip;
         self.confirm_wipe = None;
         self.counts = std::fs::read_to_string(config::state_dir().join("launch.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        self.folders = load_folders();
+        self.open_folder = None;
+        self.folder_cur = 0;
+        self.editing_folder_name = false;
+        self.drag = None;
         self.load_pins();
         self.files = (String::new(), vec![]);
         self.refresh(apps, wins);
@@ -220,6 +281,9 @@ impl LState {
         self.clip = clip;
         self.cur = 0;
         self.scroll = 0;
+        self.open_folder = None;
+        self.editing_folder_name = false;
+        self.drag = None;
         self.refresh(apps, wins);
     }
     /// выбранная строка всегда в видимой части списка
@@ -308,9 +372,30 @@ impl LState {
                 }
             }
         } else {
+            let mut in_folder = std::collections::HashSet::<&str>::new();
+            let group_folders = self.use_folders && q.is_empty();
+            if group_folders {
+                for (fi, f) in self.folders.iter().enumerate() {
+                    let has_any = f.apps.iter().any(|id| apps.iter().any(|a| &a.id == id));
+                    if has_any {
+                        for id in &f.apps {
+                            in_folder.insert(id.as_str());
+                        }
+                        out.push(Item {
+                            kind: Kind::Folder(fi),
+                            name: f.name.clone(),
+                            sub: String::new(),
+                            icon: String::new(),
+                        });
+                    }
+                }
+            }
             let mut primary: Vec<(f32, usize)> = vec![];
             let mut generic_only: Vec<(f32, usize)> = vec![];
             for (i, a) in apps.iter().enumerate() {
+                if group_folders && in_folder.contains(a.id.as_str()) {
+                    continue;
+                }
                 let used = *self.counts.get(&a.id).unwrap_or(&0) as f32;
                 if q.is_empty() {
                     primary.push((1.0 + used.min(40.0), i));
@@ -347,7 +432,7 @@ impl LState {
                     icon: a.icon.clone(),
                 });
             };
-            for (_, i) in primary.into_iter().take(80) {
+            for (_, i) in primary.into_iter().take(160) {
                 push_app(&mut out, i);
             }
             if !q.is_empty() {
@@ -604,8 +689,249 @@ impl App {
             Kind::File(p) => {
                 App::spawn(&["xdg-open".into(), p.to_string_lossy().to_string()]);
             }
+            Kind::Folder(fi) => {
+                if let Some(f) = self.st.launcher.folders.get(fi).cloned() {
+                    self.st.launcher.open_folder = Some(f.id);
+                    self.st.launcher.folder_cur = 0;
+                    self.st.launcher.folder_name.set(&f.name);
+                    self.st.launcher.editing_folder_name = false;
+                    self.dirty(&SKind::Modal);
+                }
+                return;
+            }
         }
         self.close_modal();
+    }
+
+    fn launch_app_index(&mut self, ai: usize) {
+        if let Some(a) = self.st.apps.get(ai).cloned() {
+            *self.st.launcher.counts.entry(a.id.clone()).or_insert(0) += 1;
+            let _ = config::write_atomic(
+                &config::state_dir().join("launch.json"),
+                &serde_json::to_string(&self.st.launcher.counts).unwrap_or_default(),
+            );
+            let mut argv = exec_argv(&a.exec);
+            if a.terminal {
+                argv = in_term(argv);
+            }
+            App::spawn(&argv);
+        }
+        self.close_modal();
+    }
+
+    pub fn launcher_float_rmb(&mut self, i: usize) {
+        if let Some(Kind::Folder(fi)) = self.st.launcher.items.get(i).map(|it| &it.kind).cloned() {
+            if let Some(f) = self.st.launcher.folders.get(fi).cloned() {
+                self.st.launcher.open_folder = Some(f.id);
+                self.st.launcher.folder_cur = 0;
+                self.st.launcher.folder_name.set(&f.name);
+                self.st.launcher.folder_name.select_all();
+                self.st.launcher.editing_folder_name = true;
+                self.dirty(&SKind::Modal);
+            }
+        }
+    }
+
+    fn commit_folder_name(&mut self) {
+        let Some(fid) = self.st.launcher.open_folder.clone() else { return };
+        let trimmed = self.st.launcher.folder_name.text.trim().to_string();
+        let final_name = if trimmed.is_empty() { "Folder".to_string() } else { trimmed };
+        if let Some(f) = self.st.launcher.folders.iter_mut().find(|f| f.id == fid) {
+            if f.name != final_name {
+                f.name = final_name.clone();
+                save_folders(&self.st.launcher.folders);
+                self.st.launcher.refresh(&self.st.apps, &self.st.niri.wins);
+            }
+        }
+        self.st.launcher.folder_name.set(&final_name);
+    }
+
+    pub fn launcher_folder_close(&mut self) {
+        if self.st.launcher.editing_folder_name {
+            self.commit_folder_name();
+            self.st.launcher.editing_folder_name = false;
+        }
+        self.st.launcher.open_folder = None;
+        self.st.launcher.drag = None;
+        self.dirty(&SKind::Modal);
+    }
+
+    pub fn launcher_folder_edit_name(&mut self) {
+        if self.st.launcher.open_folder.is_some() {
+            self.st.launcher.editing_folder_name = true;
+            self.st.launcher.folder_name.select_all();
+            self.dirty(&SKind::Modal);
+        }
+    }
+
+    pub fn launcher_folder_ungroup(&mut self) {
+        let Some(fid) = self.st.launcher.open_folder.take() else { return };
+        self.st.launcher.editing_folder_name = false;
+        self.st.launcher.drag = None;
+        self.st.launcher.folders.retain(|f| f.id != fid);
+        save_folders(&self.st.launcher.folders);
+        self.lrefresh();
+    }
+
+    pub fn launcher_folder_run(&mut self, idx: usize) {
+        let Some(fid) = self.st.launcher.open_folder.clone() else { return };
+        let list = folder_app_indices(&self.st, &fid);
+        if let Some(&ai) = list.get(idx) {
+            self.launch_app_index(ai);
+        }
+    }
+
+    pub fn launcher_folder_remove(&mut self, idx: usize) {
+        let Some(fid) = self.st.launcher.open_folder.clone() else { return };
+        let list = folder_app_indices(&self.st, &fid);
+        let Some(&ai) = list.get(idx) else { return };
+        let app_id = self.st.apps[ai].id.clone();
+        let mut empty = false;
+        if let Some(f) = self.st.launcher.folders.iter_mut().find(|f| f.id == fid) {
+            f.apps.retain(|id| id != &app_id);
+            empty = f.apps.is_empty();
+        }
+        if empty {
+            self.st.launcher.folders.retain(|f| f.id != fid);
+            self.st.launcher.open_folder = None;
+            self.st.launcher.editing_folder_name = false;
+        } else {
+            let new_len = folder_app_indices(&self.st, &fid).len();
+            self.st.launcher.folder_cur = self.st.launcher.folder_cur.min(new_len.saturating_sub(1));
+        }
+        save_folders(&self.st.launcher.folders);
+        self.lrefresh();
+    }
+
+    pub fn launcher_drag(&mut self, from_folder: bool, index: usize, sx: f64, sy: f64, x: f64, y: f64) {
+        if !self.st.launcher.use_folders || self.st.launcher.clip || !self.st.launcher.field.text.trim().is_empty() {
+            return;
+        }
+        let dist = (x - sx).abs() + (y - sy).abs();
+        let already = self.st.launcher.drag.as_ref().is_some_and(|d| d.active);
+        if !already && dist < 10.0 {
+            return;
+        }
+        if let Some(d) = self.st.launcher.drag.as_mut() {
+            d.x = x;
+            d.y = y;
+            d.active = true;
+            self.dirty(&SKind::Modal);
+            return;
+        }
+        let meta = if from_folder {
+            self.st.launcher.open_folder.as_deref().and_then(|fid| {
+                let list = folder_app_indices(&self.st, fid);
+                let &ai = list.get(index)?;
+                let a = self.st.apps.get(ai)?;
+                Some((a.icon.clone(), a.name.clone()))
+            })
+        } else {
+            self.st.launcher.items.get(index).and_then(|it| match it.kind {
+                Kind::App(_) => Some((it.icon.clone(), it.name.clone())),
+                _ => None,
+            })
+        };
+        if let Some((icon, name)) = meta {
+            self.st.launcher.drag = Some(LDrag {
+                from_folder,
+                index,
+                icon,
+                name,
+                x,
+                y,
+                active: true,
+            });
+            self.dirty(&SKind::Modal);
+        }
+    }
+
+    pub fn launcher_drag_end(&mut self, from_folder: bool, index: usize, moved: bool, button: u32, zone: R) {
+        let drag = self.st.launcher.drag.take();
+        let Some(d) = drag.filter(|d| d.active) else {
+            // Small micro-jiggle (<10px) during click: treat as a normal LMB click
+            if moved && button == 0x110 {
+                if self.ptr.is_some_and(|(_, px, py)| zone.contains(px, py)) {
+                    if from_folder {
+                        self.launcher_folder_run(index);
+                    } else {
+                        self.launcher_run(index);
+                    }
+                }
+            }
+            self.dirty(&SKind::Modal);
+            return;
+        };
+        if d.from_folder {
+            let fr = self.st.launcher.folder_rect.get();
+            if !fr.contains(d.x, d.y) {
+                self.launcher_folder_remove(d.index);
+            } else {
+                self.dirty(&SKind::Modal);
+            }
+            return;
+        }
+        let target = self
+            .st
+            .launcher
+            .tile_rects
+            .borrow()
+            .iter()
+            .find(|(slot, r)| *slot != d.index && r.contains(d.x, d.y))
+            .map(|(slot, _)| *slot);
+        let Some(dst_slot) = target else {
+            self.dirty(&SKind::Modal);
+            return;
+        };
+        let src_app = match self.st.launcher.items.get(d.index).map(|it| &it.kind) {
+            Some(Kind::App(ai)) => self.st.apps.get(*ai).map(|a| a.id.clone()),
+            _ => None,
+        };
+        let Some(src_id) = src_app else {
+            self.dirty(&SKind::Modal);
+            return;
+        };
+        match self.st.launcher.items.get(dst_slot).map(|it| &it.kind).cloned() {
+            Some(Kind::Folder(fi)) => {
+                if let Some(f) = self.st.launcher.folders.get_mut(fi) {
+                    if !f.apps.contains(&src_id) {
+                        f.apps.push(src_id);
+                    }
+                    save_folders(&self.st.launcher.folders);
+                    self.lrefresh();
+                }
+            }
+            Some(Kind::App(bi)) => {
+                if let Some(dst_id) = self.st.apps.get(bi).map(|a| a.id.clone()) {
+                    if dst_id != src_id {
+                        let base_name = "Folder";
+                        let mut name = base_name.to_string();
+                        let mut k = 2usize;
+                        while self.st.launcher.folders.iter().any(|f| f.name == name) {
+                            name = format!("{base_name} {k}");
+                            k += 1;
+                        }
+                        let mut fid = format!("f-{}-{}", crate::clock::unix_now(), self.st.launcher.folders.len());
+                        while self.st.launcher.folders.iter().any(|f| f.id == fid) {
+                            fid.push_str("x");
+                        }
+                        self.st.launcher.folders.push(AppFolder {
+                            id: fid.clone(),
+                            name: name.clone(),
+                            apps: vec![dst_id, src_id],
+                        });
+                        save_folders(&self.st.launcher.folders);
+                        self.st.launcher.open_folder = Some(fid);
+                        self.st.launcher.folder_cur = 0;
+                        self.st.launcher.folder_name.set(&name);
+                        self.st.launcher.folder_name.select_all();
+                        self.st.launcher.editing_folder_name = true;
+                        self.lrefresh();
+                    }
+                }
+            }
+            _ => self.dirty(&SKind::Modal),
+        }
     }
 
     pub fn sys_action(&mut self, a: &str) {
@@ -695,6 +1021,52 @@ impl App {
     }
 
     pub fn launcher_key(&mut self, e: &KeyEvent) {
+        if let Some(fid) = self.st.launcher.open_folder.clone() {
+            if self.st.launcher.editing_folder_name {
+                match e.keysym {
+                    Keysym::Escape | Keysym::Return | Keysym::KP_Enter => {
+                        self.commit_folder_name();
+                        self.st.launcher.editing_folder_name = false;
+                    }
+                    _ => {
+                        let mods = self.mods;
+                        if App::edit_field(&mut self.st.launcher.folder_name, e, &mods) {
+                            let live = self.st.launcher.folder_name.text.trim().to_string();
+                            if !live.is_empty() {
+                                if let Some(f) = self.st.launcher.folders.iter_mut().find(|f| f.id == fid) {
+                                    f.name = live;
+                                    save_folders(&self.st.launcher.folders);
+                                    self.st.launcher.refresh(&self.st.apps, &self.st.niri.wins);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.dirty(&SKind::Modal);
+                return;
+            }
+            let n = folder_app_indices(&self.st, &fid).len();
+            match e.keysym {
+                Keysym::Escape => self.launcher_folder_close(),
+                Keysym::Return | Keysym::KP_Enter => {
+                    let c = self.st.launcher.folder_cur;
+                    self.launcher_folder_run(c);
+                }
+                Keysym::F2 => self.launcher_folder_edit_name(),
+                Keysym::Right => self.st.launcher.folder_cur = (self.st.launcher.folder_cur + 1).min(n.saturating_sub(1)),
+                Keysym::Left => self.st.launcher.folder_cur = self.st.launcher.folder_cur.saturating_sub(1),
+                Keysym::Down => {
+                    if n > 0 {
+                        let next = self.st.launcher.folder_cur + 4;
+                        self.st.launcher.folder_cur = if next < n { next } else { n - 1 };
+                    }
+                }
+                Keysym::Up => self.st.launcher.folder_cur = self.st.launcher.folder_cur.saturating_sub(4),
+                _ => {}
+            }
+            self.dirty(&SKind::Modal);
+            return;
+        }
         let grid = is_grid(&self.st);
         let cols = grid_cols(&self.st);
         let per = page_size(&self.st);
@@ -789,6 +1161,9 @@ impl App {
         let l = &mut self.st.launcher;
         l.cur = 0;
         l.scroll = 0;
+        l.open_folder = None;
+        l.editing_folder_name = false;
+        l.drag = None;
         let q = l.field.text.trim();
         if !l.clip && q.starts_with('/') {
             let rest = q[1..].trim().to_lowercase();
@@ -883,7 +1258,7 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
                 ui.cv.icon("pin", x, cy - 7, 2, t.red);
                 x += 24;
             }
-            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) => {
+            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Folder(_) => {
                 ui.cv.icon(&it.icon, x, cy - 7, 2, t.red);
                 x += 26;
             }
@@ -1022,12 +1397,12 @@ fn draw_grid(ui: &mut Ui, st: &State, area: R, fr: R, fx: i32) {
                 let ix = r.x + (r.w - icon_sz) / 2;
                 ui.app_icon(&it.icon, ix, iy, icon_sz, 1.0);
             }
-            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) => {
+            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) | Kind::Folder(_) => {
                 let scale = if icon_sz >= 40 { 3 } else { 2 };
                 let glyph_px = 7 * scale;
                 let ix = r.x + (r.w - glyph_px) / 2;
                 let ic_y = iy + (icon_sz - glyph_px) / 2;
-                ui.cv.icon(&it.icon, ix, ic_y, scale, if cur { t.ember } else { t.red });
+                ui.cv.icon(if it.icon.is_empty() { "folder" } else { &it.icon }, ix, ic_y, scale, if cur { t.ember } else { t.red });
             }
         }
 
@@ -1097,28 +1472,29 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let t = ui.t;
     let l = &st.launcher;
     let n = l.items.len();
+    let folder_open = l.open_folder.is_some();
+    let can_folder = l.use_folders && !l.clip && l.field.text.trim().is_empty();
 
-    // Centered GNOME-style search bar near the top (directly below top bar)
-    let search_w = (w * 36 / 100).clamp(380, 580).min(w - 48);
+    l.tile_rects.borrow_mut().clear();
+
+    // Centered search bar near the top (directly below top bar)
+    let search_w = (w * 34 / 100).clamp(360, 560).min(w - 48);
     let search_h = 36;
     let search_x = (w - search_w) / 2;
-    let search_y = (h * 4 / 100).clamp(18, 42);
+    let search_y = (h * 4 / 100).clamp(20, 44);
     let field = R::new(search_x, search_y, search_w, search_h);
     ui.field(
         field,
         &l.field,
         "Type to search…",
-        true,
+        !folder_open,
         false,
         Act::Block,
     );
 
     let dock_clear = 76;
-    let hint_y = h - dock_clear;
     if n == 0 {
         ui.text_center(PX, R::new(0, h / 2 - 12, w, 24), "ничего не нашлось", t.text_faint);
-        let hint = "Esc — close · = calc · > cmd · / files · ? settings · Tab — clipboard";
-        ui.text_center(PX, R::new(24, hint_y, w - 48, 20), hint, t.text_faint);
         return;
     }
 
@@ -1127,21 +1503,20 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let start = page * GRID_PAGE;
     let on_page = (n - start).min(GRID_PAGE);
 
-    let pager_h = if pages > 1 { 32 } else { 0 };
-    let top_pad = (h * 3 / 100).clamp(16, 32);
+    let pager_h = if pages > 1 { 30 } else { 0 };
+    let top_pad = (h * 3 / 100).clamp(18, 34);
     let stage_top = field.bottom() + top_pad;
-    let stage_bot = hint_y - pager_h - 14;
-    let stage_h = (stage_bot - stage_top).max(180);
+    let stage_bot = h - dock_clear - pager_h - 10;
+    let stage_h = (stage_bot - stage_top).max(200);
 
-    let side_pad = (w * 4 / 100).clamp(24, 96);
-    let avail_w = (w - side_pad * 2).min(1720).max(640);
+    let side_pad = (w * 5 / 100).clamp(28, 108);
+    let avail_w = (w - side_pad * 2).min(1660).max(640);
 
-    let gap_x = (avail_w / 105).clamp(10, 18);
-    let gap_y = (stage_h / 46).clamp(12, 20);
-    let cell_w = ((avail_w - gap_x * (GRID_COLS as i32 - 1)) / GRID_COLS as i32).clamp(96, 156);
-    let cell_h = ((stage_h - gap_y * (GRID_ROWS as i32 - 1)) / GRID_ROWS as i32).clamp(92, 132);
+    let gap_x = (avail_w / 76).clamp(14, 24);
+    let gap_y = (stage_h / 36).clamp(14, 24);
+    let cell_w = ((avail_w - gap_x * (GRID_COLS as i32 - 1)) / GRID_COLS as i32).clamp(110, 176);
+    let cell_h = ((stage_h - gap_y * (GRID_ROWS as i32 - 1)) / GRID_ROWS as i32).clamp(102, 148);
 
-    // Center the active grid cleanly on screen (if fewer than 5 rows fit, center those rows vertically)
     let used_cols = if pages == 1 && on_page < GRID_COLS { on_page } else { GRID_COLS };
     let used_rows = if pages == 1 { on_page.div_ceil(GRID_COLS).max(1) } else { GRID_ROWS };
     let grid_w = cell_w * used_cols as i32 + gap_x * (used_cols as i32 - 1).max(0);
@@ -1149,24 +1524,38 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let ox = (w - grid_w) / 2;
     let oy = stage_top + ((stage_h - grid_h) / 2).max(0);
 
-    let icon_sz = if cell_h >= 116 {
+    let icon_sz = if cell_h >= 132 {
+        56
+    } else if cell_h >= 114 {
         52
-    } else if cell_h >= 100 {
-        48
     } else {
-        40
+        44
     };
+
+    let active_drag = l.drag.as_ref().filter(|d| d.active && !d.from_folder);
 
     for (slot, it) in l.items.iter().enumerate().skip(start).take(GRID_PAGE) {
         let local = slot - start;
         let col = (local % GRID_COLS) as i32;
         let row = (local / GRID_COLS) as i32;
         let r = R::new(ox + col * (cell_w + gap_x), oy + row * (cell_h + gap_y), cell_w, cell_h);
+        let surf_r = R::new(r.x + ui.cv.ox, r.y + ui.cv.oy, r.w, r.h);
+        l.tile_rects.borrow_mut().push((slot, surf_r));
 
-        let cur = slot == l.cur;
-        let hov = ui.hover(r);
-        // Concept 1 (Floating Icons): borderless by default; box only on active/hover
-        if cur || hov {
+        let is_drag_src = active_drag.is_some_and(|d| d.index == slot);
+        let is_drop_target = active_drag.is_some_and(|d| {
+            d.index != slot && surf_r.contains(d.x, d.y) && matches!(it.kind, Kind::App(_) | Kind::Folder(_))
+        });
+
+        let cur = !folder_open && slot == l.cur;
+        let hov = !folder_open && ui.hover(r);
+
+        if is_drop_target {
+            ui.cv.pxbox(r, &BoxStyle::new(t.selection.alpha(0.75), t.ember).bevel(true));
+            ui.cv.outline(r, t.ember, 2);
+            let badge = if matches!(it.kind, Kind::Folder(_)) { "+ add" } else { "+ folder" };
+            ui.cv.text_center(ui.f, PX, R::new(r.x, r.y + 3, r.w, 14), badge, t.text_hi);
+        } else if (cur || hov) && !is_drag_src && active_drag.is_none() {
             let bg = if cur { t.selection } else { t.surface_hi };
             let bd = if cur { t.red } else { t.border };
             ui.cv.pxbox(r, &BoxStyle::new(bg, bd).bevel(cur));
@@ -1174,14 +1563,41 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
                 ui.cv.fill(R::new(r.x + 2, r.y + 1, r.w - 4, 2), t.ember);
             }
         }
-        ui.zone(r, Act::LRun(slot), Cur::Pointer);
+        if !folder_open {
+            ui.zone(r, if can_folder { Act::LFloat(slot) } else { Act::LRun(slot) }, Cur::Pointer);
+        }
 
-        // Centered icon inside the pixel box
-        let iy = r.y + ((cell_h - icon_sz - 34) / 2).clamp(12, 26);
+        let iy = r.y + ((cell_h - icon_sz - 34) / 2).clamp(12, 28);
+        let alpha = if is_drag_src { 0.25 } else { 1.0 };
         match &it.kind {
+            Kind::Folder(fi) => {
+                let box_sz = icon_sz + 8;
+                let fx = r.x + (r.w - box_sz) / 2;
+                let fy = iy - 4;
+                let fr = R::new(fx, fy, box_sz, box_sz);
+                let bd = if is_drop_target { t.ember } else if cur || hov { t.red } else { t.border };
+                ui.cv.pxbox(fr, &BoxStyle::new(t.surface.alpha(0.80), bd).bevel(cur || is_drop_target));
+                if let Some(folder) = l.folders.get(*fi) {
+                    let pad = 5;
+                    let mg = 4;
+                    let mini = ((box_sz - pad * 2 - mg) / 2).max(16);
+                    let mut drawn = 0usize;
+                    for aid in &folder.apps {
+                        if drawn >= 4 {
+                            break;
+                        }
+                        if let Some(a) = st.apps.iter().find(|a| &a.id == aid) {
+                            let mc = (drawn % 2) as i32;
+                            let mr = (drawn / 2) as i32;
+                            ui.app_icon(&a.icon, fr.x + pad + mc * (mini + mg), fr.y + pad + mr * (mini + mg), mini, 1.0);
+                            drawn += 1;
+                        }
+                    }
+                }
+            }
             Kind::App(_) | Kind::Win(_) => {
                 let ix = r.x + (r.w - icon_sz) / 2;
-                ui.app_icon(&it.icon, ix, iy, icon_sz, 1.0);
+                ui.app_icon(&it.icon, ix, iy, icon_sz, alpha);
             }
             Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) => {
                 let scale = if icon_sz >= 48 { 4 } else { 3 };
@@ -1192,14 +1608,13 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
             }
         }
 
-        // Centered 1-2 line app label
         let raw = !matches!(it.kind, Kind::Sys(_));
         let name: &str = if raw { &it.name } else { crate::i18n::tr(&it.name) };
         let pad_x = 10;
         let label_y = iy + icon_sz + 10;
-        let label_h = (r.bottom() - label_y - 8).max(16);
+        let label_h = (r.bottom() - label_y - 6).max(16);
         let label_w = (r.w - pad_x * 2).max(24);
-        let nc = if cur { t.text_hi } else { t.text };
+        let nc = if is_drag_src { t.text_faint } else if cur { t.text_hi } else { t.text };
 
         let lines = ui.f.wrap(PX, name, label_w, 2);
         let lh = 14;
@@ -1217,18 +1632,17 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
         }
     }
 
-    // GNOME-style page dots (shown only when apps exceed 1 page)
     if pages > 1 {
         let dot_w = 22;
         let dot_gap = 10;
         let strip_w = pages as i32 * dot_w + (pages as i32 - 1) * dot_gap;
         let sx = (w - strip_w) / 2;
-        let py = (oy + grid_h + 14).min(hint_y - 24);
+        let py = (oy + grid_h + 18).min(h - dock_clear - 18);
 
         for p in 0..pages {
             let dr = R::new(sx + p as i32 * (dot_w + dot_gap), py, dot_w, 16);
             let active = p == page;
-            let hov = ui.hover(dr);
+            let hov = !folder_open && ui.hover(dr);
             let bar_r = if active {
                 R::new(dr.x, dr.y + 5, dot_w, 5)
             } else {
@@ -1242,17 +1656,103 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
                 t.border
             };
             ui.cv.fill(bar_r, col);
-            ui.zone(dr, Act::LPage(p), Cur::Pointer);
+            if !folder_open {
+                ui.zone(dr, Act::LPage(p), Cur::Pointer);
+            }
         }
     }
 
-    let hint = if pages > 1 {
-        "Enter — launch · ←↑↓→ — select · PgUp/PgDn or scroll — pages · Tab — clipboard · Esc — close"
-    } else {
-        "Enter — launch · ←↑↓→ — select · = calc · > cmd · / files · ? settings · Tab — clipboard · Esc — close"
-    };
-    let final_hint_y = (oy + grid_h + if pages > 1 { 38 } else { 18 }).min(hint_y);
-    ui.text_center(PX, R::new(24, final_hint_y, w - 48, 20), hint, t.text_dim);
+    if let Some(fid) = &l.open_folder {
+        draw_folder_overlay(ui, st, w, h, fid);
+    }
+
+    if let Some(d) = l.drag.as_ref().filter(|d| d.active) {
+        yami_px::gfx::text_layer();
+        let gx = d.x as i32 - ui.cv.ox;
+        let gy = d.y as i32 - ui.cv.oy;
+        let gw = 104;
+        let gh = 92;
+        let gr = R::new(gx - gw / 2, gy - gh / 2, gw, gh);
+        let outside = d.from_folder && !l.folder_rect.get().contains(d.x, d.y);
+        let bd = if outside { t.warn } else { t.ember };
+        ui.cv.pxbox(gr, &BoxStyle::new(t.surface_hi.alpha(0.94), bd).bevel(true).shadow(4));
+        ui.app_icon(&d.icon, gr.x + (gw - 44) / 2, gr.y + 10, 44, 1.0);
+        let lbl = if outside { "Remove" } else { &d.name };
+        let lw = ui.f.width(PX, lbl).min(gw - 12);
+        ui.cv.text_in(ui.f, PX, R::new(gr.x + (gw - lw) / 2, gr.y + 62, lw + 2, 16), lbl, t.text_hi);
+    }
+}
+
+fn draw_folder_overlay(ui: &mut Ui, st: &State, w: i32, h: i32, fid: &str) {
+    let t = ui.t;
+    let l = &st.launcher;
+    yami_px::gfx::text_layer();
+    ui.cv.fill(R::new(0, 0, w, h), t.bg.alpha(0.55));
+    ui.zone(R::new(0, 0, w, h), Act::LFolderClose, Cur::Default);
+
+    let apps = folder_app_indices(st, fid);
+    let cols = 4usize;
+    let rows = apps.len().div_ceil(cols).clamp(1, 3);
+    let cw = 600.min(w - 48);
+    let cell_h = 110;
+    let gap = 12;
+    let ch = (76 + rows as i32 * cell_h + (rows as i32 - 1) * gap + 22).min(h - 96);
+    let card = R::new((w - cw) / 2, (h - ch) / 2, cw, ch);
+    l.folder_rect.set(R::new(card.x + ui.cv.ox, card.y + ui.cv.oy, card.w, card.h));
+
+    ui.frame(card, true);
+    ui.zone(card, Act::Block, Cur::Default);
+
+    // Editable folder name + Ungroup & Close buttons
+    let name_r = R::new(card.x + 16, card.y + 14, card.w - 152, 32);
+    ui.field(name_r, &l.folder_name, "Folder name…", l.editing_folder_name, false, Act::LFolderName);
+    ui.button(R::new(card.right() - 126, card.y + 16, 82, 28), "Ungroup", "", Tone::Plain, false, true, Act::LFolderUngroup);
+    ui.button(R::new(card.right() - 40, card.y + 16, 26, 28), "", "close", Tone::Danger, false, true, Act::LFolderClose);
+    ui.cv.fill(R::new(card.x + 14, card.y + 56, card.w - 28, 1), t.border);
+
+    let pad_x = 18;
+    let cell_w = (card.w - pad_x * 2 - (cols as i32 - 1) * gap) / cols as i32;
+    let start_y = card.y + 68;
+    let icon_sz = 48;
+    let fdrag = l.drag.as_ref().filter(|d| d.active && d.from_folder);
+
+    for (idx, &ai) in apps.iter().enumerate().take(12) {
+        let Some(a) = st.apps.get(ai) else { continue };
+        let col = (idx % cols) as i32;
+        let row = (idx / cols) as i32;
+        let r = R::new(card.x + pad_x + col * (cell_w + gap), start_y + row * (cell_h + gap), cell_w, cell_h);
+
+        let is_drag_src = fdrag.is_some_and(|d| d.index == idx);
+        let cur = !l.editing_folder_name && idx == l.folder_cur;
+        let hov = ui.hover(r);
+        if (cur || hov) && !is_drag_src && fdrag.is_none() {
+            let bg = if cur { t.selection } else { t.surface_hi };
+            let bd = if cur { t.red } else { t.border };
+            ui.cv.pxbox(r, &BoxStyle::new(bg, bd).bevel(cur));
+            if cur {
+                ui.cv.fill(R::new(r.x + 2, r.y + 1, r.w - 4, 2), t.ember);
+            }
+        }
+        ui.zone(r, Act::LFolderApp(idx), Cur::Pointer);
+
+        let iy = r.y + 12;
+        ui.app_icon(&a.icon, r.x + (r.w - icon_sz) / 2, iy, icon_sz, if is_drag_src { 0.25 } else { 1.0 });
+
+        let label_y = iy + icon_sz + 8;
+        let label_w = (r.w - 12).max(24);
+        let nc = if is_drag_src { t.text_faint } else if cur { t.text_hi } else { t.text };
+        let lines = ui.f.wrap(PX, &a.name, label_w, 2);
+        let lh = 14;
+        for (li, line) in lines.iter().enumerate() {
+            let lw = ui.f.width(PX, line);
+            let ty = label_y + li as i32 * lh;
+            if lw <= label_w {
+                ui.cv.text_in(ui.f, PX, R::new(r.x + (r.w - lw) / 2, ty, lw + 2, lh), line, nc);
+            } else {
+                ui.cv.text_in(ui.f, PX, R::new(r.x + 6, ty, label_w, lh), line, nc);
+            }
+        }
+    }
 }
 fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let t = ui.t;
@@ -1332,12 +1832,12 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
                 let ix = r.x + (r.w - icon_sz) / 2;
                 ui.app_icon(&it.icon, ix, iy, icon_sz, 1.0);
             }
-            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) => {
+            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) | Kind::Folder(_) => {
                 let scale = if icon_sz >= 40 { 3 } else { 2 };
                 let glyph_px = 7 * scale;
                 let ix = r.x + (r.w - glyph_px) / 2;
                 let ic_y = iy + (icon_sz - glyph_px) / 2;
-                ui.cv.icon(&it.icon, ix, ic_y, scale, if cur { t.ember } else { t.red });
+                ui.cv.icon(if it.icon.is_empty() { "folder" } else { &it.icon }, ix, ic_y, scale, if cur { t.ember } else { t.red });
             }
         }
 

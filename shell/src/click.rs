@@ -153,6 +153,23 @@ impl App {
                     self.dirty(&SKind::Modal);
                 }
             }
+            Act::LFloat(i) => {
+                if button == RMB {
+                    self.launcher_float_rmb(i);
+                } else {
+                    self.launcher_run(i);
+                }
+            }
+            Act::LFolderClose => self.launcher_folder_close(),
+            Act::LFolderName => self.launcher_folder_edit_name(),
+            Act::LFolderUngroup => self.launcher_folder_ungroup(),
+            Act::LFolderApp(i) => {
+                if button == RMB {
+                    self.launcher_folder_remove(i);
+                } else {
+                    self.launcher_folder_run(i);
+                }
+            }
             Act::PowerDo(i) => self.power_do(i),
             // ── меню ────────────────────────────────────────────────────────
             Act::Menu(i) => self.menu_pick(i),
@@ -400,7 +417,10 @@ impl App {
                 self.st.cal_month += if up { -1 } else { 1 };
                 self.dirty(&SKind::Popup);
             }
-            Act::LRun(_) | Act::LPage(_) => {
+            Act::LRun(_) | Act::LFloat(_) | Act::LPage(_) => {
+                if self.st.launcher.open_folder.is_some() {
+                    return;
+                }
                 let n = self.st.launcher.items.len();
                 if n > 0 {
                     if crate::launcher::is_grid(&self.st) {

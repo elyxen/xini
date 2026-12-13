@@ -29,6 +29,11 @@ pub enum Act {
     LDel(usize),
     LWipe,
     LPage(usize),
+    LFloat(usize),
+    LFolderApp(usize),
+    LFolderName,
+    LFolderClose,
+    LFolderUngroup,
     // питание
     PowerDo(usize),
     // настройки
@@ -214,7 +219,7 @@ pub enum Act {
 
 impl Act {
     pub fn is_drag(&self) -> bool {
-        matches!(self, Act::SSlider(..) | Act::VolSlider | Act::CtlVol | Act::CtlBright | Act::MicSlider | Act::AppVol(_) | Act::MediaSeek | Act::TDrag(_) | Act::TSize(_) | Act::MDrag | Act::WDrag(_) | Act::DispDrag(_) | Act::SModDrag(..) | Act::SModNew(_))
+        matches!(self, Act::SSlider(..) | Act::VolSlider | Act::CtlVol | Act::CtlBright | Act::MicSlider | Act::AppVol(_) | Act::MediaSeek | Act::TDrag(_) | Act::TSize(_) | Act::MDrag | Act::WDrag(_) | Act::DispDrag(_) | Act::SModDrag(..) | Act::SModNew(_) | Act::LFloat(_) | Act::LFolderApp(_))
     }
 }
 

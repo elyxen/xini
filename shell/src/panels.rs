@@ -34,6 +34,7 @@ impl App {
         let same = self.st.modal == Some(m) && (m != Modal::Launcher || self.st.launcher.clip == clip);
         if self.st.modal.is_some() && !same && m == Modal::Launcher && self.st.modal == Some(Modal::Launcher) {
             // переключение программы ↔ буфер без закрытия
+            self.st.launcher.use_folders = self.st.set.launcher_layout == "float";
             self.st.launcher.set_mode(clip, &self.st.apps, &self.st.niri.wins);
             if clip {
                 launcher::load_clip(self.tx.clone());
@@ -62,6 +63,7 @@ impl App {
         match m {
             Modal::Launcher => {
                 self.st.apps = icons::load_apps();
+                self.st.launcher.use_folders = self.st.set.launcher_layout == "float";
                 self.st.launcher.open(clip, &self.st.apps, &self.st.niri.wins);
                 if clip {
                     launcher::load_clip(self.tx.clone());

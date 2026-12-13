@@ -240,6 +240,20 @@ impl App {
                 }
                 return;
             }
+            Act::LFloat(slot) => {
+                if p.button == 0x110 {
+                    let (px, py) = (p.x, p.y);
+                    self.launcher_drag(false, slot, px, py, x, y);
+                }
+                return;
+            }
+            Act::LFolderApp(idx) => {
+                if p.button == 0x110 {
+                    let (px, py) = (p.x, p.y);
+                    self.launcher_drag(true, idx, px, py, x, y);
+                }
+                return;
+            }
             Act::DispDrag(i) => {
                 if p.moved {
                     self.disp_drag(i, dx, dy);
@@ -312,6 +326,12 @@ impl App {
         if matches!(p.act, Act::SModDrag(..) | Act::SModNew(_)) {
             self.bar_drop();
         }
+        if let Act::LFloat(slot) = p.act {
+            self.launcher_drag_end(false, slot, p.moved, p.button, p.zone);
+        }
+        if let Act::LFolderApp(idx) = p.act {
+            self.launcher_drag_end(true, idx, p.moved, p.button, p.zone);
+        }
         if let (Act::MediaSeek, Some(f)) = (&p.act, self.st.seek.take()) {
             // одна перемотка на отпускание, а не процесс playerctl на каждое движение
             let m = &mut self.st.media;
@@ -338,9 +358,14 @@ impl App {
 
     pub(crate) fn on_hover(&mut self, a: &Act) {
         match a {
-            Act::LRun(i) => {
-                if self.st.launcher.cur != *i {
+            Act::LRun(i) | Act::LFloat(i) => {
+                if self.st.launcher.drag.is_none() && self.st.launcher.cur != *i {
                     self.st.launcher.cur = *i;
+                }
+            }
+            Act::LFolderApp(i) => {
+                if self.st.launcher.drag.is_none() && self.st.launcher.folder_cur != *i {
+                    self.st.launcher.folder_cur = *i;
                 }
             }
             Act::PowerDo(i) => self.st.power_cur = *i,
