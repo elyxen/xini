@@ -22,8 +22,28 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const SIZE: (i32, i32) = (648, 478);
+pub const GRID_SIZE: (i32, i32) = (780, 560);
+pub const GRID_COLS: usize = 8;
+pub const GRID_ROWS: usize = 5;
+pub const GRID_PAGE: usize = GRID_COLS * GRID_ROWS;
 const ROW: i32 = 30;
 pub const ROWS: usize = 11;
+
+pub fn size_for(set: &config::Settings, clip: bool) -> (i32, i32) {
+    if !clip && set.launcher_layout == "grid" {
+        GRID_SIZE
+    } else {
+        SIZE
+    }
+}
+
+pub fn is_grid(st: &State) -> bool {
+    if st.set.launcher_layout != "grid" || st.launcher.clip {
+        return false;
+    }
+    let q = st.launcher.field.text.trim();
+    !matches!(q.chars().next(), Some('=' | '>' | '/' | '?'))
+}
 /// миниатюра картинки из буфера в строке списка
 const TW: i32 = 48;
 const TH: i32 = 24;
@@ -626,6 +646,7 @@ impl App {
     }
 
     pub fn launcher_key(&mut self, e: &KeyEvent) {
+        let grid = is_grid(&self.st);
         let l = &mut self.st.launcher;
         let n = l.items.len();
         match e.keysym {
@@ -634,10 +655,47 @@ impl App {
                 let c = l.cur;
                 self.launcher_run(c);
             }
-            Keysym::Down => l.cur = (l.cur + 1).min(n.saturating_sub(1)),
-            Keysym::Up => l.cur = l.cur.saturating_sub(1),
-            Keysym::Page_Down => l.cur = (l.cur + 10).min(n.saturating_sub(1)),
-            Keysym::Page_Up => l.cur = l.cur.saturating_sub(10),
+            Keysym::Right if grid && l.field.text.is_empty() => {
+                l.cur = (l.cur + 1).min(n.saturating_sub(1));
+            }
+            Keysym::Left if grid && l.field.text.is_empty() => {
+                l.cur = l.cur.saturating_sub(1);
+            }
+            Keysym::Down => {
+                if grid {
+                    if n > 0 {
+                        let next = l.cur + GRID_COLS;
+                        l.cur = if next < n { next } else { n - 1 };
+                    }
+                } else {
+                    l.cur = (l.cur + 1).min(n.saturating_sub(1));
+                }
+            }
+            Keysym::Up => {
+                if grid {
+                    l.cur = l.cur.saturating_sub(GRID_COLS);
+                } else {
+                    l.cur = l.cur.saturating_sub(1);
+                }
+            }
+            Keysym::Page_Down => {
+                if grid {
+                    if n > 0 {
+                        let next = (l.cur / GRID_PAGE + 1) * GRID_PAGE;
+                        l.cur = if next < n { next } else { n - 1 };
+                    }
+                } else {
+                    l.cur = (l.cur + 10).min(n.saturating_sub(1));
+                }
+            }
+            Keysym::Page_Up => {
+                if grid {
+                    let page = l.cur / GRID_PAGE;
+                    l.cur = page.saturating_sub(1) * GRID_PAGE;
+                } else {
+                    l.cur = l.cur.saturating_sub(10);
+                }
+            }
             Keysym::Tab | Keysym::ISO_Left_Tab => {
                 let c = !l.clip;
                 l.set_mode(c, &self.st.apps, &self.st.niri.wins);
@@ -704,10 +762,22 @@ pub fn term() -> String {
 pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let t = ui.t;
     let l = &st.launcher;
-    let fr = R::new(0, 0, w - 8, h - 8);
+    let fullscreen = w > SIZE.0 + 180 && h > SIZE.1 + 100;
+    if fullscreen && is_grid(st) {
+        draw_fullscreen_grid(ui, st, w, h);
+        return;
+    }
+    let (ox, oy, fw, fh) = if fullscreen {
+        let fw = SIZE.0.min(w - 32);
+        let fh = SIZE.1.min(h - 32);
+        ((w - fw) / 2, (h - fh) / 2, fw, fh)
+    } else {
+        (0, 0, w, h)
+    };
+    let fr = R::new(ox, oy, fw - 8, fh - 8);
     ui.frame(fr, true);
     // шапка
-    let head = R::new(1, 1, fr.w - 2, 30);
+    let head = R::new(fr.x + 1, fr.y + 1, fr.w - 2, 30);
     ui.header(head, "", if l.clip { "буфер обмена" } else { "программы" }, &l.items.len().to_string());
     let mut bx = head.right() - 6;
     let mut btn = |ui: &mut Ui, label: &str, icon: &str, tone: Tone, sel: bool, act: Act| {
@@ -725,12 +795,18 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
     }
 
     // поиск
-    let fx = 14;
+    let fx = fr.x + 14;
     let field = R::new(fx, head.bottom() + 13, fr.w - 28, 32);
     ui.field(field, &l.field, if l.clip { "ищи в буфере… Enter — скопировать" } else { "напиши… Enter — запустить" }, true, false, Act::Block);
 
+    // сетка плиток (GNOME-style pixel boxes)
+    let list = R::new(fx, field.bottom() + 8, fr.w - 28, fr.bottom() - field.bottom() - 8 - 34);
+    if is_grid(st) {
+        draw_grid(ui, st, list, fr, fx);
+        return;
+    }
+
     // список
-    let list = R::new(fx, field.bottom() + 8, fr.w - 28, fr.h - field.bottom() - 8 - 34);
     let rows = (list.h / ROW).max(1) as usize;
     let scroll = l.scroll.min(l.items.len().saturating_sub(rows));
     ui.cv.push_clip(list);
@@ -824,5 +900,313 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
 
     // строка подсказок внизу
     let hint = if l.clip { "Enter — скопировать · Ctrl+P — закрепить · Del — удалить · Tab — программы" } else { "Enter — запустить · = считать · > команда · / файлы · ? настройки · Tab — буфер" };
-    ui.text_in(PX, R::new(fx, fr.h - 30, fr.w - 28, 20), hint, t.text_faint);
+    ui.text_in(PX, R::new(fx, fr.bottom() - 30, fr.w - 28, 20), hint, t.text_faint);
+}
+fn draw_grid(ui: &mut Ui, st: &State, area: R, fr: R, fx: i32) {
+    let t = ui.t;
+    let l = &st.launcher;
+    let n = l.items.len();
+
+    if n == 0 {
+        ui.text_center(PX, R::new(area.x, area.y + 36, area.w, 20), "ничего не нашлось", t.text_faint);
+        let hint = "Enter — launch · ←↑↓→ — select · = calc · > cmd · / files · ? settings · Tab — clip";
+        ui.text_in(PX, R::new(fx, fr.bottom() - 30, fr.w - 28, 20), hint, t.text_faint);
+        return;
+    }
+
+    let pages = n.div_ceil(GRID_PAGE);
+    let page = (l.cur / GRID_PAGE).min(pages.saturating_sub(1));
+    let start = page * GRID_PAGE;
+    let pager_h = if pages > 1 { 24 } else { 0 };
+    let grid_h = (area.h - pager_h).max(120);
+
+    let gap_x = 10;
+    let gap_y = 10;
+    let cell_w = ((area.w - gap_x * (GRID_COLS as i32 - 1)) / GRID_COLS as i32).max(88);
+    let cell_h = ((grid_h - gap_y * (GRID_ROWS as i32 - 1)) / GRID_ROWS as i32).max(74);
+    let total_w = cell_w * GRID_COLS as i32 + gap_x * (GRID_COLS as i32 - 1);
+    let ox = area.x + (area.w - total_w) / 2;
+    let oy = area.y + 2;
+    let icon_sz = if cell_h >= 88 { 40 } else { 32 };
+
+    ui.cv.push_clip(area);
+    for (slot, it) in l.items.iter().enumerate().skip(start).take(GRID_PAGE) {
+        let local = slot - start;
+        let col = (local % GRID_COLS) as i32;
+        let row = (local / GRID_COLS) as i32;
+        let r = R::new(ox + col * (cell_w + gap_x), oy + row * (cell_h + gap_y), cell_w, cell_h);
+
+        let cur = slot == l.cur;
+        let hov = ui.hover(r);
+        let bg = if cur {
+            t.selection
+        } else if hov {
+            t.surface_hi
+        } else {
+            t.surface
+        };
+        let bd = if cur {
+            t.red
+        } else if hov {
+            t.text_faint
+        } else {
+            t.border
+        };
+
+        // Pixel app box tile
+        ui.cv.pxbox(r, &BoxStyle::new(bg, bd).bevel(cur));
+        if cur {
+            ui.cv.fill(R::new(r.x + 2, r.y + 1, r.w - 4, 2), t.ember);
+        }
+        ui.zone(r, Act::LRun(slot), Cur::Pointer);
+
+        // Centered icon
+        let iy = r.y + ((cell_h - icon_sz - 28) / 2).clamp(8, 16);
+        match &it.kind {
+            Kind::App(_) | Kind::Win(_) => {
+                let ix = r.x + (r.w - icon_sz) / 2;
+                ui.app_icon(&it.icon, ix, iy, icon_sz, 1.0);
+            }
+            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) => {
+                let scale = if icon_sz >= 40 { 3 } else { 2 };
+                let glyph_px = 7 * scale;
+                let ix = r.x + (r.w - glyph_px) / 2;
+                let ic_y = iy + (icon_sz - glyph_px) / 2;
+                ui.cv.icon(&it.icon, ix, ic_y, scale, if cur { t.ember } else { t.red });
+            }
+        }
+
+        // Centered 1-2 line wrapped app name
+        let raw = !matches!(it.kind, Kind::Sys(_));
+        let name: &str = if raw { &it.name } else { crate::i18n::tr(&it.name) };
+        let pad_x = 6;
+        let label_y = iy + icon_sz + 6;
+        let label_h = (r.bottom() - label_y - 4).max(14);
+        let label_w = (r.w - pad_x * 2).max(20);
+        let nc = if cur { t.text_hi } else { t.text };
+
+        let lines = ui.f.wrap(PX, name, label_w, 2);
+        let lh = 13;
+        let total_th = (lines.len() as i32 * lh).max(lh);
+        let start_ty = label_y + ((label_h - total_th) / 2).max(0);
+        for (li, line) in lines.iter().enumerate() {
+            let lw = ui.f.width(PX, line);
+            let ty = start_ty + li as i32 * lh;
+            if lw <= label_w {
+                let lx = r.x + (r.w - lw) / 2;
+                ui.cv.text_in(ui.f, PX, R::new(lx, ty, lw + 2, lh), line, nc);
+            } else {
+                ui.cv.text_in(ui.f, PX, R::new(r.x + pad_x, ty, label_w, lh), line, nc);
+            }
+        }
+    }
+    ui.cv.pop_clip();
+
+    // GNOME-style page dots (shown only when apps span more than 1 page)
+    if pages > 1 {
+        let dot_w = 14;
+        let dot_gap = 6;
+        let strip_w = pages as i32 * dot_w + (pages as i32 - 1) * dot_gap;
+        let sx = area.x + (area.w - strip_w) / 2;
+        let py = area.bottom() - 16;
+
+        for p in 0..pages {
+            let dr = R::new(sx + p as i32 * (dot_w + dot_gap), py, dot_w, 12);
+            let active = p == page;
+            let hov = ui.hover(dr);
+            let bar_r = if active {
+                R::new(dr.x, dr.y + 4, dot_w, 4)
+            } else {
+                R::new(dr.x + 3, dr.y + 4, dot_w - 6, 4)
+            };
+            let col = if active {
+                t.red
+            } else if hov {
+                t.text
+            } else {
+                t.border
+            };
+            ui.cv.fill(bar_r, col);
+            ui.zone(dr, Act::LPage(p), Cur::Pointer);
+        }
+    }
+
+    let hint = if pages > 1 {
+        "Enter — launch · ←↑↓→ — select · PgUp/PgDn or scroll — pages · Tab — clip"
+    } else {
+        "Enter — launch · ←↑↓→ — select · = calc · > cmd · / files · ? settings · Tab — clip"
+    };
+    ui.text_in(PX, R::new(fx, fr.bottom() - 30, fr.w - 28, 20), hint, t.text_faint);
+}
+fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
+    let t = ui.t;
+    let l = &st.launcher;
+    let n = l.items.len();
+
+    // Centered GNOME-style search bar near the top (directly below top bar)
+    let search_w = (w * 32 / 100).clamp(340, 520).min(w - 48);
+    let search_h = 36;
+    let search_x = (w - search_w) / 2;
+    let search_y = (h * 4 / 100).clamp(18, 42);
+    let field = R::new(search_x, search_y, search_w, search_h);
+    ui.field(
+        field,
+        &l.field,
+        "Type to search…",
+        true,
+        false,
+        Act::Block,
+    );
+
+    let dock_clear = 76;
+    let hint_y = h - dock_clear;
+    if n == 0 {
+        ui.text_center(PX, R::new(0, h / 2 - 12, w, 24), "ничего не нашлось", t.text_faint);
+        let hint = "Esc — close · = calc · > cmd · / files · ? settings · Tab — clipboard";
+        ui.text_center(PX, R::new(24, hint_y, w - 48, 20), hint, t.text_faint);
+        return;
+    }
+
+    let pages = n.div_ceil(GRID_PAGE);
+    let page = (l.cur / GRID_PAGE).min(pages.saturating_sub(1));
+    let start = page * GRID_PAGE;
+    let on_page = (n - start).min(GRID_PAGE);
+
+    let pager_h = if pages > 1 { 32 } else { 0 };
+    let top_pad = (h * 3 / 100).clamp(16, 32);
+    let stage_top = field.bottom() + top_pad;
+    let stage_bot = hint_y - pager_h - 14;
+    let stage_h = (stage_bot - stage_top).max(180);
+
+    let side_pad = (w * 7 / 100).clamp(28, 140);
+    let avail_w = (w - side_pad * 2).min(1180).max(560);
+
+    let gap_x = (avail_w / 90).clamp(10, 14);
+    let gap_y = (stage_h / 54).clamp(10, 14);
+    let cell_w = ((avail_w - gap_x * (GRID_COLS as i32 - 1)) / GRID_COLS as i32).clamp(92, 134);
+    let cell_h = ((stage_h - gap_y * (GRID_ROWS as i32 - 1)) / GRID_ROWS as i32).clamp(84, 110);
+
+    // Center the active grid cleanly on screen (if fewer than 5 rows fit, center those rows vertically)
+    let used_cols = if pages == 1 && on_page < GRID_COLS { on_page } else { GRID_COLS };
+    let used_rows = if pages == 1 { on_page.div_ceil(GRID_COLS).max(1) } else { GRID_ROWS };
+    let grid_w = cell_w * used_cols as i32 + gap_x * (used_cols as i32 - 1).max(0);
+    let grid_h = cell_h * used_rows as i32 + gap_y * (used_rows as i32 - 1).max(0);
+    let ox = (w - grid_w) / 2;
+    let oy = stage_top + ((stage_h - grid_h) / 2).max(0);
+
+    let icon_sz = if cell_h >= 102 {
+        48
+    } else if cell_h >= 92 {
+        44
+    } else {
+        36
+    };
+
+    for (slot, it) in l.items.iter().enumerate().skip(start).take(GRID_PAGE) {
+        let local = slot - start;
+        let col = (local % GRID_COLS) as i32;
+        let row = (local / GRID_COLS) as i32;
+        let r = R::new(ox + col * (cell_w + gap_x), oy + row * (cell_h + gap_y), cell_w, cell_h);
+
+        let cur = slot == l.cur;
+        let hov = ui.hover(r);
+        let bg = if cur {
+            t.selection
+        } else if hov {
+            t.surface_hi
+        } else {
+            t.surface
+        };
+        let bd = if cur {
+            t.red
+        } else if hov {
+            t.text_faint
+        } else {
+            t.border
+        };
+
+        // Crisp pixel app box tile
+        ui.cv.pxbox(r, &BoxStyle::new(bg, bd).bevel(cur));
+        if cur {
+            ui.cv.fill(R::new(r.x + 2, r.y + 1, r.w - 4, 2), t.ember);
+        }
+        ui.zone(r, Act::LRun(slot), Cur::Pointer);
+
+        // Centered icon inside the pixel box
+        let iy = r.y + ((cell_h - icon_sz - 34) / 2).clamp(12, 26);
+        match &it.kind {
+            Kind::App(_) | Kind::Win(_) => {
+                let ix = r.x + (r.w - icon_sz) / 2;
+                ui.app_icon(&it.icon, ix, iy, icon_sz, 1.0);
+            }
+            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) => {
+                let scale = if icon_sz >= 48 { 4 } else { 3 };
+                let glyph_px = 7 * scale;
+                let ix = r.x + (r.w - glyph_px) / 2;
+                let ic_y = iy + (icon_sz - glyph_px) / 2;
+                ui.cv.icon(&it.icon, ix, ic_y, scale, if cur { t.ember } else { t.red });
+            }
+        }
+
+        // Centered 1-2 line app label
+        let raw = !matches!(it.kind, Kind::Sys(_));
+        let name: &str = if raw { &it.name } else { crate::i18n::tr(&it.name) };
+        let pad_x = 10;
+        let label_y = iy + icon_sz + 10;
+        let label_h = (r.bottom() - label_y - 8).max(16);
+        let label_w = (r.w - pad_x * 2).max(24);
+        let nc = if cur { t.text_hi } else { t.text };
+
+        let lines = ui.f.wrap(PX, name, label_w, 2);
+        let lh = 14;
+        let total_th = (lines.len() as i32 * lh).max(lh);
+        let start_ty = label_y + ((label_h - total_th) / 2).max(0);
+        for (li, line) in lines.iter().enumerate() {
+            let lw = ui.f.width(PX, line);
+            let ty = start_ty + li as i32 * lh;
+            if lw <= label_w {
+                let lx = r.x + (r.w - lw) / 2;
+                ui.cv.text_in(ui.f, PX, R::new(lx, ty, lw + 2, lh), line, nc);
+            } else {
+                ui.cv.text_in(ui.f, PX, R::new(r.x + pad_x, ty, label_w, lh), line, nc);
+            }
+        }
+    }
+
+    // GNOME-style page dots (shown only when apps exceed 1 page)
+    if pages > 1 {
+        let dot_w = 22;
+        let dot_gap = 10;
+        let strip_w = pages as i32 * dot_w + (pages as i32 - 1) * dot_gap;
+        let sx = (w - strip_w) / 2;
+        let py = (oy + grid_h + 14).min(hint_y - 24);
+
+        for p in 0..pages {
+            let dr = R::new(sx + p as i32 * (dot_w + dot_gap), py, dot_w, 16);
+            let active = p == page;
+            let hov = ui.hover(dr);
+            let bar_r = if active {
+                R::new(dr.x, dr.y + 5, dot_w, 5)
+            } else {
+                R::new(dr.x + 5, dr.y + 5, dot_w - 10, 5)
+            };
+            let col = if active {
+                t.red
+            } else if hov {
+                t.text
+            } else {
+                t.border
+            };
+            ui.cv.fill(bar_r, col);
+            ui.zone(dr, Act::LPage(p), Cur::Pointer);
+        }
+    }
+
+    let hint = if pages > 1 {
+        "Enter — launch · ←↑↓→ — select · PgUp/PgDn or scroll — pages · Tab — clipboard · Esc — close"
+    } else {
+        "Enter — launch · ←↑↓→ — select · = calc · > cmd · / files · ? settings · Tab — clipboard · Esc — close"
+    };
+    let final_hint_y = (oy + grid_h + if pages > 1 { 38 } else { 18 }).min(hint_y);
+    ui.text_center(PX, R::new(24, final_hint_y, w - 48, 20), hint, t.text_faint);
 }
