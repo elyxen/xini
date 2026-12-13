@@ -52,6 +52,9 @@ impl App {
         // текст песни: виджет на столе или всплывашка — подтянуть текст и перерисовать на смене строки
         if self.st.set.widgets.iter().any(|w| w.on && w.kind == "lyrics") {
             self.lyrics_want();
+            if crate::xini_sound::desktop_lyrics_dirty(&self.st) {
+                self.dirty_where(|k| matches!(k, SKind::Widget(_)));
+            }
         }
         if self.lyrics_live() {
             let at = self.st.lyrics.now(self.st.media.now_pos());

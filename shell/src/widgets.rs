@@ -433,9 +433,8 @@ fn draw_widget(ui: &mut Ui, st: &State, w: &Widget, sw: i32, sh: i32) {
     let phase = st.sys_phase();
     match w.kind.as_str() {
         "lyrics" => {
-            panel(ui, w, r);
             ui.zone(r, Act::WDrag(id), Cur::Default);
-            crate::xini_sound::draw_desktop_lyrics(ui, st, r.inset(if w.frame { 16 } else { 8 }), c, w.frame, w.label);
+            crate::xini_sound::draw_desktop_lyrics(ui, st, r, c, w.frame, w.label);
         }
         "clock" => {
             panel(ui, w, r);

@@ -76,6 +76,16 @@ struct UiState {
     w_line_start: f64,
     w_line_dur: f64,
     w_prog_smooth: f32,
+    w_vis: f32,
+    /// Smooth album perimeter progress & track-switch / seek transition state
+    album_track_key: String,
+    album_prog: f32,
+    album_old_prog: f32,
+    album_old_alpha: f32,
+    album_new_alpha: f32,
+    album_changed_at: Option<Instant>,
+    last_seek_frac: Option<f32>,
+    seek_hold: Option<(f32, Instant)>,
     /// Cached blurred ambient backdrop generated once per track from album art
     ambient_art_url: String,
     ambient_bg: Option<Img>,
@@ -130,6 +140,15 @@ impl Default for UiState {
             w_line_start: 0.0,
             w_line_dur: 3.5,
             w_prog_smooth: 0.0,
+            w_vis: 0.0,
+            album_track_key: String::new(),
+            album_prog: 0.0,
+            album_old_prog: 0.0,
+            album_old_alpha: 0.0,
+            album_new_alpha: 1.0,
+            album_changed_at: None,
+            last_seek_frac: None,
+            seek_hold: None,
             ambient_art_url: String::new(),
             ambient_bg: None,
             search_field: Field::default(),
@@ -1671,15 +1690,16 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
     let sec = ((unix_ms / 1000) % 60) as i32;
     let sec_f = (unix_ms % 60_000) as f32 / 1000.0;
 
-    let live_pos = st
+    let raw_pos = st
         .seek
         .map(|f| f as f64 * m.length)
         .unwrap_or_else(|| m.now_pos());
-    let prog = if m.length > 0.5 {
-        (live_pos / m.length).clamp(0.0, 1.0) as f32
+    let raw_prog = if m.length > 0.5 {
+        (raw_pos / m.length).clamp(0.0, 1.0) as f32
     } else {
         0.0
     };
+    let track_key = format!("{}\t{}\t{}\t{}", m.inst, m.title, m.artist, m.art);
 
     // Debounced auto-search check + frame-rate-independent smoothing
     let mut pending_search: Option<(String, u64)> = None;
@@ -1696,11 +1716,89 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
         play_p,
         dial_img,
         ambient_bg,
+        prog,
+        live_pos,
     ) = {
         let mut s = state().lock().unwrap();
         let now = Instant::now();
         let dt = now.duration_since(s.last_frame).as_secs_f32().clamp(0.001, 0.05);
         s.last_frame = now;
+
+        // Track-change & seek-release smoothing so the album progress bar never snaps back abruptly
+        if s.album_track_key != track_key {
+            let had_prev = !s.album_track_key.is_empty();
+            s.album_track_key = track_key;
+            s.last_seek_frac = None;
+            s.seek_hold = None;
+            if had_prev && s.album_prog > 0.015 {
+                s.album_old_prog = s.album_prog;
+                s.album_old_alpha = 1.0;
+                s.album_prog = 0.0;
+                s.album_new_alpha = 0.0;
+                s.album_changed_at = Some(now);
+            } else {
+                s.album_old_alpha = 0.0;
+                s.album_prog = if had_prev { 0.0 } else { raw_prog };
+                s.album_new_alpha = 1.0;
+                s.album_changed_at = had_prev.then_some(now);
+            }
+        }
+
+        // Latch released seek target briefly while `playerctl position` updates MPRIS
+        if let Some(f) = st.seek {
+            let fc = f.clamp(0.0, 1.0);
+            s.last_seek_frac = Some(fc);
+            s.seek_hold = None;
+            s.album_changed_at = None;
+        } else if let Some(prev_f) = s.last_seek_frac.take() {
+            s.seek_hold = Some((prev_f, now));
+        }
+
+        let mut target_prog = raw_prog;
+        let mut disp_pos = raw_pos;
+
+        if let Some((held_f, at)) = s.seek_hold {
+            if at.elapsed().as_millis() < 950 && (raw_prog - held_f).abs() > 0.035 {
+                target_prog = held_f;
+                if m.length > 0.5 {
+                    disp_pos = held_f as f64 * m.length;
+                }
+            } else {
+                s.seek_hold = None;
+            }
+        } else if let Some(at) = s.album_changed_at {
+            // Suppress stale MPRIS position from the previous song right after switching tracks
+            if at.elapsed().as_millis() < 750 && raw_prog > 0.15 {
+                target_prog = 0.0;
+                disp_pos = 0.0;
+            } else {
+                s.album_changed_at = None;
+            }
+        }
+
+        // Smoothly glide album perimeter progress (fast while dragging, silky ease on seeks/playback)
+        let prog_rate = if st.seek.is_some() { 28.0 } else { 14.0 };
+        let pk = 1.0 - (-prog_rate * dt).exp();
+        s.album_prog += (target_prog - s.album_prog) * pk;
+        if (target_prog - s.album_prog).abs() < 0.0006 {
+            s.album_prog = target_prog;
+        }
+
+        // Dissolve outgoing track's perimeter bar in place while bringing in the new track cleanly
+        if s.album_old_alpha > 0.0 {
+            let ok = 1.0 - (-10.0 * dt).exp();
+            s.album_old_alpha *= 1.0 - ok;
+            if s.album_old_alpha < 0.008 {
+                s.album_old_alpha = 0.0;
+            }
+        }
+        if s.album_new_alpha < 1.0 {
+            let nk = 1.0 - (-9.0 * dt).exp();
+            s.album_new_alpha += (1.0 - s.album_new_alpha) * nk;
+            if 1.0 - s.album_new_alpha < 0.008 {
+                s.album_new_alpha = 1.0;
+            }
+        }
 
         if let Some(qt) = &s.quit_target {
             let alive = st.players.iter().any(|pl| pl.inst == *qt) || st.media.inst == *qt;
@@ -1807,6 +1905,8 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
             s.play_p,
             s.dial_img.clone(),
             s.ambient_bg.clone(),
+            s.album_prog,
+            disp_pos,
         )
     };
 
@@ -2925,12 +3025,61 @@ fn draw_lyrics_stage(
     ui.cv.pop_clip();
 }
 
-// ── 900x300 LIVE GLOWING LYRICS DESKTOP WIDGET (Zero Idle CPU When Paused) ──
+// ── 900x300 LIVE GLOWING LYRICS DESKTOP WIDGET (Smooth Fade + Zero Idle CPU) ──
 
-pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, r: R, accent: C, framed: bool, show_label: bool) {
+pub fn desktop_lyrics_dirty(st: &State) -> bool {
+    let want = st.media.playing()
+        && !st.media.title.is_empty()
+        && (!st.lyrics.done || !st.lyrics.lines.is_empty());
+    let s = state().lock().unwrap();
+    (want && s.w_vis < 0.996) || (!want && s.w_vis > 0.004)
+}
+
+pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, framed: bool, show_label: bool) {
     let m = &st.media;
     let ly = &st.lyrics;
     let is_playing = m.playing();
+    let want_show = is_playing && !m.title.is_empty() && (!ly.done || !ly.lines.is_empty());
+
+    // Smooth fade-in (when starting playback) and fade-out (when pausing/stopping)
+    let (dt, vis, vis_moving) = {
+        let mut s = state().lock().unwrap();
+        let now = Instant::now();
+        let raw_dt = now.duration_since(s.w_last_frame).as_secs_f32();
+        s.w_last_frame = now;
+        let dt = if s.w_vis <= 0.002 && want_show {
+            0.016
+        } else {
+            raw_dt.clamp(0.001, 0.05)
+        };
+        let target = if want_show { 1.0 } else { 0.0 };
+        let rate = if want_show { 9.5 } else { 7.5 };
+        let vk = 1.0 - (-rate * dt).exp();
+        s.w_vis += (target - s.w_vis) * vk;
+        let moving = (target - s.w_vis).abs() >= 0.004;
+        if !moving {
+            s.w_vis = target;
+        }
+        (dt, s.w_vis, moving)
+    };
+
+    // Completely hidden and idle -> zero frame callbacks, 0% CPU
+    if vis <= 0.002 && !want_show {
+        return;
+    }
+    if vis_moving {
+        ui.anim = true;
+    }
+
+    // Fade-aware glass panel frame when frame is enabled
+    if framed {
+        ui.cv.pxbox(
+            outer_r,
+            &BoxStyle::new(ui.t.surface.alpha(0.76 * vis), ui.t.border.alpha(0.78 * vis)),
+        );
+    }
+    let r = outer_r.inset(if framed { 16 } else { 8 });
+
     let live_pos = st
         .seek
         .map(|f| f as f64 * m.length)
@@ -2951,9 +3100,9 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, r: R, accent: C, framed: boo
     let base_ink = if ui.t.light { C::hex(0x111318) } else { C::hex(0xffffff) };
     let glow_col = if ui.t.light { accent } else { C::hex(0xffffff).lerp(accent, 0.25) };
     let sub_ink = base_ink.lerp(accent, 0.32);
-    let hov_widget = ui.hover(r);
+    let hov_widget = vis > 0.25 && ui.hover(r);
 
-    // Optional slim floating header (track title + [EN] toggle pill) on hover or when label is enabled
+    // Optional slim floating header (track title + fade-aware [EN] toggle pill)
     let mut stage = r;
     if show_label || hov_widget {
         let (tr_on, tr_loading, tr_lang) = {
@@ -2972,8 +3121,27 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, r: R, accent: C, framed: boo
         let tr_w = ui.f.width(f_sm, &tr_lbl) + 18;
         let tr_r = R::new(r.right() - tr_w, r.y, tr_w, 20);
         let p_tmp = palette(ui);
-        let tfg = flat_btn_frame(ui, tr_r, tr_on, false, Act::XiniLyricsTranslate, p_tmp);
+        let tr_hov = vis > 0.25 && ui.hover(tr_r);
+        let bg = if tr_on {
+            p_tmp.inv_bg.alpha(vis)
+        } else if tr_hov {
+            p_tmp.hov.alpha(vis)
+        } else {
+            p_tmp.card.alpha(0.68 * vis)
+        };
+        let bc = if tr_on {
+            p_tmp.inv_bg.alpha(vis)
+        } else if tr_hov {
+            p_tmp.accent.alpha(vis)
+        } else {
+            p_tmp.accent_rim.alpha(vis)
+        };
+        let tfg = if tr_on { p_tmp.inv_fg.alpha(vis) } else { p_tmp.text.alpha(vis) };
+        ui.cv.pxbox(tr_r, &BoxStyle::new(bg, bc));
         ui.cv.text_center(ui.f, f_sm, tr_r, &tr_lbl, tfg);
+        if vis > 0.25 {
+            ui.zone(tr_r, Act::XiniLyricsTranslate, Cur::Pointer);
+        }
 
         if !m.title.is_empty() {
             let hdr = if m.artist.is_empty() {
@@ -2986,36 +3154,31 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, r: R, accent: C, framed: boo
                 f_sm,
                 R::new(r.x + 2, r.y + 2, (tr_r.x - r.x - 10).max(60), 18),
                 &hdr,
-                base_ink.alpha(if framed { 0.58 } else { 0.70 }),
+                base_ink.alpha((if framed { 0.58 } else { 0.70 }) * vis),
             );
         }
         stage = R::new(r.x, r.y + 26, r.w, (r.h - 26).max(80));
     }
 
-    if m.title.is_empty() {
-        ui.cv.text_center(ui.f, font::px(18), stage, "Play music to see live lyrics", base_ink.alpha(0.45));
-        return;
-    }
-
     if !ly.done {
-        ui.anim = true;
-        ui.cv.text_center(ui.f, font::px(18), stage, "Loading synced lyrics…", base_ink.alpha(0.55));
+        if want_show {
+            ui.anim = true;
+            ui.cv.text_center(ui.f, font::px(18), stage, "Loading synced lyrics…", base_ink.alpha(0.55 * vis));
+        }
         return;
     }
 
     if ly.lines.is_empty() {
-        ui.cv.text_center(ui.f, font::px(18), stage, &trunc(&m.title, 44), base_ink.alpha(0.55));
         return;
     }
 
-    ensure_lyrics_translation(&ly.key, &ly.lines);
+    if want_show {
+        ensure_lyrics_translation(&ly.key, &ly.lines);
+    }
     let cur = ly.now(live_pos);
 
-    let (dt, scroll_prev, line_prog, tr_on, tr_loading, tr_lines) = {
+    let (scroll_prev, line_prog, tr_on, tr_loading, tr_lines) = {
         let mut s = state().lock().unwrap();
-        let now = Instant::now();
-        let dt = now.duration_since(s.w_last_frame).as_secs_f32().clamp(0.001, 0.05);
-        s.w_last_frame = now;
 
         if s.w_track_key != ly.key {
             s.w_track_key = ly.key.clone();
@@ -3051,7 +3214,6 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, r: R, accent: C, framed: boo
         }
         let show_tr = s.lyrics_translate && s.tr_key == ly.key && !s.tr_lines.is_empty();
         (
-            dt,
             s.w_scroll_y,
             s.w_prog_smooth,
             show_tr,
@@ -3156,8 +3318,7 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, r: R, accent: C, framed: boo
         (s.w_scroll_y.round() as i32, moving)
     };
 
-    // Only animate at vsync when music is actively playing, translating, or settling scroll
-    if is_playing || scroll_moving || tr_loading {
+    if is_playing || vis_moving || scroll_moving || (want_show && tr_loading) {
         ui.anim = true;
     }
 
@@ -3170,10 +3331,10 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, r: R, accent: C, framed: boo
         let mid_y = draw_y + blk.h / 2;
         let top_fade = ((mid_y - stage.y) as f32 / 56.0).clamp(0.0, 1.0);
         let bot_fade = ((stage.bottom() - mid_y) as f32 / 56.0).clamp(0.0, 1.0);
-        let edge_fade = top_fade.min(bot_fade);
+        let edge_fade = top_fade.min(bot_fade) * vis;
 
         let row_r = R::new(stage.x + 8, draw_y - 3, stage.w - 16, blk.h + 6);
-        let can_seek = ly.synced && blk.at >= 0.0;
+        let can_seek = vis > 0.25 && ly.synced && blk.at >= 0.0;
         let hov = can_seek && ui.hover(row_r);
         if can_seek {
             if hov {
@@ -3241,7 +3402,7 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, r: R, accent: C, framed: boo
                 0.55
             };
             let a_fin = (alpha_base * edge_fade).clamp(0.0, 1.0);
-            if a_fin > 0.02 {
+            if a_fin > 0.015 {
                 for (li, line_str) in blk.lines.iter().enumerate() {
                     if line_str.is_empty() {
                         continue;
@@ -3729,6 +3890,37 @@ fn draw_album_box(
     let side = tr.w.max(1);
     let perim = side * 4;
     let lit = (perim as f32 * prog).round() as i32;
+    let (old_prog, old_alpha, new_alpha) = {
+        let s = state().lock().unwrap();
+        (s.album_old_prog, s.album_old_alpha, s.album_new_alpha)
+    };
+
+    // Helper to stroke `lit_px` clockwise around `tr`
+    let draw_track_edges = |ui: &mut Ui, lit_px: i32, col: C| {
+        let top_w = lit_px.min(side);
+        if top_w > 0 {
+            ui.cv.fill(R::new(tr.x, tr.y, top_w, 2), col);
+        }
+        let right_h = (lit_px - side).clamp(0, side);
+        if right_h > 0 {
+            ui.cv.fill(R::new(tr.right() - 2, tr.y, 2, right_h), col);
+        }
+        let bot_w = (lit_px - side * 2).clamp(0, side);
+        if bot_w > 0 {
+            ui.cv.fill(R::new(tr.right() - bot_w, tr.bottom() - 2, bot_w, 2), col);
+        }
+        let left_h = (lit_px - side * 3).clamp(0, side);
+        if left_h > 0 {
+            ui.cv.fill(R::new(tr.x, tr.bottom() - left_h, 2, left_h), col);
+        }
+    };
+
+    // Dissolve outgoing track's progress bar softly in place on track switch (never snaps backward)
+    if old_alpha > 0.01 && old_prog > 0.005 {
+        let old_lit = (perim as f32 * old_prog).round() as i32;
+        let old_col = p.accent.alpha((0.68 + 0.25 * play_p) * old_alpha);
+        draw_track_edges(ui, old_lit, old_col);
+    }
 
     if art_loading {
         // Active orbiting perimeter progress loader while artwork downloads/decodes
@@ -3739,30 +3931,15 @@ fn draw_album_box(
         diamond(ui, tx, ty, 5, p.accent.alpha(0.32));
         diamond(ui, tx, ty, 3, p.accent);
         diamond(ui, tx, ty, 1, C::hex(0xffffff));
-    } else if lit > 0 || play_p > 0.04 {
+    } else if (lit > 0 || play_p > 0.04) && new_alpha > 0.01 {
         // Clockwise track progress loader around all 4 edges + pulsing diamond spark tip
-        let col = p.accent.alpha(0.75 + 0.25 * play_p);
-        let top_w = lit.min(side);
-        if top_w > 0 {
-            ui.cv.fill(R::new(tr.x, tr.y, top_w, 2), col);
-        }
-        let right_h = (lit - side).clamp(0, side);
-        if right_h > 0 {
-            ui.cv.fill(R::new(tr.right() - 2, tr.y, 2, right_h), col);
-        }
-        let bot_w = (lit - side * 2).clamp(0, side);
-        if bot_w > 0 {
-            ui.cv.fill(R::new(tr.right() - bot_w, tr.bottom() - 2, bot_w, 2), col);
-        }
-        let left_h = (lit - side * 3).clamp(0, side);
-        if left_h > 0 {
-            ui.cv.fill(R::new(tr.x, tr.bottom() - left_h, 2, left_h), col);
-        }
+        let col = p.accent.alpha((0.75 + 0.25 * play_p) * new_alpha);
+        draw_track_edges(ui, lit, col);
         let (tx, ty) = perim_pt(tr, lit);
         let pulse = 0.85 + 0.15 * play_p * (0.5 + 0.5 * (elapsed * 4.8).sin());
         diamond(ui, tx, ty, (5.8 * pulse).round() as i32, col.alpha(0.28));
         diamond(ui, tx, ty, (3.8 * pulse).round() as i32, col);
-        diamond(ui, tx, ty, 2, C::hex(0xffffff));
+        diamond(ui, tx, ty, 2, C::hex(0xffffff).alpha(new_alpha));
     }
 
     let art_r = r.inset(13);
