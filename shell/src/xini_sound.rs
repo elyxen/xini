@@ -4809,3 +4809,80 @@ pub fn smooth_desktop_viz(ui: &mut Ui, r: R, raw: &[f32], active: bool) -> Optio
         None
     }
 }
+// ── Refresh-Rate-Independent 5-Bar Top/Side Bar Mini Visualizer ─────────────
+
+struct BarViz {
+    bars: [f32; 5],
+    last: Instant,
+}
+
+fn bar_viz_state() -> &'static Mutex<BarViz> {
+    static ST: OnceLock<Mutex<BarViz>> = OnceLock::new();
+    ST.get_or_init(|| {
+        Mutex::new(BarViz {
+            bars: [0.0; 5],
+            last: Instant::now(),
+        })
+    })
+}
+
+/// Smooth the 5-bar mini visualizer in `bar.rs` with bucket averaging and calm wall-clock `dt`
+/// attack/decay so tiny bars glide smoothly across 60/120/144/180Hz and drop to 0% CPU when idle.
+pub fn smooth_bar_viz(ui: &mut Ui, raw: &[f32], active: bool) -> [f32; 5] {
+    let mut s = bar_viz_state().lock().unwrap();
+    let now = Instant::now();
+    let raw_dt = now.duration_since(s.last).as_secs_f32();
+
+    // Skip duplicate sub-0.5ms updates when two displays paint bars nearly simultaneously
+    if raw_dt >= 0.0005 {
+        let dt = raw_dt.min(0.05);
+        s.last = now;
+
+        // Average all FFT bins into 5 frequency buckets instead of sampling 5 spiky single bins
+        let mut buckets = [0.0f32; 5];
+        if active && !raw.is_empty() {
+            let n = raw.len();
+            for (i, b) in buckets.iter_mut().enumerate() {
+                let lo = (i * n) / 5;
+                let hi = (((i + 1) * n) / 5).max(lo + 1).min(n);
+                let mut sum = 0.0f32;
+                let mut cnt = 0usize;
+                for &v in &raw[lo..hi] {
+                    sum += v.clamp(0.0, 1.0);
+                    cnt += 1;
+                }
+                *b = if cnt > 0 { sum / cnt as f32 } else { 0.0 };
+            }
+        }
+
+        let atk_k = 1.0 - (-7.0 * dt).exp();
+        let dec_k = 1.0 - (-3.5 * dt).exp();
+
+        for i in 0..5 {
+            let target = if active && !raw.is_empty() {
+                let c = buckets[i];
+                let l = buckets[i.saturating_sub(1)];
+                let r = buckets[(i + 1).min(4)];
+                let blended = (l * 0.15 + c * 0.70 + r * 0.15).clamp(0.0, 1.0);
+                if blended < 0.02 { 0.0 } else { (blended * 0.90).clamp(0.0, 1.0) }
+            } else {
+                0.0
+            };
+
+            let cur = s.bars[i];
+            let diff = target - cur;
+            if active && diff.abs() < 0.015 && target > 0.0 {
+                continue;
+            }
+            let k = if target > cur { atk_k } else { dec_k };
+            let next = (cur + diff * k).clamp(0.0, 1.0);
+            s.bars[i] = if next < 0.005 { 0.0 } else { next };
+        }
+    }
+
+    let any_lit = s.bars.iter().any(|&v| v > 0.005);
+    if active || any_lit {
+        ui.anim = true;
+    }
+    s.bars
+}

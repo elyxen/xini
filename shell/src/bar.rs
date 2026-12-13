@@ -510,9 +510,9 @@ fn module(ui: &mut Ui, st: &State, out: &str, m: &str, x: i32, measure: bool) ->
                 // маленький эквалайзер: 5 столбиков (mediaViz = off — без него, #13)
                 let eq = st.set.media_viz != "off";
                 if eq {
-                    for i in 0..5 {
-                        let v = st.viz.get(i * 4 + 2).copied().unwrap_or(0.0);
-                        let hh = if me.playing() { (2.0 + v * 12.0).round() as i32 } else { 2 };
+                    let eq_bars = crate::xini_sound::smooth_bar_viz(ui, &st.viz, me.playing() && !st.viz.is_empty());
+                    for (i, &v) in eq_bars.iter().enumerate() {
+                        let hh = (2.0 + v * 12.0).round() as i32;
                         ui.cv.fill(R::new(x + i as i32 * 3, cy + 7 - hh, 2, hh), t.red);
                     }
                 } else {
@@ -1013,9 +1013,9 @@ fn vmodule(ui: &mut Ui, st: &State, out: &str, m: &str, y: i32, measure: bool) -
                 let r = R::new(x0, y - 2, W, 18);
                 mark(ui, r);
                 if st.set.media_viz != "off" {
-                    for i in 0..5 {
-                        let v = st.viz.get(i * 4 + 2).copied().unwrap_or(0.0);
-                        let hh = if me.playing() { (2.0 + v * 12.0).round() as i32 } else { 2 };
+                    let eq_bars = crate::xini_sound::smooth_bar_viz(ui, &st.viz, me.playing() && !st.viz.is_empty());
+                    for (i, &v) in eq_bars.iter().enumerate() {
+                        let hh = (2.0 + v * 12.0).round() as i32;
                         ui.cv.fill(R::new(cx - 7 + i as i32 * 3, y + 14 - hh, 2, hh), t.red);
                     }
                 } else {
