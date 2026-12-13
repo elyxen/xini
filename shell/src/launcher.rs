@@ -328,7 +328,7 @@ impl LState {
     }
     /// выбранная строка всегда в видимой части списка
     pub fn is_yt_list(&self) -> bool {
-        !self.clip && matches!(split_keyword(&self.field.text), Some(("yt" | "ytm", _)))
+        !self.clip && matches!(split_keyword(&self.field.text), Some(("yt" | "ytm" | "ms", _)))
     }
     pub fn toggle_cur_preview(&self) {
         if let Some(Item { kind: Kind::Yt(id), .. }) = self.items.get(self.cur) {
@@ -622,8 +622,8 @@ impl LState {
                     });
                     return Some(items);
                 }
-                "yt" | "ytm" => {
-                    let music_only = kw == "ytm";
+                "yt" | "ytm" | "ms" => {
+                    let music_only = kw == "ytm" || kw == "ms";
                     if rest.is_empty() {
                         return Some(vec![Item {
                             kind: Kind::Web(if music_only {
@@ -827,6 +827,11 @@ fn split_keyword(q: &str) -> Option<(&'static str, &str)> {
     if let Some(rest) = t.strip_prefix("wb").or_else(|| t.strip_prefix("WB")).or_else(|| t.strip_prefix("Wb")) {
         if rest.is_empty() || rest.starts_with(char::is_whitespace) {
             return Some(("wb", rest.trim()));
+        }
+    }
+    if let Some(rest) = t.strip_prefix("ms").or_else(|| t.strip_prefix("MS")).or_else(|| t.strip_prefix("Ms")) {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return Some(("ms", rest.trim()));
         }
     }
     if let Some(rest) = t.strip_prefix("ytm").or_else(|| t.strip_prefix("YTM")).or_else(|| t.strip_prefix("Ytm")) {
@@ -1229,6 +1234,7 @@ fn draw_kw_badge(ui: &mut Ui, kw: &str, badge: R) {
     match kw {
         "wb" => draw_ddg_icon(ui, badge.x + (badge.w - 20) / 2, badge.y + badge.h / 2),
         "wk" => draw_wiki_icon(ui, badge.x + (badge.w - 20) / 2, badge.y + badge.h / 2),
+        "ms" => { ui.cv.text_center(ui.f, PX, badge, "♪", crate::gfx::C::hex(0xFF94B8)); }
         _ => draw_yt_icon(ui, badge.x + (badge.w - 22) / 2, badge.y + badge.h / 2),
     }
 }
@@ -1352,6 +1358,7 @@ pub fn stop_yt_preview() {
         let _ = ch.wait();
     }
     st.playing_id = None;
+    crate::xini_sound::stop_preview_lyrics();
 }
 
 /// Toggle audio-only preview playback for a validated 11-char YouTube ID via Spacebar.
@@ -1719,7 +1726,7 @@ fn draw_floating_yt_showcase(ui: &mut Ui, st: &State, inner: R) {
     let pi = pane_r.inset(16);
     let Some(it) = l.items.get(l.cur) else { return };
 
-    let art_s = (pi.w - 24).min((pi.h - 320).max(145)).clamp(155, 290);
+    let art_s = (pi.w - 24).min((pi.h - 290).max(150)).clamp(160, 300);
     let art_r = R::new(pi.x + (pi.w - art_s) / 2, pi.y + 6, art_s, art_s);
     ui.cv.pxbox(art_r, &BoxStyle::new(t.surface, t.ember).bevel(true));
     if let Kind::Yt(id) = &it.kind {
@@ -1763,7 +1770,8 @@ fn draw_floating_yt_showcase(ui: &mut Ui, st: &State, inner: R) {
         ui.zone(b1, Act::LPrevPlay, Cur::Pointer);
 
         ui.cv.pxbox(b2, &BoxStyle::new(if h2 { t.selection } else { t.bg.alpha(0.65) }, if h2 { t.ember } else { t.border }).bevel(h2));
-        ui.cv.text_center(ui.f, PX, b2, "↗ Open", t.text_hi);
+        let is_ms = matches!(split_keyword(&l.field.text), Some(("ms", _)));
+        ui.cv.text_center(ui.f, PX, b2, if is_ms { "♪ Sonora" } else { "↗ Open" }, t.text_hi);
         ui.zone(b2, Act::LRun(l.cur), Cur::Pointer);
     } else {
         let bw = 132;
@@ -1992,13 +2000,18 @@ impl App {
             }
             Kind::Yt(id) => {
                 if is_valid_yt_id(&id) {
-                    let music = matches!(split_keyword(&self.st.launcher.field.text), Some(("ytm", _)));
-                    let url = if music {
-                        format!("https://music.youtube.com/watch?v={id}")
+                    let kw = split_keyword(&self.st.launcher.field.text).map(|(k, _)| k);
+                    if kw == Some("ms") {
+                        let ch = it.sub.split(" · ").next().unwrap_or("");
+                        crate::xini_sound::play_yt_in_sonora(&id, &it.name, ch, true);
                     } else {
-                        format!("https://www.youtube.com/watch?v={id}")
-                    };
-                    App::spawn(&["xdg-open".into(), url]);
+                        let url = if kw == Some("ytm") {
+                            format!("https://music.youtube.com/watch?v={id}")
+                        } else {
+                            format!("https://www.youtube.com/watch?v={id}")
+                        };
+                        App::spawn(&["xdg-open".into(), url]);
+                    }
                 }
             }
             Kind::Folder(fi) => {
@@ -2512,8 +2525,8 @@ impl App {
             if let Some((kw, rest)) = split_keyword(q) {
                 let norm = rest.to_lowercase();
                 match kw {
-                    "yt" | "ytm" => {
-                        let music_only = kw == "ytm";
+                    "yt" | "ytm" | "ms" => {
+                        let music_only = kw == "ytm" || kw == "ms";
                         let key = if music_only { format!("ytm:{norm}") } else { format!("yt:{norm}") };
                         if key != l.yt.0 {
                             search_youtube(self.tx.clone(), l.ytgen.clone(), norm, music_only);

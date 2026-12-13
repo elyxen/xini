@@ -1390,16 +1390,90 @@ pub fn play_yt_in_sonora(id: &str, title: &str, channel: &str, music: bool) {
     );
 }
 
-fn launcher_companion_line(st: &State, preview_title: Option<&str>, t: f32) -> (String, bool) {
-    if let Some(pt) = preview_title {
-        let short: String = pt.chars().take(34).collect();
-        return (format!("♪ vibing to {short} ~"), true);
+
+struct PreviewLyrics {
+    vid: String,
+    key: String,
+    started: Instant,
+    lines: Vec<crate::lyrics::Line>,
+    synced: bool,
+}
+
+fn preview_lyrics_store() -> &'static Mutex<Option<PreviewLyrics>> {
+    static ST: OnceLock<Mutex<Option<PreviewLyrics>>> = OnceLock::new();
+    ST.get_or_init(|| Mutex::new(None))
+}
+
+pub fn stop_preview_lyrics() {
+    *preview_lyrics_store().lock().unwrap() = None;
+}
+
+pub fn start_preview_lyrics(vid: &str, title: &str, artist: &str) {
+    let vid_s = vid.to_string();
+    let key = format!("prev:{vid_s}");
+    let t_s = title.to_string();
+    let a_s = artist.to_string();
+    *preview_lyrics_store().lock().unwrap() = Some(PreviewLyrics {
+        vid: vid_s.clone(),
+        key: key.clone(),
+        started: Instant::now(),
+        lines: Vec::new(),
+        synced: false,
+    });
+    std::thread::spawn(move || {
+        if let Ok(Some(raw)) = crate::lyrics::from_net_with_vid(&a_s, &t_s, 0.0, Some(&vid_s)) {
+            let (lines, synced) = crate::lyrics::parse(&raw);
+            let mut g = preview_lyrics_store().lock().unwrap();
+            if let Some(pl) = g.as_mut() {
+                if pl.vid == vid_s {
+                    pl.lines = lines;
+                    pl.synced = synced;
+                }
+            }
+        }
+    });
+}
+
+fn draw_manga_sfx(ui: &mut Ui, face: crate::font::Face, x: i32, y: i32, txt: &str, fill: C, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.03 || txt.is_empty() {
+        return;
     }
-    if st.media.playing() {
+    let border = C::hex(0x1A0E16).alpha(0.95 * a);
+    let shd = C::hex(0x0D070B).alpha(0.45 * a);
+
+    // Soft drop shadow + crisp 2px dark plum manga outline
+    ui.cv.text(ui.f, face, x + 2, y + 3, txt, shd);
+    for oy in -2..=2 {
+        for ox in -2..=2 {
+            if ox * ox + oy * oy <= 5 && (ox != 0 || oy != 0) {
+                ui.cv.text(ui.f, face, x + ox, y + oy, txt, border);
+            }
+        }
+    }
+    // Chunky pastel manga fill (1px double-strike for bold cute weight)
+    let col = fill.alpha(a);
+    ui.cv.text(ui.f, face, x + 1, y, txt, col);
+    ui.cv.text(ui.f, face, x, y, txt, col);
+}
+
+/// Returns (words, elapsed_in_line, line_duration, line_seed)
+fn launcher_sfx_source(st: &State, preview_title: Option<&str>, t: f32) -> (Vec<String>, f32, f32, usize) {
+    let split_clean = |s: &str| -> Vec<String> {
+        s.split_whitespace()
+            .map(|w| w.trim_matches(|c: char| matches!(c, '"' | '(' | ')' | '[' | ']' | ',')))
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_uppercase())
+            .collect()
+    };
+
+    // 1. Live synced lyrics from Sonora (highest priority when playing & not previewing another track)
+    if preview_title.is_none() && st.media.playing() {
         let ly = &st.lyrics;
         if ly.synced && !ly.lines.is_empty() {
             ensure_lyrics_translation(&ly.key, &ly.lines);
-            if let Some(idx) = ly.now(st.media.now_pos()) {
+            let pos = st.media.now_pos();
+            if let Some(idx) = ly.now(pos) {
                 let tr = {
                     let s = state().lock().unwrap();
                     if s.lyrics_translate && s.tr_key == ly.key {
@@ -1409,98 +1483,160 @@ fn launcher_companion_line(st: &State, preview_title: Option<&str>, t: f32) -> (
                     }
                 };
                 let raw = tr.unwrap_or_else(|| ly.lines[idx].text.clone());
-                let clean = raw.trim();
-                if !clean.is_empty() {
-                    return (format!("♪ {clean} ♫"), true);
+                let words = split_clean(&raw);
+                if !words.is_empty() {
+                    let start_at = ly.lines[idx].at;
+                    let end_at = ly.lines.get(idx + 1).map(|l| l.at).unwrap_or(start_at + 4.2);
+                    let dur = (end_at - start_at).clamp(1.2, 7.5) as f32;
+                    let local_t = (pos - start_at).max(0.0) as f32;
+                    return (words, local_t.min(dur), dur, idx * 13);
                 }
             }
         }
-        if !st.media.title.is_empty() {
-            let short: String = st.media.title.chars().take(32).collect();
-            return (format!("♪ singing along to {short} ~"), true);
-        }
     }
+
+    // 2. Live synced lyrics for Alt+Space preview (if fetched), else her own cute thoughts
+    if preview_title.is_some() {
+        let prev_hit = {
+            let g = preview_lyrics_store().lock().unwrap();
+            g.as_ref().and_then(|pl| {
+                if !pl.synced || pl.lines.is_empty() {
+                    return None;
+                }
+                let pos = (pl.started.elapsed().as_secs_f64() - 1.2).max(0.0);
+                let idx = pl.lines.iter().rposition(|l| l.at <= pos)?;
+                let start_at = pl.lines[idx].at;
+                let end_at = pl.lines.get(idx + 1).map(|l| l.at).unwrap_or(start_at + 4.2);
+                Some((pl.key.clone(), pl.lines.clone(), idx, pos, start_at, end_at))
+            })
+        };
+        if let Some((pkey, plines, idx, pos, start_at, end_at)) = prev_hit {
+            ensure_lyrics_translation(&pkey, &plines);
+            let tr = {
+                let s = state().lock().unwrap();
+                if s.lyrics_translate && s.tr_key == pkey {
+                    s.tr_lines.get(idx).filter(|x| !x.trim().is_empty()).cloned()
+                } else {
+                    None
+                }
+            };
+            let raw = tr.unwrap_or_else(|| plines[idx].text.clone());
+            let words = split_clean(&raw);
+            if !words.is_empty() {
+                let dur = (end_at - start_at).clamp(1.2, 7.5) as f32;
+                let local_t = (pos - start_at).max(0.0) as f32;
+                return (words, local_t.min(dur), dur, idx * 13);
+            }
+        }
+        const PREV_THOUGHTS: &[&str] = &[
+            "OOH THIS HITS",
+            "LOVE THIS VIBE",
+            "PLAY IT IN SONORA",
+            "SO GOOD ♪",
+            "DANCING ALREADY ♫",
+        ];
+        let dur = 3.8f32;
+        let seq = (t / dur) as usize;
+        return (split_clean(PREV_THOUGHTS[seq % PREV_THOUGHTS.len()]), t % dur, dur, seq * 7);
+    }
+
+    // 3. Her own thoughts while Sonora is playing a song without synced lyrics
+    if st.media.playing() {
+        const PLAY_THOUGHTS: &[&str] = &[
+            "DANCING WITH YOU",
+            "SUCH A GOOD VIBE",
+            "FEEL THE BEAT ♪",
+            "RIGHT HERE ♫",
+            "LOVE THIS TRACK",
+        ];
+        let dur = 4.2f32;
+        let seq = (t / dur) as usize;
+        return (split_clean(PLAY_THOUGHTS[seq % PLAY_THOUGHTS.len()]), t % dur, dur, seq * 11);
+    }
+
+    // 4. Cozy time-of-day thoughts while browsing
     let hr = crate::clock::local_now().hour;
     let pool: &[&str] = if hr >= 22 || hr < 5 {
-        &[
-            "late night music session? ♪",
-            "i'm right here, pick a vibe ~",
-            "quiet nights hit better with music ♫",
-        ]
+        &["LATE NIGHT VIBES", "RIGHT HERE WITH YOU", "PLAY SOMETHING SOFT", "QUIET NIGHTS ♪"]
     } else if hr < 12 {
-        &[
-            "good morning! first track of the day? ♪",
-            "ready for a fresh playlist? ~",
-            "pick a song, i'll dance to it ♫",
-        ]
+        &["GOOD MORNING ♪", "FIRST SONG TODAY", "PICK A TRACK", "LETS WAKE UP ♫"]
     } else if hr < 17 {
-        &[
-            "hey! found a good song yet? ♪",
-            "pick anything, i'll dance with you ~",
-            "ctrl+space plays right in sonora ♫",
-        ]
+        &["HEY THERE ♪", "PICK A SONG", "LETS DANCE ♫", "WHAT ARE WE PLAYING"]
     } else {
-        &[
-            "evening chill time ♪",
-            "let's queue something cozy ~",
-            "i'm here whenever you want music ♫",
-        ]
+        &["COZY EVENING ♪", "PLAY A SONG", "HERE WITH YOU ♫", "CHILL TIME"]
     };
-    let idx = ((t as usize) / 10) % pool.len();
-    (pool[idx].to_string(), false)
+    let dur = 4.4f32;
+    let seq = (t / dur) as usize;
+    (split_clean(pool[seq % pool.len()]), t % dur, dur, seq * 5)
 }
 
 pub fn draw_launcher_chibi(ui: &mut Ui, st: &State, slot: R, preview_title: Option<&str>) {
-    if !dancer_has_frames() || slot.h < 76 || slot.w < 76 {
+    if !dancer_has_frames() || slot.h < 96 || slot.w < 96 {
         return;
     }
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
-    let (msg, singing) = launcher_companion_line(st, preview_title, t);
-
     let pink = C::hex(0xF4A7BE);
-    let cream = C::hex(0xFFF2EE);
-    let bub_h = 34;
-    let bub_w = (slot.w - 8).max(120);
-    let bub_r = R::new(slot.x + (slot.w - bub_w) / 2, slot.y, bub_w, bub_h);
-    let bd = if singing { pink.alpha(0.85) } else { ui.t.border.alpha(0.85) };
-    ui.cv.pxbox(bub_r, &BoxStyle::new(ui.t.bg.alpha(0.80), bd).bevel(true));
 
-    // Cute 3-step pixel speech-bubble tail pointing down to her head
-    let tx = bub_r.x + bub_r.w / 2;
-    let ty = bub_r.bottom();
-    ui.cv.fill(R::new(tx - 5, ty - 1, 10, 2), ui.t.bg.alpha(0.82));
-    ui.cv.fill(R::new(tx - 4, ty, 8, 2), bd);
-    ui.cv.fill(R::new(tx - 2, ty + 2, 4, 2), bd);
-    ui.cv.fill(R::new(tx - 1, ty + 4, 2, 2), bd);
+    // Draw chibi girl big and centered
+    draw_chibi_stage(ui, st, slot, 0.98, t, pink, false, false);
 
-    // Smooth marquee inside the bubble if the lyric is long
-    let inner = bub_r.inset(8);
-    let col = if singing { cream } else { pink };
-    let tw = ui.f.width(PX, &msg);
-    if tw <= inner.w {
-        ui.cv.text_center(ui.f, PX, inner, &msg, col);
-    } else {
-        let gap = 36;
-        let cycle = (tw + gap).max(1);
-        let step = ((t * 36.0) as i32) % (cycle + 32);
-        let off = (step - 32).max(0);
-        ui.cv.push_clip(inner);
-        ui.cv.text_in(ui.f, PX, R::new(inner.x - off, inner.y, tw + 8, inner.h), &msg, col);
-        ui.cv.text_in(ui.f, PX, R::new(inner.x - off + cycle, inner.y, tw + 8, inner.h), &msg, col);
-        ui.cv.pop_clip();
+    // Manga SFX word pops alternating left & right around her (like BZZZ in manga panels)
+    let (words, local_t, dur, seed) = launcher_sfx_source(st, preview_title, t);
+    if words.is_empty() {
+        return;
     }
 
-    // Floating musical notes beside the bubble while singing
-    if singing {
-        let bob1 = (t * 4.2).sin() * 3.0;
-        let bob2 = (t * 4.2 + 1.8).sin() * 3.0;
-        ui.cv.text_in(ui.f, PX, R::new(bub_r.x - 2, bub_r.y - 10 + bob1.round() as i32, 14, 14), "♪", pink.alpha(0.9));
-        ui.cv.text_in(ui.f, PX, R::new(bub_r.right() - 10, bub_r.y - 8 + bob2.round() as i32, 14, 14), "♫", cream.alpha(0.85));
-    }
+    let n = words.len();
+    let step = (dur / (n as f32 + 0.55)).clamp(0.30, 0.95);
+    let life = (step * 2.55).clamp(1.05, 2.2);
 
-    let dancer_r = R::new(slot.x, bub_r.bottom() + 4, slot.w, (slot.bottom() - (bub_r.bottom() + 4)).max(64));
-    draw_chibi_stage(ui, st, dancer_r, 0.96, t, pink, false, false);
+    // 6 staggered manga anchor slots alternating right/left around her head & shoulders
+    // (is_right, y_pct)
+    const ANCHORS: [(bool, i32); 6] = [
+        (true,  10), // upper right
+        (false, 40), // mid left
+        (true,  68), // lower right
+        (false, 14), // upper left
+        (true,  42), // mid right
+        (false, 66), // lower left
+    ];
+
+    ui.cv.push_clip(slot);
+    for (i, word) in words.iter().enumerate() {
+        let born = i as f32 * step;
+        let age = local_t - born;
+        if age < 0.0 || age > life {
+            continue;
+        }
+        let fade_in = (age / 0.14).clamp(0.0, 1.0);
+        let fade_out = ((life - age) / 0.45).clamp(0.0, 1.0);
+        let a = fade_in.min(fade_out);
+        let alpha = a * a * (3.0 - 2.0 * a);
+
+        // Pick crisp 32px manga size, dropping to 24px only if the word is wide
+        let max_side_w = (slot.w * 48 / 100).max(90);
+        let face = if ui.f.width(font::px(32), word) <= max_side_w {
+            font::px(32)
+        } else {
+            font::px(24)
+        };
+        let lw = ui.f.width(face, word);
+        let (is_right, y_pct) = ANCHORS[(seed + i) % ANCHORS.len()];
+
+        // Small pop-up bounce on entry + gentle float
+        let pop_y = ((1.0 - fade_in) * 8.0 - (age / life) * 5.0).round() as i32;
+        let x = if is_right {
+            (slot.right() - lw - 6).max(slot.x + 6)
+        } else {
+            (slot.x + 6).min(slot.right() - lw - 6)
+        };
+        let y = (slot.y + slot.h * y_pct / 100 + pop_y).clamp(slot.y + 4, slot.bottom() - 34);
+
+        let fill = if (seed + i) % 2 == 0 { C::hex(0xFF94B8) } else { C::hex(0xFFF3E8) };
+        draw_manga_sfx(ui, face, x, y, word, fill, alpha);
+    }
+    ui.cv.pop_clip();
 }
 
 pub fn lyrics_mode() -> bool {
@@ -1531,7 +1667,7 @@ pub fn toggle_lyrics_translate() {
 
 pub fn cycle_lyrics_dancer() {
     let mut s = state().lock().unwrap();
-    s.w_dancer_mode = (s.w_dancer_mode + 1) % 4;
+    s.w_dancer_mode = (s.w_dancer_mode + 1) % 5;
     save_dancer_mode(s.w_dancer_mode);
 }
 
@@ -3505,7 +3641,7 @@ pub fn desktop_lyrics_dirty(st: &State) -> bool {
         let s = state().lock().unwrap();
         (s.w_dancer_mode, s.w_vis)
     };
-    let has_dancer = mode != 3 && dancer_has_frames();
+    let has_dancer = mode != 4 && dancer_has_frames();
     let want = st.media.playing()
         && !st.media.title.is_empty()
         && (has_dancer || !st.lyrics.done || !st.lyrics.lines.is_empty());
@@ -3517,7 +3653,7 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
     let ly = &st.lyrics;
     let is_playing = m.playing();
     let mode_now = state().lock().unwrap().w_dancer_mode;
-    let has_dancer = mode_now != 3 && dancer_has_frames();
+    let has_dancer = mode_now != 4 && dancer_has_frames();
     let no_lyrics = ly.done && ly.lines.is_empty();
     let want_show = is_playing && !m.title.is_empty() && (has_dancer || !no_lyrics);
 
@@ -3628,9 +3764,10 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
             0 => "CHIBI · WALK",
             1 => "CHIBI · SIDE",
             2 => "CHIBI · AUTO",
+            3 => "CHIBI · MANGA",
             _ => "CHIBI · OFF",
         };
-        let ch_on = dancer_mode != 3;
+        let ch_on = dancer_mode != 4;
         let ch_w = ui.f.width(f_sm, ch_lbl) + 18;
         let ch_r = R::new(tr_r.x - 6 - ch_w, r.y, ch_w, 20);
         let ch_hov = vis > 0.25 && ui.hover(ch_r);
@@ -3670,6 +3807,14 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
             );
         }
         stage = R::new(r.x, r.y + 26, r.w, (r.h - 26).max(80));
+    }
+
+    if dancer_mode == 3 && has_dancer {
+        if is_playing || vis_moving {
+            ui.anim = true;
+        }
+        draw_launcher_chibi(ui, st, stage, None);
+        return;
     }
 
     // No lyrics for the current track:

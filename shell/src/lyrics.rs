@@ -14,6 +14,7 @@ use std::process::Command;
 const MAX_TEXT: u64 = 256 << 10;
 const MAX_LINES: usize = 2000;
 
+#[derive(Clone)]
 pub struct Line {
     /// секунда трека; у простого текста — -1
     pub at: f64,
@@ -300,7 +301,7 @@ fn from_net(artist: &str, title: &str, len: f64) -> Result<Option<String>, ()> {
     from_net_with_vid(artist, title, len, None)
 }
 
-fn from_net_with_vid(artist: &str, title: &str, len: f64, vid: Option<&str>) -> Result<Option<String>, ()> {
+pub(crate) fn from_net_with_vid(artist: &str, title: &str, len: f64, vid: Option<&str>) -> Result<Option<String>, ()> {
     let (a, t) = clean(artist, title);
     if t.is_empty() {
         return Ok(None);

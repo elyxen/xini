@@ -65,6 +65,7 @@ impl App {
             }
         }
         if self.st.modal == Some(Modal::Launcher) && self.st.launcher.is_yt_list() {
+            self.lyrics_want();
             self.dirty(&SKind::Modal);
         }
         // мигание курсора ввода — раз в полсекунды

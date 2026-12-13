@@ -317,7 +317,8 @@ impl App {
         let widget_on = self.st.set.widgets.iter().any(|w| w.on && w.kind == "lyrics");
         let popup_on = (self.st.popup_is("media") || self.st.popup_is("sound"))
             && (crate::xini_sound::lyrics_mode() || matches!(self.st.set.media_view.as_str(), "lyrics" | "both"));
-        if (!widget_on && !popup_on) || self.st.media.title.is_empty() {
+        let launcher_on = self.st.modal == Some(crate::app::Modal::Launcher) && self.st.launcher.is_yt_list();
+        if (!widget_on && !popup_on && !launcher_on) || self.st.media.title.is_empty() {
             return;
         }
         let k = crate::lyrics::key(&self.st.media);
