@@ -121,6 +121,7 @@ impl Look {
             bevel: b("bevel", base.bevel),
             cells: b("cells", base.cells),
             smooth: b("smooth", base.smooth),
+            modern_icons: b("modernIcons", base.modern_icons),
         };
         style::set(style);
         let reveal = s("reveal");

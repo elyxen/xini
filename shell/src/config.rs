@@ -165,6 +165,8 @@ pub struct Settings {
     pub icon_pixel: bool,
     /// пиксельные значки — в 4 тонах палитры, а не в своих цветах
     pub icon_tint: bool,
+    /// modern anti-aliased vector UI icons (wifi, battery, volume, power, weather…)
+    pub modern_icons: bool,
     /// свои обои (путь); пусто — пиксельные обои из палитры
     pub wallpaper: String,
     /// папка выбора обоев (walls.rs); пусто — ~/Pictures/Wallpapers, папка текущих обоев или ~/Pictures
@@ -564,6 +566,7 @@ impl Default for Settings {
             icon_theme: String::new(),
             icon_pixel: true,
             icon_tint: false,
+            modern_icons: false,
             wallpaper: String::new(),
             wall_dir: String::new(),
             wall_pixel: 1,
@@ -1064,8 +1067,8 @@ impl Settings {
     /// то, что шелл отдаёт всем модулям (~/.config/yami/style.json); те же ключи читает yami_px::look.
     /// Необязательное выкладывается, только когда задано: иначе решает пресет
     pub fn style_value(&self) -> serde_json::Value {
-        const KEYS: [&str; 21] = [
-            "preset", "palette", "accent", "tint", "glass", "lift", "inner", "light", "lang", "reveal", "revealGrain", "animations", "animSpeed", "lite", "iconTheme", "blurShell", "iconPixel", "iconTint",
+        const KEYS: [&str; 22] = [
+            "preset", "palette", "accent", "tint", "glass", "lift", "inner", "light", "lang", "reveal", "revealGrain", "animations", "animSpeed", "lite", "iconTheme", "blurShell", "iconPixel", "iconTint", "modernIcons",
             "fontShell", "fontFiles", "fontView",
         ];
         let all = serde_json::to_value(self).unwrap_or_default();

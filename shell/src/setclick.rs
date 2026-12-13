@@ -122,6 +122,7 @@ impl App {
                     "osd_bright" => s.osd_bright = !s.osd_bright,
                     "icon_pixel" => s.icon_pixel = !s.icon_pixel,
                     "icon_tint" => s.icon_tint = !s.icon_tint,
+                    "modern_icons" => s.modern_icons = !s.modern_icons,
                     "stacking" => {
                         s.stacking = !s.stacking;
                         let on = s.stacking;

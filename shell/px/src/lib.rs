@@ -9,6 +9,7 @@ pub mod i18n;
 pub mod icons;
 pub mod install;
 pub mod look;
+pub mod modern_icons;
 pub mod paths;
 pub mod style;
 pub mod theme;

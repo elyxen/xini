@@ -240,9 +240,13 @@ fn module(ui: &mut Ui, st: &State, out: &str, m: &str, x: i32, measure: bool) ->
             if !measure {
                 let r = R::new(x, 0, 26, H - 1);
                 let hov = ui.hover(r) || st.modal == Some(crate::app::Modal::Launcher);
-                for i in 0..4 {
-                    let c = if i == 0 || hov { t.red } else { t.dim };
-                    ui.cv.fill(R::new(x + 6 + (i % 2) * 8, cy - 7 + (i / 2) * 8, 6, 6), c);
+                if st.set.modern_icons {
+                    ui.cv.icon_launcher_grid(x + 6, cy - 7, 2, t.red, if hov { t.red } else { t.text });
+                } else {
+                    for i in 0..4 {
+                        let c = if i == 0 || hov { t.red } else { t.dim };
+                        ui.cv.fill(R::new(x + 6 + (i % 2) * 8, cy - 7 + (i / 2) * 8, 6, 6), c);
+                    }
                 }
                 ui.zone(r, Act::Launcher, Cur::Pointer);
             }

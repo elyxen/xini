@@ -737,6 +737,27 @@ impl<'a> Canvas<'a> {
 
     /// иконка 7×7 из битмапа клетками cell (в сглаженных стилях — со скруглением)
     pub fn icon(&mut self, name: &str, x: i32, y: i32, cell: i32, c: C) {
+        if self.style.modern_icons {
+            let src = self.eff(c);
+            let size = 7 * cell.max(1);
+            let drawn = crate::modern_icons::with_glyph(name, cell, |cov| {
+                if cov.len() != (size * size) as usize {
+                    return;
+                }
+                for j in 0..size {
+                    for i in 0..size {
+                        let v = cov[(j * size + i) as usize];
+                        if v > 0 {
+                            self.put(x + i, y + j, if v == 255 { src } else { scale_premul(src, v as f32 / 255.0) });
+                        }
+                    }
+                }
+            });
+            if drawn {
+                return;
+            }
+            return self.icon_smooth(name, x, y, cell, c);
+        }
         if self.style.smooth {
             return self.icon_smooth(name, x, y, cell, c);
         }
@@ -774,6 +795,42 @@ impl<'a> Canvas<'a> {
     /// батарейка клетками, как значки icon7: корпус 10×7 с фасками и «пипкой» (11 клеток в ширину),
     /// внутри 6 столбиков заряда; погасшие — цветом `empty`. frac > 0 зажигает хотя бы один
     pub fn battery(&mut self, x: i32, y: i32, cell: i32, frac: f32, body: C, fill: C, empty: C) {
+        if self.style.modern_icons {
+            let bw = 10 * cell;
+            let bh = 7 * cell;
+            let t = (cell / 2).max(1);
+            // Smooth rounded battery body + terminal nub in the exact same 11×7 cell footprint
+            let r = R::new(x, y, bw, bh);
+            self.fill(R::new(r.x + 2, r.y, r.w - 4, t), body);
+            self.fill(R::new(r.x + 2, r.bottom() - t, r.w - 4, t), body);
+            self.fill(R::new(r.x, r.y + 2, t, r.h - 4), body);
+            self.fill(R::new(r.right() - t, r.y + 2, t, r.h - 4), body);
+            // Corner anti-alias pixels
+            for (cx, cy) in [
+                (r.x + 1, r.y + 1),
+                (r.right() - 2, r.y + 1),
+                (r.x + 1, r.bottom() - 2),
+                (r.right() - 2, r.bottom() - 2),
+            ] {
+                self.fill(R::new(cx, cy, t, t), body);
+            }
+            // Terminal nub
+            let nub_h = (bh - 4 * cell / 2).max(3 * cell);
+            self.fill(R::new(r.right() + 1, r.y + (bh - nub_h) / 2, cell.max(2), nub_h), body);
+            // Inner background + proportional fill bar
+            let pad = t + 2;
+            let inner = R::new(r.x + pad, r.y + pad, (r.w - pad * 2).max(1), (r.h - pad * 2).max(1));
+            self.fill(inner, empty);
+            let fw = if frac <= 0.0 {
+                0
+            } else {
+                ((inner.w as f32 * frac.clamp(0.0, 1.0)).round() as i32).max(2).min(inner.w)
+            };
+            if fw > 0 {
+                self.fill(R::new(inner.x, inner.y, fw, inner.h), fill);
+            }
+            return;
+        }
         let c = |i: i32, j: i32, w: i32, h: i32| R::new(x + i * cell, y + j * cell, w * cell, h * cell);
         for r in [c(1, 0, 8, 1), c(1, 6, 8, 1), c(0, 1, 1, 5), c(9, 1, 1, 5), c(10, 2, 1, 3)] {
             self.fill(r, body);
@@ -783,6 +840,33 @@ impl<'a> Canvas<'a> {
             self.fill(c(2 + k, 2, 1, 3), if k < lit { fill } else { empty });
         }
     }
+    /// 4-tile launcher icon with accented top-left tile in modern vector style
+    pub fn icon_launcher_grid(&mut self, x: i32, y: i32, cell: i32, accent: C, rest: C) {
+        let cell = cell.max(1);
+        let size = 7 * cell;
+        let blit_glyph = |this: &mut Self, name: &str, col: C| -> bool {
+            let src = this.eff(col);
+            crate::modern_icons::with_glyph(name, cell, |cov| {
+                if cov.len() != (size * size) as usize {
+                    return;
+                }
+                for j in 0..size {
+                    for i in 0..size {
+                        let v = cov[(j * size + i) as usize];
+                        if v > 0 {
+                            this.put(x + i, y + j, if v == 255 { src } else { scale_premul(src, v as f32 / 255.0) });
+                        }
+                    }
+                }
+            })
+        };
+        let tl_ok = blit_glyph(self, "launcher_tl", accent);
+        let rest_ok = blit_glyph(self, "launcher_rest", rest);
+        if !tl_ok || !rest_ok {
+            self.icon("grid", x, y, cell, rest);
+        }
+    }
+
     /// иконка по центру прямоугольника
     pub fn icon_in(&mut self, name: &str, r: R, cell: i32, c: C) {
         let s = 7 * cell;

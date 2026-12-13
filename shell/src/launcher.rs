@@ -2574,6 +2574,9 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
     } else {
         (0, 0, w, h)
     };
+    if fullscreen {
+        ui.zone(R::new(0, 0, w, h), Act::CloseModal, Cur::Default);
+    }
     let fr = R::new(ox, oy, fw - 8, fh - 8);
     ui.frame(fr, true);
     // шапка
@@ -2891,6 +2894,9 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let can_folder = l.use_folders && !l.clip && l.field.text.trim().is_empty();
 
     l.tile_rects.borrow_mut().clear();
+    if !folder_open {
+        ui.zone(R::new(0, 0, w, h), Act::CloseModal, Cur::Default);
+    }
 
     // Centered search bar near the top (directly below top bar)
     let search_w = (w * 34 / 100).clamp(360, 560).min(w - 48);
@@ -2927,6 +2933,7 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
         let bot_pad = if embed_dock { dock_clear + 12 } else { 24 };
         let ph = (h - top - bot_pad).max(320);
         let panel = R::new((w - pw) / 2, top, pw, ph);
+        ui.zone(panel, Act::Block, Cur::Default);
         draw_keyword_results(ui, st, panel, true);
         if embed_dock {
             crate::dock::draw_embedded_bottom(ui, st, w, h, true);
@@ -3226,6 +3233,9 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let search_w = (drawer_w * 38 / 100).clamp(320, 500);
     let search_h = 34;
     let field = R::new((w - search_w) / 2, dy - 18, search_w, search_h);
+
+    // Clicking anywhere outside the drawer closes the launcher
+    ui.zone(R::new(0, 0, w, h), Act::CloseModal, Cur::Default);
 
     // Drawer pixel frame
     ui.frame(drawer, true);
