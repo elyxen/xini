@@ -4838,7 +4838,8 @@ pub fn smooth_bar_viz(ui: &mut Ui, raw: &[f32], active: bool) -> [f32; 5] {
         let dt = raw_dt.min(0.05);
         s.last = now;
 
-        // Average all FFT bins into 5 frequency buckets instead of sampling 5 spiky single bins
+        // Peak-biased buckets + progressive treble tilt so all 5 bars rise evenly to full height
+        const WEIGHTS: [f32; 5] = [0.95, 1.12, 1.32, 1.54, 1.75];
         let mut buckets = [0.0f32; 5];
         if active && !raw.is_empty() {
             let n = raw.len();
@@ -4846,32 +4847,39 @@ pub fn smooth_bar_viz(ui: &mut Ui, raw: &[f32], active: bool) -> [f32; 5] {
                 let lo = (i * n) / 5;
                 let hi = (((i + 1) * n) / 5).max(lo + 1).min(n);
                 let mut sum = 0.0f32;
+                let mut peak = 0.0f32;
                 let mut cnt = 0usize;
                 for &v in &raw[lo..hi] {
-                    sum += v.clamp(0.0, 1.0);
+                    let vc = v.clamp(0.0, 1.0);
+                    sum += vc;
+                    if vc > peak {
+                        peak = vc;
+                    }
                     cnt += 1;
                 }
-                *b = if cnt > 0 { sum / cnt as f32 } else { 0.0 };
+                let avg = if cnt > 0 { sum / cnt as f32 } else { 0.0 };
+                let mixed = peak * 0.60 + avg * 0.40;
+                *b = (mixed * WEIGHTS[i]).clamp(0.0, 1.0);
             }
         }
 
-        let atk_k = 1.0 - (-7.0 * dt).exp();
-        let dec_k = 1.0 - (-3.5 * dt).exp();
+        let atk_k = 1.0 - (-10.5 * dt).exp();
+        let dec_k = 1.0 - (-3.8 * dt).exp();
 
         for i in 0..5 {
             let target = if active && !raw.is_empty() {
                 let c = buckets[i];
                 let l = buckets[i.saturating_sub(1)];
                 let r = buckets[(i + 1).min(4)];
-                let blended = (l * 0.15 + c * 0.70 + r * 0.15).clamp(0.0, 1.0);
-                if blended < 0.02 { 0.0 } else { (blended * 0.90).clamp(0.0, 1.0) }
+                let blended = (l * 0.14 + c * 0.72 + r * 0.14).clamp(0.0, 1.0);
+                if blended < 0.018 { 0.0 } else { blended.powf(0.75).clamp(0.0, 1.0) }
             } else {
                 0.0
             };
 
             let cur = s.bars[i];
             let diff = target - cur;
-            if active && diff.abs() < 0.015 && target > 0.0 {
+            if active && diff.abs() < 0.014 && target > 0.0 {
                 continue;
             }
             let k = if target > cur { atk_k } else { dec_k };
