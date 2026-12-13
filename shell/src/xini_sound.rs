@@ -1570,6 +1570,32 @@ fn launcher_sfx_source(st: &State, preview_title: Option<&str>, t: f32) -> (Vec<
     (split_clean(pool[seq % pool.len()]), t % dur, dur, seq * 5)
 }
 
+fn group_manga_phrases(words: &[String], max_chars: usize, max_chunks: usize) -> Vec<String> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for w in words {
+        if cur.is_empty() {
+            cur.push_str(w);
+        } else if cur.chars().count() + 1 + w.chars().count() <= max_chars {
+            cur.push_str(" ");
+            cur.push_str(w);
+        } else if chunks.len() + 1 < max_chunks {
+            chunks.push(std::mem::take(&mut cur));
+            cur.push_str(w);
+        } else if cur.chars().count() + 1 + w.chars().count() <= max_chars + 8 {
+            cur.push_str(" ");
+            cur.push_str(w);
+        }
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
 pub fn draw_launcher_chibi(ui: &mut Ui, st: &State, slot: R, preview_title: Option<&str>) {
     if !dancer_has_frames() || slot.h < 96 || slot.w < 96 {
         return;
@@ -1578,63 +1604,108 @@ pub fn draw_launcher_chibi(ui: &mut Ui, st: &State, slot: R, preview_title: Opti
     let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
     let pink = C::hex(0xF4A7BE);
 
-    // Draw chibi girl big and centered
     draw_chibi_stage(ui, st, slot, 0.98, t, pink, false, false);
 
-    // Manga SFX word pops alternating left & right around her (like BZZZ in manga panels)
-    let (words, local_t, dur, seed) = launcher_sfx_source(st, preview_title, t);
+    let (words, local_t, dur, _seed) = launcher_sfx_source(st, preview_title, t);
     if words.is_empty() {
         return;
     }
 
-    let n = words.len();
-    let step = (dur / (n as f32 + 0.55)).clamp(0.30, 0.95);
-    let life = (step * 2.55).clamp(1.05, 2.2);
+    let wide = slot.w >= 480;
+    let phrases = group_manga_phrases(&words, if wide { 16 } else { 12 }, if wide { 6 } else { 4 });
+    let n = phrases.len();
+    if n == 0 {
+        return;
+    }
 
-    // 6 staggered manga anchor slots alternating right/left around her head & shoulders
-    // (is_right, y_pct)
-    const ANCHORS: [(bool, i32); 6] = [
-        (true,  10), // upper right
-        (false, 40), // mid left
-        (true,  68), // lower right
-        (false, 14), // upper left
-        (true,  42), // mid right
-        (false, 66), // lower left
-    ];
+    let reveal_span = (dur * 0.72).max(0.4);
+    let step = (reveal_span / n as f32).clamp(0.18, 0.85);
+    let line_fade_out = ((dur - local_t) / 0.28).clamp(0.0, 1.0);
+    let active_idx = ((local_t / step).floor() as usize).min(n - 1);
+
+    let cx = slot.x + slot.w / 2;
+    let chibi_half = (slot.h * 36 / 100).clamp(64, 118);
 
     ui.cv.push_clip(slot);
-    for (i, word) in words.iter().enumerate() {
-        let born = i as f32 * step;
-        let age = local_t - born;
-        if age < 0.0 || age > life {
-            continue;
+    if wide {
+        let left_n = n.div_ceil(2);
+        let right_n = n - left_n;
+        let left_edge = cx - chibi_half - 12;
+        let right_edge = cx + chibi_half + 12;
+        let side_w = (left_edge - (slot.x + 12)).max(110);
+
+        for (i, phrase) in phrases.iter().enumerate() {
+            let born = i as f32 * step;
+            let age = local_t - born;
+            if age < 0.0 {
+                continue;
+            }
+            let fade_in = (age / 0.14).clamp(0.0, 1.0);
+            let is_active = i == active_idx;
+            let a = (fade_in * line_fade_out).clamp(0.0, 1.0);
+            let alpha = a * a * (3.0 - 2.0 * a) * if is_active { 1.0 } else { 0.72 };
+
+            let face = if ui.f.width(font::px(24), phrase) <= side_w {
+                font::px(24)
+            } else if ui.f.width(font::px(20), phrase) <= side_w {
+                font::px(20)
+            } else {
+                font::px(16)
+            };
+            let lw = ui.f.width(face, phrase);
+
+            let (is_right, col_idx, col_len) = if i < left_n {
+                (false, i, left_n)
+            } else {
+                (true, i - left_n, right_n.max(1))
+            };
+
+            let row_h = 46;
+            let total_h = col_len as i32 * row_h;
+            let start_y = slot.y + ((slot.h - total_h) / 2).max(12);
+            let pop_y = ((1.0 - fade_in) * 8.0).round() as i32;
+            let y = (start_y + col_idx as i32 * row_h + pop_y).clamp(slot.y + 8, slot.bottom() - 32);
+
+            let x = if is_right {
+                right_edge.min(slot.right() - lw - 10)
+            } else {
+                (left_edge - lw).max(slot.x + 10)
+            };
+
+            let fill = if is_active { C::hex(0xFF94B8) } else { C::hex(0xFFF3E8) };
+            draw_manga_sfx(ui, face, x, y, phrase, fill, alpha);
         }
-        let fade_in = (age / 0.14).clamp(0.0, 1.0);
-        let fade_out = ((life - age) / 0.45).clamp(0.0, 1.0);
-        let a = fade_in.min(fade_out);
-        let alpha = a * a * (3.0 - 2.0 * a);
-
-        // Pick crisp 32px manga size, dropping to 24px only if the word is wide
+    } else {
         let max_side_w = (slot.w * 48 / 100).max(90);
-        let face = if ui.f.width(font::px(32), word) <= max_side_w {
-            font::px(32)
-        } else {
-            font::px(24)
-        };
-        let lw = ui.f.width(face, word);
-        let (is_right, y_pct) = ANCHORS[(seed + i) % ANCHORS.len()];
+        let row_h = (slot.h / (n as i32 + 1)).clamp(28, 52);
+        for (i, phrase) in phrases.iter().enumerate() {
+            let born = i as f32 * step;
+            let age = local_t - born;
+            if age < 0.0 {
+                continue;
+            }
+            let fade_in = (age / 0.14).clamp(0.0, 1.0);
+            let is_active = i == active_idx;
+            let a = (fade_in * line_fade_out).clamp(0.0, 1.0);
+            let alpha = a * a * (3.0 - 2.0 * a) * if is_active { 1.0 } else { 0.72 };
 
-        // Small pop-up bounce on entry + gentle float
-        let pop_y = ((1.0 - fade_in) * 8.0 - (age / life) * 5.0).round() as i32;
-        let x = if is_right {
-            (slot.right() - lw - 6).max(slot.x + 6)
-        } else {
-            (slot.x + 6).min(slot.right() - lw - 6)
-        };
-        let y = (slot.y + slot.h * y_pct / 100 + pop_y).clamp(slot.y + 4, slot.bottom() - 34);
-
-        let fill = if (seed + i) % 2 == 0 { C::hex(0xFF94B8) } else { C::hex(0xFFF3E8) };
-        draw_manga_sfx(ui, face, x, y, word, fill, alpha);
+            let face = if ui.f.width(font::px(22), phrase) <= max_side_w {
+                font::px(22)
+            } else {
+                font::px(16)
+            };
+            let lw = ui.f.width(face, phrase);
+            let is_right = i % 2 == 1;
+            let pop_y = ((1.0 - fade_in) * 6.0).round() as i32;
+            let x = if is_right {
+                (slot.right() - lw - 6).max(slot.x + 6)
+            } else {
+                (slot.x + 6).min(slot.right() - lw - 6)
+            };
+            let y = (slot.y + 10 + i as i32 * row_h + pop_y).clamp(slot.y + 4, slot.bottom() - 28);
+            let fill = if is_active { C::hex(0xFF94B8) } else { C::hex(0xFFF3E8) };
+            draw_manga_sfx(ui, face, x, y, phrase, fill, alpha);
+        }
     }
     ui.cv.pop_clip();
 }
@@ -2911,9 +2982,10 @@ fn draw_lyrics_mode(
         0 => "CHIBI · WALK",
         1 => "CHIBI · SIDE",
         2 => "CHIBI · AUTO",
+        3 => "CHIBI · MANGA",
         _ => "CHIBI · OFF",
     };
-    let ch_on = p_dmode != 3;
+    let ch_on = p_dmode != 4;
     let ch_w = ui.f.width(f_sm, ch_lbl) + 20;
     let ch_r = R::new(tr_r.x - 6 - ch_w, y - 2, ch_w, 21);
     let ch_fg = flat_btn_frame(ui, ch_r, ch_on, false, Act::XiniLyricsDancer, p);
@@ -3039,12 +3111,12 @@ fn draw_lyrics_mode(
     // ── RIGHT STAGE (~670px): Synced Glowing Lyrics + Side Chibi Dancer ─────
     let lyr_x = left.right() + 26;
     let avail_w = (stage.right() - lyr_x - 10).max(240);
-    let popup_has_chibi = p_dmode != 3 && dancer_has_frames() && avail_w >= 540;
+    let popup_has_chibi = p_dmode != 4 && dancer_has_frames() && avail_w >= 500;
     let lyr_w = if popup_has_chibi {
-        let chibi_w = 216;
-        let chibi_r = R::new(stage.right() - chibi_w - 8, stage.y + 24, chibi_w, (stage.h - 48).max(160));
+        let chibi_w = (avail_w * 44 / 100).clamp(270, 320);
+        let chibi_r = R::new(stage.right() - chibi_w - 4, stage.y + 4, chibi_w, (stage.h - 8).max(200));
         draw_chibi_stage(ui, st, chibi_r, 0.96, p_dt, p.accent, false, true);
-        (avail_w - chibi_w - 14).max(240)
+        (avail_w - chibi_w - 12).max(260)
     } else {
         avail_w
     };
@@ -3391,7 +3463,7 @@ fn load_dancer_mode() -> u8 {
     std::fs::read_to_string(dancer_mode_path())
         .ok()
         .and_then(|s| s.trim().parse::<u8>().ok())
-        .filter(|m| *m <= 3)
+        .filter(|m| *m <= 4)
         .unwrap_or(0)
 }
 

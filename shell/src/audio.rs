@@ -405,7 +405,7 @@ fn viz_thread(tx: Sender<Msg>) {
                 }
                 let Ok(mut c) = crate::proc::owned(
                     Command::new("parec")
-                        .args(["--raw", "--format=s16le", "--rate=44100", "--channels=1", "--latency-msec=12", "-d", "@DEFAULT_MONITOR@"])
+                        .args(["--raw", "--format=s16le", "--rate=48000", "--channels=1", "--latency-msec=50", "-d", "@DEFAULT_MONITOR@"])
                         .stdout(Stdio::piped())
                         .stderr(Stdio::null()),
                 )
