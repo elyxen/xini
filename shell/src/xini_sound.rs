@@ -43,6 +43,7 @@ struct UiState {
     viz_mode: u8,
     /// Frame-smoothed display bars & peak-hold markers
     smooth_bars: [f32; audio::BANDS],
+    side_bars: [f32; audio::BANDS],
     peaks: [f32; audio::BANDS],
     /// Smooth 0..1 transition between paused and playing
     play_p: f32,
@@ -114,6 +115,7 @@ impl Default for UiState {
             panel: 0,
             viz_mode: 0,
             smooth_bars: [0.0; audio::BANDS],
+            side_bars: [0.0; audio::BANDS],
             peaks: [0.0; audio::BANDS],
             play_p: 0.0,
             shuffle: false,
@@ -1712,6 +1714,7 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
         loop_idx,
         quit_target,
         bars,
+        side_bars,
         peaks,
         play_p,
         dial_img,
@@ -1842,26 +1845,62 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
             s.play_p = target_play;
         }
 
-        let atk_k = 1.0 - (-34.0 * dt).exp();
-        let dec_k = 1.0 - (-12.0 * dt).exp();
-        let peak_fall = 0.65 * dt;
+        // Calm, fluid time constants matching the desktop widget across 60/120/144/180Hz
+        let atk_k = 1.0 - (-16.0 * dt).exp();
+        let dec_k = 1.0 - (-6.0 * dt).exp();
+        let peak_fall = 0.42 * dt;
 
         for i in 0..audio::BANDS {
             let target = if audio_live {
-                st.viz.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0)
+                let c = st.viz.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let l = st.viz.get(i.saturating_sub(1)).copied().unwrap_or(c).clamp(0.0, 1.0);
+                let rt = st.viz.get((i + 1).min(audio::BANDS - 1)).copied().unwrap_or(c).clamp(0.0, 1.0);
+                let blended = (l * 0.16 + c * 0.68 + rt * 0.16).clamp(0.0, 1.0);
+                if blended < 0.015 { 0.0 } else { blended }
             } else {
                 0.0
             };
             let cur = s.smooth_bars[i];
-            let k = if target > cur { atk_k } else { dec_k };
-            let next = (cur + (target - cur) * k).clamp(0.0, 1.0);
-            s.smooth_bars[i] = if next < 0.003 { 0.0 } else { next };
+            let diff = target - cur;
+            let next = if audio_live && diff.abs() < 0.008 && target > 0.0 {
+                cur
+            } else {
+                let k = if target > cur { atk_k } else { dec_k };
+                let v = (cur + diff * k).clamp(0.0, 1.0);
+                if v < 0.004 { 0.0 } else { v }
+            };
+            s.smooth_bars[i] = next;
 
             if next >= s.peaks[i] {
                 s.peaks[i] = next;
             } else {
                 s.peaks[i] = (s.peaks[i] - peak_fall).max(next).max(0.0);
             }
+        }
+
+        // Dedicated slower, silky-smooth envelope for the small side SPECTRUM box
+        let side_atk = 1.0 - (-6.5 * dt).exp();
+        let side_dec = 1.0 - (-3.2 * dt).exp();
+        for i in 0..audio::BANDS {
+            let target = if audio_live {
+                let c = s.smooth_bars[i];
+                let l1 = s.smooth_bars[i.saturating_sub(1)];
+                let l2 = s.smooth_bars[i.saturating_sub(2)];
+                let r1 = s.smooth_bars[(i + 1).min(audio::BANDS - 1)];
+                let r2 = s.smooth_bars[(i + 2).min(audio::BANDS - 1)];
+                let wave = (l2 * 0.10 + l1 * 0.20 + c * 0.40 + r1 * 0.20 + r2 * 0.10).clamp(0.0, 1.0);
+                if wave < 0.018 { 0.0 } else { (wave.powf(0.92) * 0.86).clamp(0.0, 1.0) }
+            } else {
+                0.0
+            };
+            let cur = s.side_bars[i];
+            let diff = target - cur;
+            if audio_live && diff.abs() < 0.012 && target > 0.0 {
+                continue;
+            }
+            let k = if target > cur { side_atk } else { side_dec };
+            let next = (cur + diff * k).clamp(0.0, 1.0);
+            s.side_bars[i] = if next < 0.004 { 0.0 } else { next };
         }
 
         if s.mode == ViewMode::Lyrics {
@@ -1901,6 +1940,7 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
             s.loop_idx,
             s.quit_target.clone(),
             s.smooth_bars,
+            s.side_bars,
             s.peaks,
             s.play_p,
             s.dial_img.clone(),
@@ -2028,7 +2068,7 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
         .find(|s| s.name == a.sink)
         .map(|s| audio::label(&st.set, s))
         .unwrap_or_else(|| "Default Output".into());
-    draw_spectrum_col(ui, spec_r, &bars, live_blend, audio_live, &sink_name, a, p);
+    draw_spectrum_col(ui, spec_r, &side_bars, live_blend, audio_live, &sink_name, a, p);
 
     let vsep_x = spec_r.x - 14;
     let vsep_h = inner.h.min(224);
@@ -4689,5 +4729,83 @@ fn cap_first(s: &str) -> String {
     match ch.next() {
         Some(f) => format!("{}{}", f.to_ascii_uppercase(), ch.as_str()),
         None => String::new(),
+    }
+}
+// ── Refresh-Rate-Independent Desktop Visualizer Smoother (60/120/144/180Hz) ─
+
+struct DesktopViz {
+    bars: Vec<f32>,
+    last: Instant,
+}
+
+fn dviz_map() -> &'static Mutex<std::collections::HashMap<(i32, i32), DesktopViz>> {
+    static MAP: OnceLock<Mutex<std::collections::HashMap<(i32, i32), DesktopViz>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Smooth raw FFT bars with true wall-clock `dt` attack/decay + neighbor diffusion so desktop
+/// visualizers glide identically on 60Hz, 120Hz, 144Hz, and 180Hz screens, and drop to 0% CPU at rest.
+pub fn smooth_desktop_viz(ui: &mut Ui, r: R, raw: &[f32], active: bool) -> Option<Vec<f32>> {
+    let mut map = dviz_map().lock().unwrap();
+    if map.len() > 16 {
+        map.clear();
+    }
+    let now = Instant::now();
+    let key = (r.w, r.h);
+    let entry = map.entry(key).or_insert_with(|| DesktopViz {
+        bars: Vec::new(),
+        last: now,
+    });
+
+    if active && !raw.is_empty() && entry.bars.len() != raw.len() {
+        entry.bars.resize(raw.len(), 0.0);
+    }
+    if entry.bars.is_empty() {
+        return None;
+    }
+
+    let raw_dt = now.duration_since(entry.last).as_secs_f32();
+    // Skip duplicate sub-0.5ms updates when two displays paint nearly simultaneously
+    if raw_dt >= 0.0005 {
+        let dt = raw_dt.min(0.05);
+        entry.last = now;
+
+        // Calm, fluid time constants (even gentler for tiny bar-pill visualizers)
+        let tiny = r.h <= 28 || r.w <= 64;
+        let atk_k = 1.0 - (-(if tiny { 6.5 } else { 16.0 }) * dt).exp();
+        let dec_k = 1.0 - (-(if tiny { 3.2 } else { 6.0 }) * dt).exp();
+        let n = entry.bars.len();
+
+        for i in 0..n {
+            let target = if active && !raw.is_empty() {
+                let c = raw.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let l = raw.get(i.saturating_sub(1)).copied().unwrap_or(c).clamp(0.0, 1.0);
+                let rt = raw.get((i + 1).min(n - 1)).copied().unwrap_or(c).clamp(0.0, 1.0);
+                let blended = (l * 0.16 + c * 0.68 + rt * 0.16).clamp(0.0, 1.0);
+                if blended < 0.015 { 0.0 } else { blended }
+            } else {
+                0.0
+            };
+
+            let cur = entry.bars[i];
+            let diff = target - cur;
+            // Ignore tiny micro-oscillations so bars never tremble
+            if active && diff.abs() < 0.008 && target > 0.0 {
+                continue;
+            }
+            let k = if target > cur { atk_k } else { dec_k };
+            let next = (cur + diff * k).clamp(0.0, 1.0);
+            entry.bars[i] = if next < 0.004 { 0.0 } else { next };
+        }
+    }
+
+    let any_lit = entry.bars.iter().any(|&v| v > 0.004);
+    if active || any_lit {
+        // Lock redraws to each monitor's native vsync while playing or gliding down to idle
+        ui.anim = true;
+        Some(entry.bars.clone())
+    } else {
+        entry.bars.clear();
+        None
     }
 }
