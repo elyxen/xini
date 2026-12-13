@@ -1878,6 +1878,7 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
             }
         }
 
+        mark_viz_fast(); // popup
         // Dedicated slower, silky-smooth envelope for the small side SPECTRUM box
         let side_atk = 1.0 - (-6.5 * dt).exp();
         let side_dec = 1.0 - (-3.2 * dt).exp();
@@ -4793,6 +4794,7 @@ fn dviz_map() -> &'static Mutex<std::collections::HashMap<(i32, i32), DesktopViz
 /// Smooth raw FFT bars with true wall-clock `dt` attack/decay + neighbor diffusion so desktop
 /// visualizers glide identically on 60Hz, 120Hz, 144Hz, and 180Hz screens, and drop to 0% CPU at rest.
 pub fn smooth_desktop_viz(ui: &mut Ui, r: R, raw: &[f32], active: bool) -> Option<Vec<f32>> {
+    if active { mark_viz_fast(); }
     let mut map = dviz_map().lock().unwrap();
     if map.len() > 16 {
         map.clear();
@@ -4945,4 +4947,33 @@ pub fn smooth_bar_viz(ui: &mut Ui, raw: &[f32], active: bool) -> [f32; 5] {
         ui.anim = true;
     }
     s.bars
+}
+// ── Adaptive Visualizer Rate (36Hz bar-only / 60Hz popup & empty workspace) ─
+
+static VIZ_FAST_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn viz_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Request full ~60Hz FFT updates while the Media Player popup or a desktop visualizer is visible.
+pub fn mark_viz_fast() {
+    VIZ_FAST_UNTIL_MS.store(
+        viz_now_ms().saturating_add(300),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Target `audio.rs` FFT send interval in microseconds:
+/// - 16_000 µs (~60Hz) when Media Player popup or desktop visualizer is active
+/// - 27_500 µs (~36Hz, clean 4-frame cadence on 144Hz / 5-frame on 180Hz) for top-bar-only mode
+pub fn viz_interval_us() -> u128 {
+    if viz_now_ms() <= VIZ_FAST_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        16_000
+    } else {
+        27_500
+    }
 }

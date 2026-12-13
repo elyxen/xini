@@ -433,7 +433,7 @@ fn viz_thread(tx: Sender<Msg>) {
                         *d = i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0;
                     }
                     // спектр — раз в кадр (~30 мс), а не на каждый кусок: втрое меньше работы
-                    if last_send.elapsed().as_millis() < 16 {
+                    if last_send.elapsed().as_micros() < crate::xini_sound::viz_interval_us() {
                         continue;
                     }
                     last_send = std::time::Instant::now();
