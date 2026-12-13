@@ -23,12 +23,10 @@ use std::time::Instant;
 
 pub const SIZE: (i32, i32) = (648, 478);
 pub const GRID_SIZE: (i32, i32) = (780, 560);
-pub const GRID_COLS: usize = 8;
-pub const GRID_ROWS: usize = 5;
+pub const GRID_COLS: usize = 10;
+pub const GRID_ROWS: usize = 4;
 pub const GRID_PAGE: usize = GRID_COLS * GRID_ROWS;
-pub const DRAWER_COLS: usize = 9;
-pub const DRAWER_ROWS: usize = 2;
-pub const DRAWER_PAGE: usize = DRAWER_COLS * DRAWER_ROWS;
+pub const DRAWER_COLS: usize = 10;
 const ROW: i32 = 30;
 pub const ROWS: usize = 11;
 
@@ -203,21 +201,7 @@ fn score(hay: &str, q: &str) -> i32 {
         }
         return 60;
     }
-    let qc: Vec<char> = q.chars().collect();
-    if qc.len() < 4 || hay.chars().count() > 28 {
-        return 0;
-    }
-    let mut j = 0;
-    for ch in hay.chars() {
-        if j < qc.len() && ch == qc[j] {
-            j += 1;
-        }
-    }
-    if j == qc.len() {
-        20
-    } else {
-        0
-    }
+    0
 }
 
 impl LState {
@@ -324,24 +308,37 @@ impl LState {
                 }
             }
         } else {
-            let mut scored: Vec<(f32, usize)> = vec![];
+            let mut primary: Vec<(f32, usize)> = vec![];
+            let mut generic_only: Vec<(f32, usize)> = vec![];
             for (i, a) in apps.iter().enumerate() {
-                let s = (score(&a.name, &q) as f32)
-                    .max(score(&a.generic, &q) as f32 * 0.7)
-                    .max(score(&a.keywords, &q) as f32 * 0.5)
-                    .max(score(&a.comment, &q) as f32 * 0.25)
-                    .max(score(&a.id, &q) as f32 * 0.6);
-                if s > 0.0 {
-                    let used = *self.counts.get(&a.id).unwrap_or(&0) as f32;
-                    scored.push((s + used.min(40.0) * if q.is_empty() { 1.0 } else { 0.25 }, i));
+                let used = *self.counts.get(&a.id).unwrap_or(&0) as f32;
+                if q.is_empty() {
+                    primary.push((1.0 + used.min(40.0), i));
+                    continue;
+                }
+                let name_s = score(&a.name, &q);
+                let id_tail = a.id.rsplit(".").next().unwrap_or(&a.id);
+                let id_s = score(id_tail, &q);
+                let direct = (name_s as f32).max(if id_s >= 80 { id_s as f32 * 0.85 } else { 0.0 });
+                if direct > 0.0 {
+                    primary.push((direct + used.min(40.0) * 0.25, i));
+                } else {
+                    let gen_s = score(&a.generic, &q);
+                    if gen_s >= 80 {
+                        generic_only.push((gen_s as f32 * 0.6 + used.min(40.0) * 0.15, i));
+                    }
                 }
             }
-            scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(apps[a.1].name.cmp(&apps[b.1].name)));
+            let cmp = |a: &(f32, usize), b: &(f32, usize)| {
+                b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(apps[a.1].name.cmp(&apps[b.1].name))
+            };
+            primary.sort_by(cmp);
+            generic_only.sort_by(cmp);
 
             if !q.is_empty() && crate::calc::looks_like(&q) {
                 out.extend(calc_item(&q));
             }
-            for (_, i) in scored.into_iter().take(80) {
+            let push_app = |out: &mut Vec<Item>, i: usize| {
                 let a = &apps[i];
                 out.push(Item {
                     kind: Kind::App(i),
@@ -349,16 +346,11 @@ impl LState {
                     sub: if a.generic.is_empty() { a.comment.clone() } else { a.generic.clone() },
                     icon: a.icon.clone(),
                 });
+            };
+            for (_, i) in primary.into_iter().take(80) {
+                push_app(&mut out, i);
             }
             if !q.is_empty() {
-                for w in wins.iter().filter(|w| score(&w.title, &q) >= 60 || score(&w.app_id, &q) >= 60).take(8) {
-                    out.push(Item {
-                        kind: Kind::Win(w.id),
-                        name: w.title.clone(),
-                        sub: crate::tf!("окно · {}", "window · {}", "janela · {}", w.app_id),
-                        icon: w.app_id.clone(),
-                    });
-                }
                 for (id, name, icon) in SYS {
                     if name.to_lowercase().starts_with(&q) || crate::i18n::tr(name).to_lowercase().starts_with(&q) {
                         out.push(Item {
@@ -368,6 +360,17 @@ impl LState {
                             icon: icon.to_string(),
                         });
                     }
+                }
+                for (_, i) in generic_only.into_iter().take(24) {
+                    push_app(&mut out, i);
+                }
+                for w in wins.iter().filter(|w| score(&w.title, &q) >= 60 || score(&w.app_id, &q) >= 60).take(8) {
+                    out.push(Item {
+                        kind: Kind::Win(w.id),
+                        name: w.title.clone(),
+                        sub: crate::tf!("окно · {}", "window · {}", "janela · {}", w.app_id),
+                        icon: w.app_id.clone(),
+                    });
                 }
                 if q.chars().count() >= 3 {
                     for item in settings_items(&q, 80).into_iter().filter(|it| it.name.to_lowercase().contains(&q)).take(2) {
@@ -974,7 +977,7 @@ fn draw_grid(ui: &mut Ui, st: &State, area: R, fr: R, fx: i32) {
 
     let gap_x = 10;
     let gap_y = 10;
-    let cell_w = ((area.w - gap_x * (GRID_COLS as i32 - 1)) / GRID_COLS as i32).max(88);
+    let cell_w = ((area.w - gap_x * (GRID_COLS as i32 - 1)) / GRID_COLS as i32).max(64);
     let cell_h = ((grid_h - gap_y * (GRID_ROWS as i32 - 1)) / GRID_ROWS as i32).max(74);
     let total_w = cell_w * GRID_COLS as i32 + gap_x * (GRID_COLS as i32 - 1);
     let ox = area.x + (area.w - total_w) / 2;
@@ -1096,7 +1099,7 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let n = l.items.len();
 
     // Centered GNOME-style search bar near the top (directly below top bar)
-    let search_w = (w * 32 / 100).clamp(340, 520).min(w - 48);
+    let search_w = (w * 36 / 100).clamp(380, 580).min(w - 48);
     let search_h = 36;
     let search_x = (w - search_w) / 2;
     let search_y = (h * 4 / 100).clamp(18, 42);
@@ -1130,13 +1133,13 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let stage_bot = hint_y - pager_h - 14;
     let stage_h = (stage_bot - stage_top).max(180);
 
-    let side_pad = (w * 7 / 100).clamp(28, 140);
-    let avail_w = (w - side_pad * 2).min(1180).max(560);
+    let side_pad = (w * 4 / 100).clamp(24, 96);
+    let avail_w = (w - side_pad * 2).min(1720).max(640);
 
-    let gap_x = (avail_w / 90).clamp(10, 14);
-    let gap_y = (stage_h / 54).clamp(10, 14);
-    let cell_w = ((avail_w - gap_x * (GRID_COLS as i32 - 1)) / GRID_COLS as i32).clamp(92, 134);
-    let cell_h = ((stage_h - gap_y * (GRID_ROWS as i32 - 1)) / GRID_ROWS as i32).clamp(84, 110);
+    let gap_x = (avail_w / 105).clamp(10, 18);
+    let gap_y = (stage_h / 46).clamp(12, 20);
+    let cell_w = ((avail_w - gap_x * (GRID_COLS as i32 - 1)) / GRID_COLS as i32).clamp(96, 156);
+    let cell_h = ((stage_h - gap_y * (GRID_ROWS as i32 - 1)) / GRID_ROWS as i32).clamp(92, 132);
 
     // Center the active grid cleanly on screen (if fewer than 5 rows fit, center those rows vertically)
     let used_cols = if pages == 1 && on_page < GRID_COLS { on_page } else { GRID_COLS };
@@ -1146,12 +1149,12 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let ox = (w - grid_w) / 2;
     let oy = stage_top + ((stage_h - grid_h) / 2).max(0);
 
-    let icon_sz = if cell_h >= 102 {
+    let icon_sz = if cell_h >= 116 {
+        52
+    } else if cell_h >= 100 {
         48
-    } else if cell_h >= 92 {
-        44
     } else {
-        36
+        40
     };
 
     for (slot, it) in l.items.iter().enumerate().skip(start).take(GRID_PAGE) {
@@ -1249,7 +1252,7 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
         "Enter — launch · ←↑↓→ — select · = calc · > cmd · / files · ? settings · Tab — clipboard · Esc — close"
     };
     let final_hint_y = (oy + grid_h + if pages > 1 { 38 } else { 18 }).min(hint_y);
-    ui.text_center(PX, R::new(24, final_hint_y, w - 48, 20), hint, t.text_faint);
+    ui.text_center(PX, R::new(24, final_hint_y, w - 48, 20), hint, t.text_dim);
 }
 fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let t = ui.t;
@@ -1260,7 +1263,7 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let rows = drawer_rows(st);
     let per_page = DRAWER_COLS * rows;
     let dock_clear = 74;
-    let drawer_w = (w * 74 / 100).clamp(680, 1040).min(w - 32);
+    let drawer_w = (w * 86 / 100).clamp(760, 1480).min(w - 48);
     let target_h = match rows {
         2 => 256,
         3 => 348,
@@ -1272,7 +1275,7 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let drawer = R::new(dx, dy, drawer_w, drawer_h);
 
     // Floating search pill overlapping the top edge of the drawer
-    let search_w = (drawer_w * 42 / 100).clamp(280, 420);
+    let search_w = (drawer_w * 38 / 100).clamp(320, 500);
     let search_h = 34;
     let field = R::new((w - search_w) / 2, dy - 18, search_w, search_h);
 

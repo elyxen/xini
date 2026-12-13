@@ -131,8 +131,8 @@ impl App {
                 SKind::Bar => crate::bar::draw(&mut ui, st, &s.output, w, h),
                 SKind::Dim => {
                     // затемнение цветом фона темы, а не чёрным: стол остаётся виден
-                    let a = if st.modal == Some(crate::app::Modal::Launcher) && !st.launcher.clip && matches!(st.set.launcher_layout.as_str(), "float" | "drawer") {
-                        st.set.dim
+                    let a = if st.modal == Some(crate::app::Modal::Launcher) {
+                        st.set.launcher_dim
                     } else if matches!(st.modal, Some(crate::app::Modal::Settings | crate::app::Modal::Walls)) {
                         st.set.dim * 0.7
                     } else {
@@ -179,6 +179,13 @@ impl App {
                 vec![]
             } else if let SKind::Title(_) = s.kind {
                 s.input.clone().unwrap_or_else(|| vec![R::new(0, 0, s.w, s.h)])
+            } else if s.kind == SKind::Dim
+                && st.modal == Some(Modal::Launcher)
+                && !st.launcher.clip
+                && st.set.launcher_layout == "float"
+                && st.set.launcher_dim > 0.005
+            {
+                vec![R::new(0, 0, s.w, s.h)]
             } else {
                 std::mem::take(&mut ui.cv.blur)
             };
