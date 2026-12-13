@@ -291,6 +291,20 @@ impl App {
                     s.media_viz = cycle(&l, &s.media_viz).into();
                     self.media_sync();
                 }
+                "launcher_layout" => {
+                    s.launcher_layout = match s.launcher_layout.as_str() {
+                        "list" => "float",
+                        "float" => "drawer",
+                        _ => "list",
+                    }.into();
+                }
+                "drawer_rows" => {
+                    s.drawer_rows = match s.drawer_rows {
+                        2 => 3,
+                        3 => 4,
+                        _ => 2,
+                    };
+                }
                 "tray_mode" => {
                     s.tray_mode = if s.tray_mode == "arrow" { "icons" } else { "arrow" }.into();
                     self.settings_changed();

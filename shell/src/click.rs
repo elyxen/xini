@@ -145,6 +145,14 @@ impl App {
             Act::LPin(i) => self.launcher_pin(i),
             Act::LDel(i) => self.launcher_del(i),
             Act::LWipe => self.launcher_wipe(),
+            Act::LPage(p) => {
+                let n = self.st.launcher.items.len();
+                if n > 0 {
+                    let per = crate::launcher::page_size(&self.st);
+                    self.st.launcher.cur = (p * per).min(n - 1);
+                    self.dirty(&SKind::Modal);
+                }
+            }
             Act::PowerDo(i) => self.power_do(i),
             // ── меню ────────────────────────────────────────────────────────
             Act::Menu(i) => self.menu_pick(i),
@@ -392,12 +400,24 @@ impl App {
                 self.st.cal_month += if up { -1 } else { 1 };
                 self.dirty(&SKind::Popup);
             }
-            Act::LRun(_) => {
+            Act::LRun(_) | Act::LPage(_) => {
                 let n = self.st.launcher.items.len();
                 if n > 0 {
-                    let c = self.st.launcher.cur as i32 + if up { -1 } else { 1 };
-                    self.st.launcher.cur = c.clamp(0, n as i32 - 1) as usize;
-                    self.st.launcher.keep_visible();
+                    if crate::launcher::is_grid(&self.st) {
+                        let per = crate::launcher::page_size(&self.st);
+                        let page = self.st.launcher.cur / per;
+                        let pages = n.div_ceil(per);
+                        let next = if up {
+                            page.saturating_sub(1)
+                        } else {
+                            (page + 1).min(pages.saturating_sub(1))
+                        };
+                        self.st.launcher.cur = (next * per).min(n - 1);
+                    } else {
+                        let c = self.st.launcher.cur as i32 + if up { -1 } else { 1 };
+                        self.st.launcher.cur = c.clamp(0, n as i32 - 1) as usize;
+                        self.st.launcher.keep_visible();
+                    }
                     self.dirty(&SKind::Modal);
                 }
             }

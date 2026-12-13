@@ -411,6 +411,9 @@ pub struct Settings {
     pub media_viz: String,
     /// что показывает всплывашка музыки: cover | lyrics | both | minimal (#13)
     pub media_view: String,
+    /// вид меню программ: list (список) | grid (сетка плиток)
+    pub launcher_layout: String,
+    pub drawer_rows: u8,
     /// свои имена звуковых устройств: имя PipeWire (`pactl list sinks`) → как показывать
     pub audio_names: std::collections::BTreeMap<String, String>,
     /// портал: диалог файлов yami-files (иначе GTK)
@@ -692,6 +695,8 @@ impl Default for Settings {
             bt_reconnect: true,
             media_viz: "bars".into(),
             media_view: "cover".into(),
+            launcher_layout: "list".into(),
+            drawer_rows: 3,
             audio_names: Default::default(),
             portal_files: true,
             update_check: true,
@@ -801,6 +806,13 @@ impl Settings {
         if !MEDIA_VIEWS.iter().any(|(k, _)| *k == self.media_view) {
             self.media_view = "cover".into();
         }
+        if self.launcher_layout == "grid" {
+            self.launcher_layout = "float".into();
+        }
+        if !matches!(self.launcher_layout.as_str(), "list" | "float" | "drawer") {
+            self.launcher_layout = "list".into();
+        }
+        self.drawer_rows = self.drawer_rows.clamp(2, 4);
         if !crate::notif::POS.iter().any(|(k, _)| *k == self.notif_pos) {
             self.notif_pos = "top-right".into();
         }

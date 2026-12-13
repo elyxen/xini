@@ -28,6 +28,7 @@ pub enum Act {
     LPin(usize),
     LDel(usize),
     LWipe,
+    LPage(usize),
     // питание
     PowerDo(usize),
     // настройки

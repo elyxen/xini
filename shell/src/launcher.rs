@@ -26,23 +26,46 @@ pub const GRID_SIZE: (i32, i32) = (780, 560);
 pub const GRID_COLS: usize = 8;
 pub const GRID_ROWS: usize = 5;
 pub const GRID_PAGE: usize = GRID_COLS * GRID_ROWS;
+pub const DRAWER_COLS: usize = 9;
+pub const DRAWER_ROWS: usize = 2;
+pub const DRAWER_PAGE: usize = DRAWER_COLS * DRAWER_ROWS;
 const ROW: i32 = 30;
 pub const ROWS: usize = 11;
 
 pub fn size_for(set: &config::Settings, clip: bool) -> (i32, i32) {
-    if !clip && set.launcher_layout == "grid" {
+    if !clip && matches!(set.launcher_layout.as_str(), "float" | "drawer") {
         GRID_SIZE
     } else {
         SIZE
     }
 }
 
-pub fn is_grid(st: &State) -> bool {
-    if st.set.launcher_layout != "grid" || st.launcher.clip {
+pub fn is_drawer(st: &State) -> bool {
+    if st.set.launcher_layout != "drawer" || st.launcher.clip {
         return false;
     }
     let q = st.launcher.field.text.trim();
     !matches!(q.chars().next(), Some('=' | '>' | '/' | '?'))
+}
+
+pub fn is_grid(st: &State) -> bool {
+    if !matches!(st.set.launcher_layout.as_str(), "float" | "drawer") || st.launcher.clip {
+        return false;
+    }
+    let q = st.launcher.field.text.trim();
+    !matches!(q.chars().next(), Some('=' | '>' | '/' | '?'))
+}
+
+pub fn grid_cols(st: &State) -> usize {
+    if is_drawer(st) { DRAWER_COLS } else { GRID_COLS }
+}
+
+pub fn drawer_rows(st: &State) -> usize {
+    st.set.drawer_rows.clamp(2, 4) as usize
+}
+
+pub fn page_size(st: &State) -> usize {
+    if is_drawer(st) { DRAWER_COLS * drawer_rows(st) } else { GRID_PAGE }
 }
 /// миниатюра картинки из буфера в строке списка
 const TW: i32 = 48;
@@ -167,17 +190,23 @@ fn score(hay: &str, q: &str) -> i32 {
     if q.is_empty() {
         return 1;
     }
+    if hay == q {
+        return 120;
+    }
     if hay.starts_with(q) {
         return 100;
     }
     if let Some(i) = hay.find(q) {
         let prev = hay[..i].chars().last();
-        if matches!(prev, Some(' ') | Some('-') | Some('_') | Some('.')) {
+        if prev.is_some_and(|c| " -_.".contains(c)) {
             return 80;
         }
         return 60;
     }
     let qc: Vec<char> = q.chars().collect();
+    if qc.len() < 4 || hay.chars().count() > 28 {
+        return 0;
+    }
     let mut j = 0;
     for ch in hay.chars() {
         if j < qc.len() && ch == qc[j] {
@@ -284,7 +313,7 @@ impl LState {
             }
             let same = |n: &str| self.pins.iter().any(|p| p.name == n || (n.chars().count() > 40 && p.name.starts_with(&n.chars().take(40).collect::<String>())));
             for l in &self.clip_lines {
-                let name = l.split_once('\t').map(|x| x.1).unwrap_or(l).split_whitespace().collect::<Vec<_>>().join(" ");
+                let name = l.split_once("	").map(|x| x.1).unwrap_or(l).split_whitespace().collect::<Vec<_>>().join(" ");
                 if (!q.is_empty() && !name.to_lowercase().contains(&q)) || same(&name) {
                     continue;
                 }
@@ -298,36 +327,53 @@ impl LState {
             let mut scored: Vec<(f32, usize)> = vec![];
             for (i, a) in apps.iter().enumerate() {
                 let s = (score(&a.name, &q) as f32)
-                    .max(score(&a.generic, &q) as f32 * 0.8)
-                    .max(score(&a.keywords, &q) as f32 * 0.6)
-                    .max(score(&a.comment, &q) as f32 * 0.3)
-                    .max(score(&a.id, &q) as f32 * 0.5);
+                    .max(score(&a.generic, &q) as f32 * 0.7)
+                    .max(score(&a.keywords, &q) as f32 * 0.5)
+                    .max(score(&a.comment, &q) as f32 * 0.25)
+                    .max(score(&a.id, &q) as f32 * 0.6);
                 if s > 0.0 {
                     let used = *self.counts.get(&a.id).unwrap_or(&0) as f32;
                     scored.push((s + used.min(40.0) * if q.is_empty() { 1.0 } else { 0.25 }, i));
                 }
             }
             scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(apps[a.1].name.cmp(&apps[b.1].name)));
-            if !q.is_empty() {
-                if crate::calc::looks_like(&q) {
-                    out.extend(calc_item(&q));
-                }
-                for (id, name, icon) in SYS {
-                    if score(name, &q) >= 60 || score(crate::i18n::tr(name), &q) >= 60 {
-                        out.push(Item { kind: Kind::Sys(id), name: name.to_string(), sub: "система".into(), icon: icon.to_string() });
-                    }
-                }
+
+            if !q.is_empty() && crate::calc::looks_like(&q) {
+                out.extend(calc_item(&q));
             }
             for (_, i) in scored.into_iter().take(80) {
                 let a = &apps[i];
-                out.push(Item { kind: Kind::App(i), name: a.name.clone(), sub: if a.generic.is_empty() { a.comment.clone() } else { a.generic.clone() }, icon: a.icon.clone() });
+                out.push(Item {
+                    kind: Kind::App(i),
+                    name: a.name.clone(),
+                    sub: if a.generic.is_empty() { a.comment.clone() } else { a.generic.clone() },
+                    icon: a.icon.clone(),
+                });
             }
             if !q.is_empty() {
-                // открытые окна — по заголовку и программе; после программ: запуск чаще
                 for w in wins.iter().filter(|w| score(&w.title, &q) >= 60 || score(&w.app_id, &q) >= 60).take(8) {
-                    out.push(Item { kind: Kind::Win(w.id), name: w.title.clone(), sub: crate::tf!("окно · {}", "window · {}", "janela · {}", w.app_id), icon: w.app_id.clone() });
+                    out.push(Item {
+                        kind: Kind::Win(w.id),
+                        name: w.title.clone(),
+                        sub: crate::tf!("окно · {}", "window · {}", "janela · {}", w.app_id),
+                        icon: w.app_id.clone(),
+                    });
                 }
-                out.extend(settings_items(&q, 60).into_iter().take(3));
+                for (id, name, icon) in SYS {
+                    if name.to_lowercase().starts_with(&q) || crate::i18n::tr(name).to_lowercase().starts_with(&q) {
+                        out.push(Item {
+                            kind: Kind::Sys(id),
+                            name: name.to_string(),
+                            sub: "система".into(),
+                            icon: icon.to_string(),
+                        });
+                    }
+                }
+                if q.chars().count() >= 3 {
+                    for item in settings_items(&q, 80).into_iter().filter(|it| it.name.to_lowercase().contains(&q)).take(2) {
+                        out.push(item);
+                    }
+                }
             }
         }
         self.items = out;
@@ -647,6 +693,8 @@ impl App {
 
     pub fn launcher_key(&mut self, e: &KeyEvent) {
         let grid = is_grid(&self.st);
+        let cols = grid_cols(&self.st);
+        let per = page_size(&self.st);
         let l = &mut self.st.launcher;
         let n = l.items.len();
         match e.keysym {
@@ -664,7 +712,7 @@ impl App {
             Keysym::Down => {
                 if grid {
                     if n > 0 {
-                        let next = l.cur + GRID_COLS;
+                        let next = l.cur + cols;
                         l.cur = if next < n { next } else { n - 1 };
                     }
                 } else {
@@ -673,7 +721,7 @@ impl App {
             }
             Keysym::Up => {
                 if grid {
-                    l.cur = l.cur.saturating_sub(GRID_COLS);
+                    l.cur = l.cur.saturating_sub(cols);
                 } else {
                     l.cur = l.cur.saturating_sub(1);
                 }
@@ -681,7 +729,7 @@ impl App {
             Keysym::Page_Down => {
                 if grid {
                     if n > 0 {
-                        let next = (l.cur / GRID_PAGE + 1) * GRID_PAGE;
+                        let next = (l.cur / per + 1) * per;
                         l.cur = if next < n { next } else { n - 1 };
                     }
                 } else {
@@ -690,8 +738,8 @@ impl App {
             }
             Keysym::Page_Up => {
                 if grid {
-                    let page = l.cur / GRID_PAGE;
-                    l.cur = page.saturating_sub(1) * GRID_PAGE;
+                    let page = l.cur / per;
+                    l.cur = page.saturating_sub(1) * per;
                 } else {
                     l.cur = l.cur.saturating_sub(10);
                 }
@@ -763,6 +811,10 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let t = ui.t;
     let l = &st.launcher;
     let fullscreen = w > SIZE.0 + 180 && h > SIZE.1 + 100;
+    if fullscreen && is_drawer(st) {
+        draw_bottom_drawer(ui, st, w, h);
+        return;
+    }
     if fullscreen && is_grid(st) {
         draw_fullscreen_grid(ui, st, w, h);
         return;
@@ -1110,25 +1162,14 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
 
         let cur = slot == l.cur;
         let hov = ui.hover(r);
-        let bg = if cur {
-            t.selection
-        } else if hov {
-            t.surface_hi
-        } else {
-            t.surface
-        };
-        let bd = if cur {
-            t.red
-        } else if hov {
-            t.text_faint
-        } else {
-            t.border
-        };
-
-        // Crisp pixel app box tile
-        ui.cv.pxbox(r, &BoxStyle::new(bg, bd).bevel(cur));
-        if cur {
-            ui.cv.fill(R::new(r.x + 2, r.y + 1, r.w - 4, 2), t.ember);
+        // Concept 1 (Floating Icons): borderless by default; box only on active/hover
+        if cur || hov {
+            let bg = if cur { t.selection } else { t.surface_hi };
+            let bd = if cur { t.red } else { t.border };
+            ui.cv.pxbox(r, &BoxStyle::new(bg, bd).bevel(cur));
+            if cur {
+                ui.cv.fill(R::new(r.x + 2, r.y + 1, r.w - 4, 2), t.ember);
+            }
         }
         ui.zone(r, Act::LRun(slot), Cur::Pointer);
 
@@ -1209,4 +1250,132 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
     };
     let final_hint_y = (oy + grid_h + if pages > 1 { 38 } else { 18 }).min(hint_y);
     ui.text_center(PX, R::new(24, final_hint_y, w - 48, 20), hint, t.text_faint);
+}
+fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
+    let t = ui.t;
+    let l = &st.launcher;
+    let n = l.items.len();
+
+    // Concept 2 (Sleek Bottom Drawer): anchored right above bottom dock, leaving top ~75% open
+    let rows = drawer_rows(st);
+    let per_page = DRAWER_COLS * rows;
+    let dock_clear = 74;
+    let drawer_w = (w * 74 / 100).clamp(680, 1040).min(w - 32);
+    let target_h = match rows {
+        2 => 256,
+        3 => 348,
+        _ => 436,
+    };
+    let drawer_h = target_h.min(h - dock_clear - 56).max(200);
+    let dx = (w - drawer_w) / 2;
+    let dy = (h - dock_clear - drawer_h).max(48);
+    let drawer = R::new(dx, dy, drawer_w, drawer_h);
+
+    // Floating search pill overlapping the top edge of the drawer
+    let search_w = (drawer_w * 42 / 100).clamp(280, 420);
+    let search_h = 34;
+    let field = R::new((w - search_w) / 2, dy - 18, search_w, search_h);
+
+    // Drawer pixel frame
+    ui.frame(drawer, true);
+    ui.field(field, &l.field, "Type to search…", true, false, Act::Block);
+
+    if n == 0 {
+        ui.text_center(PX, R::new(drawer.x, drawer.y + drawer.h / 2 - 10, drawer.w, 20), "ничего не нашлось", t.text_faint);
+        return;
+    }
+
+    let pages = n.div_ceil(per_page);
+    let page = (l.cur / per_page).min(pages.saturating_sub(1));
+    let start = page * per_page;
+
+    let pad_x = 18;
+    let inner_top = field.bottom() + 10;
+    let pager_h = if pages > 1 { 26 } else { 10 };
+    let inner_h = (drawer.bottom() - inner_top - pager_h).max(120);
+    let inner_w = drawer.w - pad_x * 2;
+
+    let gap_x = 8;
+    let gap_y = 8;
+    let cell_w = ((inner_w - gap_x * (DRAWER_COLS as i32 - 1)) / DRAWER_COLS as i32).max(68);
+    let cell_h = ((inner_h - gap_y * (rows as i32 - 1)) / rows as i32).max(64);
+    let grid_w = cell_w * DRAWER_COLS as i32 + gap_x * (DRAWER_COLS as i32 - 1);
+    let grid_h = cell_h * rows as i32 + gap_y * (rows as i32 - 1);
+    let ox = drawer.x + (drawer.w - grid_w) / 2;
+    let oy = inner_top + ((inner_h - grid_h) / 2).max(0);
+    let icon_sz = if cell_h >= 84 { 40 } else { 32 };
+
+    for (slot, it) in l.items.iter().enumerate().skip(start).take(per_page) {
+        let local = slot - start;
+        let col = (local % DRAWER_COLS) as i32;
+        let row = (local / DRAWER_COLS) as i32;
+        let r = R::new(ox + col * (cell_w + gap_x), oy + row * (cell_h + gap_y), cell_w, cell_h);
+
+        let cur = slot == l.cur;
+        let hov = ui.hover(r);
+        if cur || hov {
+            let bg = if cur { t.selection } else { t.surface_hi };
+            let bd = if cur { t.red } else { t.border };
+            ui.cv.pxbox(r, &BoxStyle::new(bg, bd).bevel(cur));
+            if cur {
+                ui.cv.fill(R::new(r.x + 2, r.y + 1, r.w - 4, 2), t.ember);
+            }
+        }
+        ui.zone(r, Act::LRun(slot), Cur::Pointer);
+
+        let iy = r.y + ((cell_h - icon_sz - 22) / 2).clamp(6, 12);
+        match &it.kind {
+            Kind::App(_) | Kind::Win(_) => {
+                let ix = r.x + (r.w - icon_sz) / 2;
+                ui.app_icon(&it.icon, ix, iy, icon_sz, 1.0);
+            }
+            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) => {
+                let scale = if icon_sz >= 40 { 3 } else { 2 };
+                let glyph_px = 7 * scale;
+                let ix = r.x + (r.w - glyph_px) / 2;
+                let ic_y = iy + (icon_sz - glyph_px) / 2;
+                ui.cv.icon(&it.icon, ix, ic_y, scale, if cur { t.ember } else { t.red });
+            }
+        }
+
+        let raw = !matches!(it.kind, Kind::Sys(_));
+        let name: &str = if raw { &it.name } else { crate::i18n::tr(&it.name) };
+        let label_y = iy + icon_sz + 5;
+        let label_w = (r.w - 8).max(20);
+        let nc = if cur { t.text_hi } else { t.text };
+        let lw = ui.f.width(PX, name);
+        if lw <= label_w {
+            let lx = r.x + (r.w - lw) / 2;
+            ui.cv.text_in(ui.f, PX, R::new(lx, label_y, lw + 2, 14), name, nc);
+        } else {
+            ui.cv.text_in(ui.f, PX, R::new(r.x + 4, label_y, label_w, 14), name, nc);
+        }
+    }
+
+    if pages > 1 {
+        let dot_w = 18;
+        let dot_gap = 8;
+        let strip_w = pages as i32 * dot_w + (pages as i32 - 1) * dot_gap;
+        let sx = drawer.x + (drawer.w - strip_w) / 2;
+        let py = drawer.bottom() - 20;
+        for p in 0..pages {
+            let dr = R::new(sx + p as i32 * (dot_w + dot_gap), py, dot_w, 14);
+            let active = p == page;
+            let hov = ui.hover(dr);
+            let bar_r = if active {
+                R::new(dr.x, dr.y + 4, dot_w, 4)
+            } else {
+                R::new(dr.x + 4, dr.y + 4, dot_w - 8, 4)
+            };
+            let col = if active {
+                t.red
+            } else if hov {
+                t.text
+            } else {
+                t.border
+            };
+            ui.cv.fill(bar_r, col);
+            ui.zone(dr, Act::LPage(p), Cur::Pointer);
+        }
+    }
 }

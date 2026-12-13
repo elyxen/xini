@@ -52,7 +52,7 @@ impl App {
         }
         let out = self.focus_out();
         let (w, h) = match m {
-            Modal::Launcher => launcher::SIZE,
+            Modal::Launcher => launcher::size_for(&self.st.set, clip),
             Modal::Power => crate::power::SIZE,
             Modal::Settings => crate::settings::SIZE,
             Modal::Reply => crate::reply::SIZE,
@@ -78,14 +78,21 @@ impl App {
                 }
             }
         }
-        self.mk(SKind::Dim, &out, Layer::Overlay, "yami-dim", Anchor::all(), (0, 0), (0, 0, 0, 0), -1, KeyboardInteractivity::None);
-        self.mk(SKind::Modal, &out, Layer::Overlay, match m {
+        let full_grid = m == Modal::Launcher && !clip && matches!(self.st.set.launcher_layout.as_str(), "float" | "drawer");
+        let (layer, anchor, size, excl) = if full_grid {
+            (Layer::Top, Anchor::all(), (0, 0), 0)
+        } else {
+            (Layer::Overlay, Anchor::empty(), (w, h + 12), -1)
+        };
+        let (dim_layer, dim_excl) = if full_grid { (Layer::Top, 0) } else { (Layer::Overlay, -1) };
+        self.mk(SKind::Dim, &out, dim_layer, "yami-dim", Anchor::all(), (0, 0), (0, 0, 0, 0), dim_excl, KeyboardInteractivity::None);
+        self.mk(SKind::Modal, &out, layer, match m {
             Modal::Launcher => "yami-launcher",
             Modal::Power => "yami-power",
             Modal::Settings => "yami-settings",
             Modal::Reply => "yami-reply",
             Modal::Walls => "yami-walls",
-        }, Anchor::empty(), (w, h + 12), (0, 0, 0, 0), -1, KeyboardInteractivity::Exclusive);
+        }, anchor, size, (0, 0, 0, 0), excl, KeyboardInteractivity::Exclusive);
         // мастер, который закрыли не пройдя: настройки возвращают в него
         if m == Modal::Settings {
             self.welcome_unpark();

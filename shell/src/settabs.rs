@@ -273,7 +273,36 @@ pub(crate) fn tab_look(ui: &mut Ui, st: &State, b: R) {
     opt_btn(ui, R::new(b.x, y, half, 26), "тень", shadow_name(&s.shadow), Act::SCycle("shadow"));
     let rad = if s.radius < 0 { "как у стиля".to_string() } else { format!("{} px", s.radius) };
     opt_btn(ui, R::new(b.x + half + 20, y, half, 26), "радиус углов", &rad, Act::SCycle("radius"));
-    y += 38;
+    y += 34;
+    opt_btn(
+        ui,
+        R::new(b.x, y, half, 26),
+        "меню программ",
+        match s.launcher_layout.as_str() {
+            "float" => "Floating",
+            "drawer" => "Drawer",
+            _ => "List",
+        },
+        Act::SCycle("launcher_layout"),
+    );
+    opt_btn(
+        ui,
+        R::new(b.x + half + 20, y, half, 26),
+        "Drawer rows",
+        &format!("{}", s.drawer_rows.clamp(2, 4)),
+        Act::SCycle("drawer_rows"),
+    );
+    y += 34;
+    let dim_lbl = if s.dim <= 0.005 { "Off".to_string() } else { format!("{:.0}%", s.dim * 100.0) };
+    ui.slider(
+        R::new(b.x, y, b.w, 40),
+        "Backdrop dim",
+        s.dim / 0.8,
+        &dim_lbl,
+        16,
+        Act::SSlider("dim", 0.0, 0.8, 16),
+    );
+    y += 48;
     // пиксельность и лёгкий режим — первыми: их ищут, когда стиль надоел или стол тормозит
     y = title(ui, b.x, y, b.w, "пиксельность и нагрузка");
     let lvl = pixel_level(s);

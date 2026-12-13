@@ -131,7 +131,13 @@ impl App {
                 SKind::Bar => crate::bar::draw(&mut ui, st, &s.output, w, h),
                 SKind::Dim => {
                     // затемнение цветом фона темы, а не чёрным: стол остаётся виден
-                    let a = if matches!(st.modal, Some(crate::app::Modal::Settings | crate::app::Modal::Walls)) { st.set.dim * 0.7 } else { st.set.dim };
+                    let a = if st.modal == Some(crate::app::Modal::Launcher) && !st.launcher.clip && matches!(st.set.launcher_layout.as_str(), "float" | "drawer") {
+                        st.set.dim
+                    } else if matches!(st.modal, Some(crate::app::Modal::Settings | crate::app::Modal::Walls)) {
+                        st.set.dim * 0.7
+                    } else {
+                        st.set.dim
+                    };
                     ui.cv.opacity = 1.0;
                     ui.cv.oy = 0;
                     ui.cv.clear(st.t.bg.alpha(a * k));
