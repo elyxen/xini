@@ -68,6 +68,9 @@ pub fn page_size(st: &State) -> usize {
 /// миниатюра картинки из буфера в строке списка
 const TW: i32 = 48;
 const TH: i32 = 24;
+const YT_TW: i32 = 64;
+const YT_TH: i32 = 36;
+const YT_ROW: i32 = 48;
 /// больше картинок за одно открытие не декодируем
 const MAX_THUMBS: usize = 60;
 
@@ -86,6 +89,8 @@ pub enum Kind {
     /// команда в терминале
     Cmd(String),
     File(PathBuf),
+    Web(String),
+    Yt(String),
     Folder(usize),
 }
 
@@ -105,6 +110,23 @@ pub struct LDrag {
     pub x: f64,
     pub y: f64,
     pub active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct WebHit {
+    pub title: String,
+    pub sub: String,
+    pub url: String,
+    pub icon: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct YtHit {
+    pub id: String,
+    pub title: String,
+    pub channel: String,
+    pub dur: String,
+    pub music: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -140,6 +162,10 @@ pub struct LState {
     pub files: (String, Vec<PathBuf>),
     /// номер поиска файлов: старые нити видят, что их запрос устарел, и бросают обход
     pub fgen: Arc<AtomicU64>,
+    pub yt: (String, Vec<YtHit>),
+    pub ytgen: Arc<AtomicU64>,
+    pub web: (String, Vec<WebHit>),
+    pub webgen: Arc<AtomicU64>,
     /// миниатюры картинок буфера (ключ — thumb_key; None — не картинка или не декодируется).
     /// Только в памяти и только пока лаунчер открыт: на диске картинка пережила бы `cliphist wipe`
     pub thumbs: HashMap<String, Option<Img>>,
@@ -275,6 +301,8 @@ impl LState {
         self.drag = None;
         self.load_pins();
         self.files = (String::new(), vec![]);
+        self.yt = (String::new(), vec![]);
+        self.web = (String::new(), vec![]);
         self.refresh(apps, wins);
     }
     pub fn set_mode(&mut self, clip: bool, apps: &[DApp], wins: &[Win]) {
@@ -287,12 +315,19 @@ impl LState {
         self.refresh(apps, wins);
     }
     /// выбранная строка всегда в видимой части списка
+    pub fn is_yt_list(&self) -> bool {
+        !self.clip && matches!(split_keyword(&self.field.text), Some(("yt" | "ytm", _)))
+    }
+    pub fn is_web_list(&self) -> bool {
+        !self.clip && split_keyword(&self.field.text).is_some()
+    }
     pub fn keep_visible(&mut self) {
+        let vis = if self.is_yt_list() { 7 } else { ROWS };
         if self.cur < self.scroll {
             self.scroll = self.cur;
         }
-        if self.cur >= self.scroll + ROWS {
-            self.scroll = self.cur + 1 - ROWS;
+        if self.cur >= self.scroll + vis {
+            self.scroll = self.cur + 1 - vis;
         }
     }
     /// миниатюры картинок, которых ещё нет: одна нить по очереди, сначала закреплённые
@@ -330,6 +365,8 @@ impl LState {
     /// лаунчер закрыт: миниатюры — из памяти, нить — бросить
     pub fn thumbs_free(&mut self) {
         self.tgen.fetch_add(1, Ordering::Relaxed);
+        self.ytgen.fetch_add(1, Ordering::Relaxed);
+        self.webgen.fetch_add(1, Ordering::Relaxed);
         self.thumbs = HashMap::new();
     }
 
@@ -472,6 +509,142 @@ impl LState {
 impl LState {
     /// строки для запроса с префиксом (= > / ?); None — префикса нет, обычный поиск
     fn prefixed(&self, q: &str) -> Option<Vec<Item>> {
+        let raw_t = self.field.text.trim();
+        if let Some((kw, rest)) = split_keyword(raw_t) {
+            match kw {
+                "wb" => {
+                    if rest.is_empty() {
+                        return Some(vec![Item {
+                            kind: Kind::Web("https://duckduckgo.com/".into()),
+                            name: "Search DuckDuckGo…".into(),
+                            sub: "wb <query>  ·  default browser".into(),
+                            icon: "ddg".into(),
+                        }]);
+                    }
+                    let enc = pct_encode(rest);
+                    let key = format!("wb:{}", rest.to_lowercase());
+                    let mut items = vec![
+                        Item {
+                            kind: Kind::Web(format!("https://duckduckgo.com/?q={enc}")),
+                            name: format!("DuckDuckGo: {rest}"),
+                            sub: "Enter — open in default browser".into(),
+                            icon: "ddg".into(),
+                        },
+                    ];
+                    if self.web.0 == key {
+                        for h in &self.web.1 {
+                            items.push(Item {
+                                kind: Kind::Web(h.url.clone()),
+                                name: h.title.clone(),
+                                sub: h.sub.clone(),
+                                icon: h.icon.into(),
+                            });
+                        }
+                    }
+                    items.push(Item {
+                        kind: Kind::Web(format!("https://lite.duckduckgo.com/lite/?q={enc}")),
+                        name: format!("DuckDuckGo Lite (No-JS): {rest}"),
+                        sub: "privacy-first lightweight search".into(),
+                        icon: "ddg".into(),
+                    });
+                    return Some(items);
+                }
+                "wk" => {
+                    if rest.is_empty() {
+                        return Some(vec![Item {
+                            kind: Kind::Web("https://en.wikipedia.org/".into()),
+                            name: "Search Wikipedia…".into(),
+                            sub: "wk <query>  ·  live encyclopedia results".into(),
+                            icon: "wk".into(),
+                        }]);
+                    }
+                    let key = format!("wk:{}", rest.to_lowercase());
+                    let mut items: Vec<Item> = Vec::new();
+                    if self.web.0 == key {
+                        for h in &self.web.1 {
+                            items.push(Item {
+                                kind: Kind::Web(h.url.clone()),
+                                name: h.title.clone(),
+                                sub: h.sub.clone(),
+                                icon: "wk".into(),
+                            });
+                        }
+                    }
+                    let enc = pct_encode(rest);
+                    items.push(Item {
+                        kind: Kind::Web(format!("https://en.wikipedia.org/w/index.php?search={enc}")),
+                        name: format!("Wikipedia search: {rest}"),
+                        sub: if self.web.0 == key {
+                            "en.wikipedia.org".into()
+                        } else {
+                            "Searching Wikipedia… (Enter opens browser)".into()
+                        },
+                        icon: "wk".into(),
+                    });
+                    return Some(items);
+                }
+                "yt" | "ytm" => {
+                    let music_only = kw == "ytm";
+                    if rest.is_empty() {
+                        return Some(vec![Item {
+                            kind: Kind::Web(if music_only {
+                                "https://music.youtube.com/".into()
+                            } else {
+                                "https://www.youtube.com/".into()
+                            }),
+                            name: if music_only {
+                                "Search YouTube Music…".into()
+                            } else {
+                                "Search YouTube videos & music…".into()
+                            },
+                            sub: "yt <query>  ·  live thumbnails".into(),
+                            icon: "yt".into(),
+                        }]);
+                    }
+                    let key = if music_only {
+                        format!("ytm:{}", rest.to_lowercase())
+                    } else {
+                        format!("yt:{}", rest.to_lowercase())
+                    };
+                    let mut items: Vec<Item> = Vec::new();
+                    if self.yt.0 == key {
+                        for h in &self.yt.1 {
+                            let tag = if h.music { "Music" } else { "Video" };
+                            let sub = if h.channel.is_empty() {
+                                format!("{tag} · {}", h.dur)
+                            } else {
+                                format!("{} · {} · {}", h.channel, h.dur, tag)
+                            };
+                            items.push(Item {
+                                kind: Kind::Yt(h.id.clone()),
+                                name: h.title.clone(),
+                                sub,
+                                icon: "yt".into(),
+                            });
+                        }
+                    }
+                    let enc = pct_encode(rest);
+                    items.push(Item {
+                        kind: Kind::Web(format!("https://www.youtube.com/results?search_query={enc}")),
+                        name: format!("Open YouTube search: {rest}"),
+                        sub: if self.yt.0 == key {
+                            "browser search".into()
+                        } else {
+                            "Searching YouTube… (Enter opens browser)".into()
+                        },
+                        icon: "yt".into(),
+                    });
+                    items.push(Item {
+                        kind: Kind::Web(format!("https://music.youtube.com/search?q={enc}")),
+                        name: format!("Open YouTube Music: {rest}"),
+                        sub: "music.youtube.com".into(),
+                        icon: "yt".into(),
+                    });
+                    return Some(items);
+                }
+                _ => {}
+            }
+        }
         let mut c = q.chars();
         let p = c.next()?;
         let rest = c.as_str().trim();
@@ -567,6 +740,497 @@ pub fn find_files(tx: Sender<Msg>, gen: Arc<AtomicU64>, q: String) {
             let _ = tx.send(Msg::LFiles(q, found.into_iter().take(60).map(|f| f.1).collect()));
         }
     });
+}
+
+
+/// Strictly validate a YouTube video ID: exactly 11 ASCII chars from [A-Za-z0-9_-].
+fn is_valid_yt_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Strictly validate an outbound HTTPS URL before handing it to xdg-open.
+fn is_safe_https_url(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.len() <= 2048
+        && !url.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
+/// RFC 3986 percent-encoding for URL query values.
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Strip control characters and collapse whitespace from untrusted remote strings.
+fn clean_remote_text(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// Detect launcher keyword prefixes (`wb`, `yt`, `ytm`).
+fn split_keyword(q: &str) -> Option<(&'static str, &str)> {
+    let t = q.trim();
+    if let Some(rest) = t.strip_prefix("wb").or_else(|| t.strip_prefix("WB")).or_else(|| t.strip_prefix("Wb")) {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return Some(("wb", rest.trim()));
+        }
+    }
+    if let Some(rest) = t.strip_prefix("ytm").or_else(|| t.strip_prefix("YTM")).or_else(|| t.strip_prefix("Ytm")) {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return Some(("ytm", rest.trim()));
+        }
+    }
+    if let Some(rest) = t.strip_prefix("yt").or_else(|| t.strip_prefix("YT")).or_else(|| t.strip_prefix("Yt")) {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return Some(("yt", rest.trim()));
+        }
+    }
+    if let Some(rest) = t.strip_prefix("wiki").or_else(|| t.strip_prefix("WIKI")).or_else(|| t.strip_prefix("Wiki")) {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return Some(("wk", rest.trim()));
+        }
+    }
+    if let Some(rest) = t.strip_prefix("wk").or_else(|| t.strip_prefix("WK")).or_else(|| t.strip_prefix("Wk")) {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return Some(("wk", rest.trim()));
+        }
+    }
+    None
+}
+
+fn is_prefixed_query(q: &str) -> bool {
+    let t = q.trim();
+    matches!(t.chars().next(), Some('=' | '>' | '/' | '?')) || split_keyword(t).is_some()
+}
+
+/// Extract `videoRenderer` entries recursively from YouTube's youtubei search JSON.
+fn collect_yt_videos(v: &serde_json::Value, out: &mut Vec<YtHit>, music_hint: bool) {
+    if out.len() >= 10 {
+        return;
+    }
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(vr) = map.get("videoRenderer").and_then(|x| x.as_object()) {
+                let id = vr.get("videoId").and_then(|x| x.as_str()).unwrap_or("");
+                if is_valid_yt_id(id) && !out.iter().any(|h| h.id == id) {
+                    let title = vr
+                        .get("title")
+                        .and_then(|t| t.get("runs"))
+                        .and_then(|r| r.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.get("text").and_then(|s| s.as_str()))
+                                .collect::<Vec<_>>()
+                                .join("")
+                        })
+                        .or_else(|| vr.get("title").and_then(|t| t.get("simpleText")).and_then(|s| s.as_str()).map(String::from))
+                        .unwrap_or_default();
+                    let title = clean_remote_text(&title, 110);
+                    if !title.is_empty() {
+                        let channel = vr
+                            .get("ownerText")
+                            .or_else(|| vr.get("longBylineText"))
+                            .and_then(|o| o.get("runs"))
+                            .and_then(|r| r.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|x| x.get("text"))
+                            .and_then(|s| s.as_str())
+                            .map(|s| clean_remote_text(s, 48))
+                            .unwrap_or_default();
+                        let dur = vr
+                            .get("lengthText")
+                            .and_then(|l| l.get("simpleText"))
+                            .and_then(|s| s.as_str())
+                            .map(|s| clean_remote_text(s, 16))
+                            .unwrap_or_else(|| "LIVE".into());
+                        let is_music = music_hint
+                            || channel.ends_with("- Topic")
+                            || title.to_lowercase().contains("official audio")
+                            || title.to_lowercase().contains("official music");
+                        out.push(YtHit {
+                            id: id.to_string(),
+                            title,
+                            channel,
+                            dur,
+                            music: is_music,
+                        });
+                    }
+                }
+            }
+            for val in map.values() {
+                if out.len() >= 10 {
+                    break;
+                }
+                collect_yt_videos(val, out, music_hint);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for val in arr {
+                if out.len() >= 10 {
+                    break;
+                }
+                collect_yt_videos(val, out, music_hint);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Security-first YouTube search + RAM-only thumbnail loader.
+pub fn search_youtube(tx: Sender<Msg>, gen: Arc<AtomicU64>, q: String, music_only: bool) {
+    let my = gen.fetch_add(1, Ordering::Relaxed) + 1;
+    let key = if music_only { format!("ytm:{q}") } else { format!("yt:{q}") };
+    if q.is_empty() {
+        let _ = tx.send(Msg::LYt(key, vec![]));
+        return;
+    }
+    let _ = std::thread::Builder::new().name("yt-search".into()).spawn(move || {
+        use std::io::Write;
+        std::thread::sleep(std::time::Duration::from_millis(260));
+        if gen.load(Ordering::Relaxed) != my {
+            return;
+        }
+        let search_q = if music_only { format!("{q} music") } else { q.clone() };
+        let body = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20261001.00.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "query": search_q
+        })
+        .to_string();
+
+        let mut cmd = crate::proc::curl(7, 2_500_000);
+        cmd.args([
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+            "https://www.youtube.com/youtubei/v1/search",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+
+        let mut hits: Vec<YtHit> = Vec::new();
+        if let Ok(mut child) = cmd.spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(body.as_bytes());
+            }
+            if let Ok(out) = child.wait_with_output() {
+                if gen.load(Ordering::Relaxed) != my {
+                    return;
+                }
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    collect_yt_videos(&val, &mut hits, music_only);
+                }
+            }
+        }
+        if gen.load(Ordering::Relaxed) != my {
+            return;
+        }
+        let thumb_ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
+        if tx.send(Msg::LYt(key, hits)).is_err() {
+            return;
+        }
+        for id in thumb_ids {
+            if gen.load(Ordering::Relaxed) != my {
+                break;
+            }
+            if !is_valid_yt_id(&id) {
+                continue;
+            }
+            let url = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+            let data = crate::proc::curl(5, 262_144)
+                .args(["-f", &url])
+                .output()
+                .map(|o| if o.status.success() { o.stdout } else { vec![] })
+                .unwrap_or_default();
+            if gen.load(Ordering::Relaxed) != my {
+                break;
+            }
+            let img = (!data.is_empty() && mime_of(&data).0.starts_with("image/"))
+                .then(|| crate::icons::decode(&data, crate::icons::MAX_DECODE))
+                .flatten()
+                .map(|d| {
+                    let (x, y, cw, ch) = crate::wall::cover_rect(d.width(), d.height(), YT_TW as u32, YT_TH as u32);
+                    crate::icons::from_rgba(&d.crop_imm(x, y, cw, ch).thumbnail_exact(YT_TW as u32, YT_TH as u32).to_rgba8())
+                });
+            drop(data);
+            if tx.send(Msg::ClipThumb(format!("yt:{id}"), img)).is_err() {
+                break;
+            }
+        }
+        yami_px::trim_heap();
+    });
+}
+
+/// Crisp custom DuckDuckGo (`wb`) pixel badge icon (20x20).
+fn draw_ddg_icon(ui: &mut Ui, x: i32, cy: i32) {
+    use crate::gfx::C;
+    let y = cy - 10;
+    let orange = C::hex(0xDE5833);
+    let rim = C::hex(0xB43D1D);
+    let white = C::hex(0xFFFFFF);
+    let bill = C::hex(0xF7C631);
+    let green = C::hex(0x52A85A);
+    let ink = C::hex(0x231F20);
+    ui.cv.fill(R::new(x + 2, y, 16, 20), rim);
+    ui.cv.fill(R::new(x, y + 2, 20, 16), rim);
+    ui.cv.fill(R::new(x + 2, y + 1, 16, 18), orange);
+    ui.cv.fill(R::new(x + 1, y + 2, 18, 16), orange);
+    ui.cv.fill(R::new(x + 6, y + 4, 7, 7), white);
+    ui.cv.fill(R::new(x + 5, y + 5, 9, 5), white);
+    ui.cv.fill(R::new(x + 6, y + 11, 6, 5), white);
+    ui.cv.fill(R::new(x + 5, y + 13, 8, 4), white);
+    ui.cv.fill(R::new(x + 10, y + 6, 2, 2), ink);
+    ui.cv.fill(R::new(x + 13, y + 8, 5, 2), bill);
+    ui.cv.fill(R::new(x + 12, y + 9, 5, 2), bill);
+    ui.cv.fill(R::new(x + 6, y + 14, 2, 3), green);
+    ui.cv.fill(R::new(x + 8, y + 15, 2, 1), green);
+    ui.cv.fill(R::new(x + 10, y + 14, 2, 3), green);
+}
+
+/// Crisp custom YouTube (`yt`) pixel badge icon (22x16).
+fn draw_yt_icon(ui: &mut Ui, x: i32, cy: i32) {
+    use crate::gfx::C;
+    let y = cy - 8;
+    let red = C::hex(0xFF0033);
+    let rim = C::hex(0xB80024);
+    let white = C::hex(0xFFFFFF);
+    ui.cv.fill(R::new(x + 2, y, 18, 16), rim);
+    ui.cv.fill(R::new(x, y + 2, 22, 12), rim);
+    ui.cv.fill(R::new(x + 2, y + 1, 18, 14), red);
+    ui.cv.fill(R::new(x + 1, y + 2, 20, 12), red);
+    ui.cv.fill(R::new(x + 9, y + 4, 2, 8), white);
+    ui.cv.fill(R::new(x + 11, y + 5, 2, 6), white);
+    ui.cv.fill(R::new(x + 13, y + 6, 2, 4), white);
+    ui.cv.fill(R::new(x + 15, y + 7, 1, 2), white);
+}
+
+
+/// Security-first DuckDuckGo autocomplete (`wb`) and Wikipedia OpenSearch (`wk`/`wiki`).
+pub fn search_web_suggestions(tx: Sender<Msg>, gen: Arc<AtomicU64>, kw: &'static str, q: String) {
+    let my = gen.fetch_add(1, Ordering::Relaxed) + 1;
+    let key = format!("{kw}:{q}");
+    if q.is_empty() {
+        let _ = tx.send(Msg::LWeb(key, vec![]));
+        return;
+    }
+    let _ = std::thread::Builder::new().name("web-suggest".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if gen.load(Ordering::Relaxed) != my {
+            return;
+        }
+        let mut hits: Vec<WebHit> = Vec::new();
+        if kw == "wb" {
+            let out = crate::proc::curl_get(
+                4,
+                131_072,
+                "https://duckduckgo.com/ac/",
+                &[("q", q.clone()), ("type", "list".into())],
+            )
+            .output();
+            if gen.load(Ordering::Relaxed) != my {
+                return;
+            }
+            if let Ok(o) = out {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&o.stdout) {
+                    if let Some(arr) = val.get(1).and_then(|v| v.as_array()) {
+                        for item in arr.iter().take(8) {
+                            if let Some(s) = item.as_str() {
+                                let title = clean_remote_text(s, 100);
+                                if !title.is_empty() && !title.eq_ignore_ascii_case(&q) {
+                                    let enc = pct_encode(&title);
+                                    hits.push(WebHit {
+                                        title,
+                                        sub: "DuckDuckGo suggestion".into(),
+                                        url: format!("https://duckduckgo.com/?q={enc}"),
+                                        icon: "ddg",
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if kw == "wk" {
+            let out = crate::proc::curl_get(
+                5,
+                262_144,
+                "https://en.wikipedia.org/w/api.php",
+                &[
+                    ("action", "opensearch".into()),
+                    ("search", q.clone()),
+                    ("limit", "8".into()),
+                    ("namespace", "0".into()),
+                    ("format", "json".into()),
+                ],
+            )
+            .output();
+            if gen.load(Ordering::Relaxed) != my {
+                return;
+            }
+            if let Ok(o) = out {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&o.stdout) {
+                    let titles = val.get(1).and_then(|v| v.as_array());
+                    let descs = val.get(2).and_then(|v| v.as_array());
+                    let urls = val.get(3).and_then(|v| v.as_array());
+                    if let (Some(ts), Some(us)) = (titles, urls) {
+                        for (i, t) in ts.iter().enumerate().take(8) {
+                            let title = t.as_str().map(|s| clean_remote_text(s, 96)).unwrap_or_default();
+                            let url = us.get(i).and_then(|u| u.as_str()).unwrap_or("");
+                            let desc = descs
+                                .and_then(|d| d.get(i))
+                                .and_then(|s| s.as_str())
+                                .map(|s| clean_remote_text(s, 96))
+                                .unwrap_or_default();
+                            if !title.is_empty() && is_safe_https_url(url) && url.starts_with("https://en.wikipedia.org/") {
+                                hits.push(WebHit {
+                                    title,
+                                    sub: if desc.is_empty() { "Wikipedia article".into() } else { desc },
+                                    url: url.to_string(),
+                                    icon: "wk",
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if gen.load(Ordering::Relaxed) == my {
+            let _ = tx.send(Msg::LWeb(key, hits));
+        }
+    });
+}
+
+/// Crisp custom Wikipedia (`wk`) pixel badge icon (20x20).
+fn draw_wiki_icon(ui: &mut Ui, x: i32, cy: i32) {
+    use crate::gfx::C;
+    let y = cy - 10;
+    let bg = C::hex(0xF5F5F5);
+    let rim = C::hex(0xA2A9B1);
+    let ink = C::hex(0x202122);
+    ui.cv.fill(R::new(x + 2, y, 16, 20), rim);
+    ui.cv.fill(R::new(x, y + 2, 20, 16), rim);
+    ui.cv.fill(R::new(x + 2, y + 1, 16, 18), bg);
+    ui.cv.fill(R::new(x + 1, y + 2, 18, 16), bg);
+    // Crisp serif-style pixel 'W'
+    ui.cv.fill(R::new(x + 3, y + 5, 2, 7), ink);
+    ui.cv.fill(R::new(x + 5, y + 11, 2, 4), ink);
+    ui.cv.fill(R::new(x + 7, y + 8, 2, 5), ink);
+    ui.cv.fill(R::new(x + 9, y + 6, 2, 4), ink);
+    ui.cv.fill(R::new(x + 11, y + 8, 2, 5), ink);
+    ui.cv.fill(R::new(x + 13, y + 11, 2, 4), ink);
+    ui.cv.fill(R::new(x + 15, y + 5, 2, 7), ink);
+}
+
+fn draw_kw_badge(ui: &mut Ui, kw: &str, badge: R) {
+    let t = ui.t;
+    ui.cv.pxbox(badge, &BoxStyle::new(t.surface_hi, t.border).bevel(true));
+    match kw {
+        "wb" => draw_ddg_icon(ui, badge.x + (badge.w - 20) / 2, badge.y + badge.h / 2),
+        "wk" => draw_wiki_icon(ui, badge.x + (badge.w - 20) / 2, badge.y + badge.h / 2),
+        _ => draw_yt_icon(ui, badge.x + (badge.w - 22) / 2, badge.y + badge.h / 2),
+    }
+}
+
+/// Shared results renderer for `wb`, `yt`, `ytm`, and `wk` inside Floating & Drawer layouts.
+fn draw_keyword_results(ui: &mut Ui, st: &State, area: R, framed: bool) {
+    let t = ui.t;
+    let l = &st.launcher;
+    if framed {
+        ui.cv.pxbox(area, &BoxStyle::new(t.surface.alpha(0.92), t.border).bevel(true));
+    }
+    let inner = area.inset(if framed { 10 } else { 4 });
+    let yt_list = l.is_yt_list();
+    let row_h = if yt_list { YT_ROW } else { 34 };
+    let rows = (inner.h / row_h).max(1) as usize;
+    let scroll = l.scroll.min(l.items.len().saturating_sub(rows));
+
+    ui.cv.push_clip(inner);
+    for (vi, it) in l.items.iter().enumerate().skip(scroll).take(rows + 1) {
+        let r = R::new(inner.x, inner.y + (vi - scroll) as i32 * row_h, inner.w, row_h);
+        let cur = vi == l.cur;
+        let hov = ui.hover(r);
+        if cur || hov {
+            ui.cv.pxbox(
+                R::new(r.x, r.y, r.w, r.h - 2),
+                &BoxStyle::new(if cur { t.selection } else { t.surface_hi }, if cur { t.red } else { t.border }).bevel(cur),
+            );
+        }
+        if cur {
+            ui.cv.fill(R::new(r.x, r.y + 2, 2, r.h - 6), t.ember);
+        }
+        ui.zone(r, Act::LRun(vi), Cur::Pointer);
+
+        let mut x = r.x + 10;
+        let cy = r.y + (r.h - 2) / 2;
+        match &it.kind {
+            Kind::Web(_) => {
+                match it.icon.as_str() {
+                    "ddg" => draw_ddg_icon(ui, x, cy),
+                    "wk" => draw_wiki_icon(ui, x, cy),
+                    _ => draw_yt_icon(ui, x, cy),
+                }
+                x += 30;
+            }
+            Kind::Yt(id) => {
+                let b = R::new(x, cy - YT_TH / 2 - 1, YT_TW + 2, YT_TH + 2);
+                ui.cv.fill(b, if cur { t.ember } else { t.border });
+                let tk = format!("yt:{id}");
+                match l.thumbs.get(&tk) {
+                    Some(Some(img)) => ui.cv.blit(img, b.x + 1, b.y + 1),
+                    _ => {
+                        ui.cv.fill(R::new(b.x + 1, b.y + 1, YT_TW, YT_TH), t.surface);
+                        draw_yt_icon(ui, b.x + (b.w - 22) / 2, b.y + b.h / 2);
+                    }
+                }
+                x += YT_TW + 12;
+            }
+            _ => {}
+        }
+
+        let nc = if cur { t.text_hi } else { t.text };
+        let sc = if cur { t.text } else { t.text_faint };
+        let text_w = (r.right() - x - 14).max(60);
+        if matches!(it.kind, Kind::Yt(_)) {
+            ui.cv.text_in(ui.f, PX, R::new(x, r.y + 6, text_w, 18), &it.name, nc);
+            if !it.sub.is_empty() {
+                ui.cv.text_in(ui.f, PX, R::new(x, r.y + 24, text_w, 16), &it.sub, sc);
+            }
+        } else {
+            let nw = ui.f.width(PX, &it.name).min((text_w * 58 / 100).max(120));
+            ui.cv.text_in(ui.f, PX, R::new(x, r.y, nw, r.h - 2), &it.name, nc);
+            if !it.sub.is_empty() {
+                let sx = x + nw + 12;
+                let sw = (r.right() - sx - 12).max(20);
+                ui.cv.text_in(ui.f, PX, R::new(sx, r.y, sw, r.h - 2), &it.sub, sc);
+            }
+        }
+    }
+    ui.cv.pop_clip();
 }
 
 /// команда в терминале (Terminal=true в .desktop и «>» в поиске)
@@ -688,6 +1352,22 @@ impl App {
             }
             Kind::File(p) => {
                 App::spawn(&["xdg-open".into(), p.to_string_lossy().to_string()]);
+            }
+            Kind::Web(url) => {
+                if is_safe_https_url(&url) {
+                    App::spawn(&["xdg-open".into(), url]);
+                }
+            }
+            Kind::Yt(id) => {
+                if is_valid_yt_id(&id) {
+                    let music = matches!(split_keyword(&self.st.launcher.field.text), Some(("ytm", _)));
+                    let url = if music {
+                        format!("https://music.youtube.com/watch?v={id}")
+                    } else {
+                        format!("https://www.youtube.com/watch?v={id}")
+                    };
+                    App::spawn(&["xdg-open".into(), url]);
+                }
             }
             Kind::Folder(fi) => {
                 if let Some(f) = self.st.launcher.folders.get(fi).cloned() {
@@ -1067,7 +1747,7 @@ impl App {
             self.dirty(&SKind::Modal);
             return;
         }
-        let grid = is_grid(&self.st);
+        let grid = is_grid(&self.st) && !self.st.launcher.is_web_list();
         let cols = grid_cols(&self.st);
         let per = page_size(&self.st);
         let l = &mut self.st.launcher;
@@ -1170,6 +1850,26 @@ impl App {
             if rest != l.files.0 {
                 find_files(self.tx.clone(), l.fgen.clone(), rest);
             }
+        } else if !l.clip {
+            if let Some((kw, rest)) = split_keyword(q) {
+                let norm = rest.to_lowercase();
+                match kw {
+                    "yt" | "ytm" => {
+                        let music_only = kw == "ytm";
+                        let key = if music_only { format!("ytm:{norm}") } else { format!("yt:{norm}") };
+                        if key != l.yt.0 {
+                            search_youtube(self.tx.clone(), l.ytgen.clone(), norm, music_only);
+                        }
+                    }
+                    "wb" | "wk" => {
+                        let key = format!("{kw}:{norm}");
+                        if key != l.web.0 {
+                            search_web_suggestions(self.tx.clone(), l.webgen.clone(), kw, norm);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         l.refresh(&self.st.apps, &self.st.niri.wins);
     }
@@ -1226,7 +1926,15 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
 
     // поиск
     let fx = fr.x + 14;
-    let field = R::new(fx, head.bottom() + 13, fr.w - 28, 32);
+    let search_kw = if !l.clip { split_keyword(&l.field.text).map(|(k, _)| k) } else { None };
+    let field_y = head.bottom() + 13;
+    let field = if let Some(kw) = search_kw {
+        let badge = R::new(fx, field_y, 34, 32);
+        draw_kw_badge(ui, kw, badge);
+        R::new(fx + 40, field_y, fr.w - 28 - 40, 32)
+    } else {
+        R::new(fx, field_y, fr.w - 28, 32)
+    };
     ui.field(field, &l.field, if l.clip { "ищи в буфере… Enter — скопировать" } else { "напиши… Enter — запустить" }, true, false, Act::Block);
 
     // сетка плиток (GNOME-style pixel boxes)
@@ -1237,11 +1945,13 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
     }
 
     // список
-    let rows = (list.h / ROW).max(1) as usize;
+    let yt_list = l.is_yt_list();
+    let row_h = if yt_list { YT_ROW } else { ROW };
+    let rows = (list.h / row_h).max(1) as usize;
     let scroll = l.scroll.min(l.items.len().saturating_sub(rows));
     ui.cv.push_clip(list);
     for (vi, it) in l.items.iter().enumerate().skip(scroll).take(rows + 1) {
-        let r = R::new(list.x, list.y + (vi - scroll) as i32 * ROW, list.w, ROW);
+        let r = R::new(list.x, list.y + (vi - scroll) as i32 * row_h, list.w, row_h);
         let cur = vi == l.cur;
         let hov = ui.hover(r);
         if cur || hov {
@@ -1266,6 +1976,27 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
                 ui.app_icon(&it.icon, x, cy - 8, 16, 1.0);
                 x += 26;
             }
+            Kind::Web(_) => {
+                if it.icon == "ddg" {
+                    draw_ddg_icon(ui, x, cy);
+                } else {
+                    draw_yt_icon(ui, x, cy);
+                }
+                x += 28;
+            }
+            Kind::Yt(id) => {
+                let b = R::new(x, cy - YT_TH / 2 - 1, YT_TW + 2, YT_TH + 2);
+                ui.cv.fill(b, if cur { t.ember } else { t.border });
+                let tk = format!("yt:{id}");
+                match l.thumbs.get(&tk) {
+                    Some(Some(img)) => ui.cv.blit(img, b.x + 1, b.y + 1),
+                    _ => {
+                        ui.cv.fill(R::new(b.x + 1, b.y + 1, YT_TW, YT_TH), t.surface);
+                        draw_yt_icon(ui, b.x + (b.w - 22) / 2, b.y + b.h / 2);
+                    }
+                }
+                x += YT_TW + 12;
+            }
             Kind::Clip(_) => {}
         }
         // картинка из буфера: миниатюра (пока не готова или не декодируется — значок)
@@ -1284,24 +2015,38 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
         }
         let label = thumb.as_ref().and_then(|_| binary_label(&it.name));
         let name = label.as_deref().unwrap_or(&it.name);
-        let maxw = if l.clip { list.w - (x - r.x) - 70 } else { list.w - 230 };
-        // имена программ, окон, файлов и команды — как есть, без перевода интерфейса
-        let raw = !matches!(it.kind, Kind::Sys(_));
-        let nw = if raw { ui.f.width(PX, name) } else { ui.w(PX, name) }.min(maxw);
         let nc = if cur { t.text_hi } else { t.text };
-        if raw {
-            ui.cv.text_in(ui.f, PX, R::new(x, r.y, nw, r.h - 2), name, nc);
+        if matches!(it.kind, Kind::Yt(_)) {
+            let text_w = (r.right() - x - 14).max(60);
+            ui.cv.text_in(ui.f, PX, R::new(x, r.y + 6, text_w, 18), name, nc);
+            if !it.sub.is_empty() {
+                let sc = if cur { t.text } else { t.text_faint };
+                ui.cv.text_in(ui.f, PX, R::new(x, r.y + 24, text_w, 16), &it.sub, sc);
+            }
         } else {
-            ui.text_in(PX, R::new(x, r.y, nw, r.h - 2), name, nc);
-        }
-        if !it.sub.is_empty() {
-            let sx = x + nw + 10;
-            let sr = R::new(sx, r.y, r.right() - sx - 16, r.h - 2);
-            let sc = if cur { t.text } else { t.text_faint };
-            if matches!(it.kind, Kind::App(_) | Kind::File(_)) {
-                ui.cv.text_in(ui.f, PX, sr, &it.sub, sc);
+            let maxw = if l.clip {
+                list.w - (x - r.x) - 70
+            } else if matches!(it.kind, Kind::Web(_)) {
+                list.w - (x - r.x) - 190
             } else {
-                ui.text_in(PX, sr, &it.sub, sc);
+                list.w - 230
+            };
+            let raw = !matches!(it.kind, Kind::Sys(_));
+            let nw = if raw { ui.f.width(PX, name) } else { ui.w(PX, name) }.min(maxw.max(80));
+            if raw {
+                ui.cv.text_in(ui.f, PX, R::new(x, r.y, nw, r.h - 2), name, nc);
+            } else {
+                ui.text_in(PX, R::new(x, r.y, nw, r.h - 2), name, nc);
+            }
+            if !it.sub.is_empty() {
+                let sx = x + nw + 10;
+                let sr = R::new(sx, r.y, (r.right() - sx - 16).max(20), r.h - 2);
+                let sc = if cur { t.text } else { t.text_faint };
+                if matches!(it.kind, Kind::App(_) | Kind::File(_) | Kind::Web(_)) {
+                    ui.cv.text_in(ui.f, PX, sr, &it.sub, sc);
+                } else {
+                    ui.text_in(PX, sr, &it.sub, sc);
+                }
             }
         }
         // в буфере: закрепить и удалить на выбранной строке
@@ -1329,7 +2074,7 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
     }
 
     // строка подсказок внизу
-    let hint = if l.clip { "Enter — скопировать · Ctrl+P — закрепить · Del — удалить · Tab — программы" } else { "Enter — запустить · = считать · > команда · / файлы · ? настройки · Tab — буфер" };
+    let hint = if l.clip { "Enter — скопировать · Ctrl+P — закрепить · Del — удалить · Tab — программы" } else { "Enter — launch · wb — DuckDuckGo · wk — Wikipedia · yt — YouTube · = calc · > cmd · / files · ? settings" };
     ui.text_in(PX, R::new(fx, fr.bottom() - 30, fr.w - 28, 20), hint, t.text_faint);
 }
 fn draw_grid(ui: &mut Ui, st: &State, area: R, fr: R, fx: i32) {
@@ -1397,7 +2142,7 @@ fn draw_grid(ui: &mut Ui, st: &State, area: R, fr: R, fx: i32) {
                 let ix = r.x + (r.w - icon_sz) / 2;
                 ui.app_icon(&it.icon, ix, iy, icon_sz, 1.0);
             }
-            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) | Kind::Folder(_) => {
+            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) | Kind::Folder(_) | Kind::Web(_) | Kind::Yt(_) => {
                 let scale = if icon_sz >= 40 { 3 } else { 2 };
                 let glyph_px = 7 * scale;
                 let ix = r.x + (r.w - glyph_px) / 2;
@@ -1482,7 +2227,14 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let search_h = 36;
     let search_x = (w - search_w) / 2;
     let search_y = (h * 4 / 100).clamp(20, 44);
-    let field = R::new(search_x, search_y, search_w, search_h);
+    let kw_active = if !l.clip { split_keyword(&l.field.text).map(|(k, _)| k) } else { None };
+    let field = if let Some(kw) = kw_active {
+        let badge = R::new(search_x, search_y, 38, search_h);
+        draw_kw_badge(ui, kw, badge);
+        R::new(search_x + 44, search_y, (search_w - 44).max(160), search_h)
+    } else {
+        R::new(search_x, search_y, search_w, search_h)
+    };
     ui.field(
         field,
         &l.field,
@@ -1491,6 +2243,14 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
         false,
         Act::Block,
     );
+    if kw_active.is_some() {
+        let pw = (w * 56 / 100).clamp(540, 820).min(w - 48);
+        let top = field.bottom() + 20;
+        let ph = (h - top - 88).clamp(180, 480);
+        let panel = R::new((w - pw) / 2, top, pw, ph);
+        draw_keyword_results(ui, st, panel, true);
+        return;
+    }
 
     let dock_clear = 76;
     if n == 0 {
@@ -1599,7 +2359,7 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
                 let ix = r.x + (r.w - icon_sz) / 2;
                 ui.app_icon(&it.icon, ix, iy, icon_sz, alpha);
             }
-            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) => {
+            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) | Kind::Web(_) | Kind::Yt(_) => {
                 let scale = if icon_sz >= 48 { 4 } else { 3 };
                 let glyph_px = 7 * scale;
                 let ix = r.x + (r.w - glyph_px) / 2;
@@ -1781,7 +2541,21 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
 
     // Drawer pixel frame
     ui.frame(drawer, true);
+    let kw_active = if !l.clip { split_keyword(&l.field.text).map(|(k, _)| k) } else { None };
+    let field = if let Some(kw) = kw_active {
+        let badge = R::new(field.x, field.y, 36, field.h);
+        draw_kw_badge(ui, kw, badge);
+        R::new(field.x + 42, field.y, (field.w - 42).max(160), field.h)
+    } else {
+        field
+    };
     ui.field(field, &l.field, "Type to search…", true, false, Act::Block);
+    if kw_active.is_some() {
+        let inner_top = field.bottom() + 10;
+        let area = R::new(drawer.x + 14, inner_top, drawer.w - 28, (drawer.bottom() - inner_top - 12).max(120));
+        draw_keyword_results(ui, st, area, false);
+        return;
+    }
 
     if n == 0 {
         ui.text_center(PX, R::new(drawer.x, drawer.y + drawer.h / 2 - 10, drawer.w, 20), "ничего не нашлось", t.text_faint);
@@ -1832,7 +2606,7 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
                 let ix = r.x + (r.w - icon_sz) / 2;
                 ui.app_icon(&it.icon, ix, iy, icon_sz, 1.0);
             }
-            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) | Kind::Folder(_) => {
+            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) | Kind::Folder(_) | Kind::Web(_) | Kind::Yt(_) => {
                 let scale = if icon_sz >= 40 { 3 } else { 2 };
                 let glyph_px = 7 * scale;
                 let ix = r.x + (r.w - glyph_px) / 2;

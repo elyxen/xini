@@ -171,6 +171,10 @@ pub enum Msg {
     Plugin(String, crate::plugins::Plug),
     /// файлы для «/» в лаунчере: запрос и найденное
     LFiles(String, Vec<std::path::PathBuf>),
+    /// YouTube search results for `yt` / `ytm` in launcher
+    LYt(String, Vec<crate::launcher::YtHit>),
+    /// DuckDuckGo / Wikipedia live suggestions for `wb` / `wk` in launcher
+    LWeb(String, Vec<crate::launcher::WebHit>),
     Art(String, Option<crate::gfx::Img>),
     /// текст песни нашёлся (или нет) для трека Lyrics.key
     Lyrics(crate::lyrics::Lyrics),

@@ -160,6 +160,7 @@ pub enum Act {
     XiniSearchQueue(usize),
     XiniLyricsSeek(usize),
     XiniLyricsTranslate,
+    XiniLyricsDancer,
     Wifi(bool),
     WifiNet(String),
     WifiRescan,

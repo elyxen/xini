@@ -169,8 +169,9 @@ impl App {
             }
             Msg::ClipThumb(k, img) => {
                 if self.st.modal == Some(Modal::Launcher) {
+                    let is_yt = k.starts_with("yt:");
                     self.st.launcher.thumbs.insert(k, img);
-                    if self.st.launcher.clip {
+                    if self.st.launcher.clip || is_yt {
                         self.dirty(&SKind::Modal);
                     }
                 }
@@ -183,6 +184,20 @@ impl App {
             }
             Msg::LFiles(q, found) => {
                 self.st.launcher.files = (q, found);
+                if self.st.modal == Some(Modal::Launcher) {
+                    self.st.launcher.refresh(&self.st.apps, &self.st.niri.wins);
+                    self.dirty(&SKind::Modal);
+                }
+            }
+            Msg::LYt(key, hits) => {
+                self.st.launcher.yt = (key, hits);
+                if self.st.modal == Some(Modal::Launcher) {
+                    self.st.launcher.refresh(&self.st.apps, &self.st.niri.wins);
+                    self.dirty(&SKind::Modal);
+                }
+            }
+            Msg::LWeb(key, hits) => {
+                self.st.launcher.web = (key, hits);
                 if self.st.modal == Some(Modal::Launcher) {
                     self.st.launcher.refresh(&self.st.apps, &self.st.niri.wins);
                     self.dirty(&SKind::Modal);

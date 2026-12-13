@@ -258,6 +258,7 @@ impl App {
                 }
             }
             Act::XiniLyricsTranslate => crate::xini_sound::toggle_lyrics_translate(),
+            Act::XiniLyricsDancer => crate::xini_sound::cycle_lyrics_dancer(),
             Act::XiniStreamStep(idx, d) => {
                 if let Some(s) = self.st.audio.streams.iter().find(|s| s.idx == idx) {
                     audio::set_stream(idx, (s.vol + d as f64 / 100.0).clamp(0.0, 1.5));

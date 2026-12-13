@@ -78,6 +78,10 @@ struct UiState {
     w_line_dur: f64,
     w_prog_smooth: f32,
     w_vis: f32,
+    /// 0 = Dance + Lyrics, 1 = Dance only when no lyrics, 2 = Off
+    w_dancer_mode: u8,
+    w_dancer_t: f32,
+    p_dancer_t: f32,
     /// Smooth album perimeter progress & track-switch / seek transition state
     album_track_key: String,
     album_prog: f32,
@@ -143,6 +147,9 @@ impl Default for UiState {
             w_line_dur: 3.5,
             w_prog_smooth: 0.0,
             w_vis: 0.0,
+            w_dancer_mode: load_dancer_mode(),
+            w_dancer_t: 0.0,
+            p_dancer_t: 0.0,
             album_track_key: String::new(),
             album_prog: 0.0,
             album_old_prog: 0.0,
@@ -1386,6 +1393,12 @@ pub fn toggle_lyrics_translate() {
     }
 }
 
+pub fn cycle_lyrics_dancer() {
+    let mut s = state().lock().unwrap();
+    s.w_dancer_mode = (s.w_dancer_mode + 1) % 4;
+    save_dancer_mode(s.w_dancer_mode);
+}
+
 pub fn on_lyrics_seek(idx: usize, at: f64) {
     let mut s = state().lock().unwrap();
     s.lyrics_last_idx = Some(idx);
@@ -2614,6 +2627,26 @@ fn draw_lyrics_mode(
     let tfg = flat_btn_frame(ui, tr_r, tr_on, false, Act::XiniLyricsTranslate, p);
     ui.cv.text_center(ui.f, f_sm, tr_r, &tr_lbl, tfg);
 
+    // Chibi dancer toggle pill inside Media Player Lyrics Mode
+    let (p_dmode, p_dt) = {
+        let mut s = state().lock().unwrap();
+        if is_playing {
+            s.p_dancer_t += dt;
+        }
+        (s.w_dancer_mode, s.p_dancer_t)
+    };
+    let ch_lbl = match p_dmode {
+        0 => "CHIBI · WALK",
+        1 => "CHIBI · SIDE",
+        2 => "CHIBI · AUTO",
+        _ => "CHIBI · OFF",
+    };
+    let ch_on = p_dmode != 3;
+    let ch_w = ui.f.width(f_sm, ch_lbl) + 20;
+    let ch_r = R::new(tr_r.x - 6 - ch_w, y - 2, ch_w, 21);
+    let ch_fg = flat_btn_frame(ui, ch_r, ch_on, false, Act::XiniLyricsDancer, p);
+    ui.cv.text_center(ui.f, f_sm, ch_r, ch_lbl, ch_fg);
+
     ui.cv.fill(R::new(b.x, y + 23, b.w, 1), p.border.alpha(0.55));
     y += 30;
 
@@ -2731,9 +2764,19 @@ fn draw_lyrics_mode(
     let lp_fg = flat_btn_frame(ui, lp_r, loop_on, false, Act::XiniLoop, p);
     glyph_repeat(ui, lp_r, lp_fg);
 
-    // ── RIGHT FULL-SPACE STAGE (~670px): Synced Glowing Lyrics ──────────────
+    // ── RIGHT STAGE (~670px): Synced Glowing Lyrics + Side Chibi Dancer ─────
     let lyr_x = left.right() + 26;
-    let lyr_r = R::new(lyr_x, stage.y + 8, (stage.right() - lyr_x - 10).max(240), stage.h - 16);
+    let avail_w = (stage.right() - lyr_x - 10).max(240);
+    let popup_has_chibi = p_dmode != 3 && dancer_has_frames() && avail_w >= 540;
+    let lyr_w = if popup_has_chibi {
+        let chibi_w = 216;
+        let chibi_r = R::new(stage.right() - chibi_w - 8, stage.y + 24, chibi_w, (stage.h - 48).max(160));
+        draw_chibi_stage(ui, st, chibi_r, 0.96, p_dt, p.accent, false, true);
+        (avail_w - chibi_w - 14).max(240)
+    } else {
+        avail_w
+    };
+    let lyr_r = R::new(lyr_x, stage.y + 8, lyr_w, stage.h - 16);
     draw_lyrics_stage(ui, st, lyr_r, dt, live_pos, is_playing, p);
 }
 
@@ -3068,22 +3111,281 @@ fn draw_lyrics_stage(
 
 // ── 900x300 LIVE GLOWING LYRICS DESKTOP WIDGET (Smooth Fade + Zero Idle CPU) ──
 
+fn dancer_mode_path() -> std::path::PathBuf {
+    crate::config::state_dir().join("dancer_mode")
+}
+
+fn load_dancer_mode() -> u8 {
+    std::fs::read_to_string(dancer_mode_path())
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .filter(|m| *m <= 3)
+        .unwrap_or(0)
+}
+
+fn save_dancer_mode(m: u8) {
+    let _ = crate::config::write_atomic(&dancer_mode_path(), &format!("{m}\n"));
+}
+
+fn flip_img_x(src: &Img) -> Img {
+    let w = src.w.max(0) as usize;
+    let h = src.h.max(0) as usize;
+    let mut px = vec![0u32; src.px.len()];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            px[row + (w - 1 - x)] = src.px[row + x];
+        }
+    }
+    Img { w: src.w, h: src.h, px }
+}
+
+struct DancerStore {
+    frames: Vec<std::sync::Arc<Img>>,
+    frames_flip: Vec<std::sync::Arc<Img>>,
+    delays: Vec<f32>,
+    heart_frames: Vec<usize>,
+    total_s: f32,
+    mtime: Option<SystemTime>,
+    checked: Instant,
+}
+
+fn dancer_store() -> &'static Mutex<DancerStore> {
+    static ST: OnceLock<Mutex<DancerStore>> = OnceLock::new();
+    ST.get_or_init(|| {
+        let mut ds = DancerStore {
+            frames: Vec::new(),
+            frames_flip: Vec::new(),
+            delays: Vec::new(),
+            heart_frames: Vec::new(),
+            total_s: 0.0,
+            mtime: None,
+            checked: Instant::now() - std::time::Duration::from_secs(10),
+        };
+        reload_dancer(&mut ds);
+        Mutex::new(ds)
+    })
+}
+
+fn reload_dancer(ds: &mut DancerStore) {
+    ds.checked = Instant::now();
+    let dir = crate::config::config_dir().join("yami/dancer");
+    let meta_p = dir.join("meta.json");
+    let mt = std::fs::metadata(&meta_p).and_then(|m| m.modified()).ok();
+    if mt == ds.mtime && !ds.frames.is_empty() {
+        return;
+    }
+    ds.mtime = mt;
+    ds.frames.clear();
+    ds.frames_flip.clear();
+    ds.delays.clear();
+    ds.heart_frames.clear();
+    ds.total_s = 0.0;
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    let mut pngs: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")))
+        .collect();
+    pngs.sort();
+    let meta_val = std::fs::read_to_string(&meta_p)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let meta_delays: Vec<f32> = meta_val
+        .as_ref()
+        .and_then(|v| {
+            v["delays_ms"].as_array().map(|a| {
+                a.iter()
+                    .map(|x| (x.as_f64().unwrap_or(170.0) as f32 / 1000.0).clamp(0.03, 1.0))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    ds.heart_frames = meta_val
+        .as_ref()
+        .and_then(|v| {
+            v["heart_frames"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_u64().map(|u| u as usize))
+                    .collect()
+            })
+        })
+        .unwrap_or_else(|| vec![5, 6, 7, 8, 9]);
+    for (i, p) in pngs.into_iter().take(64).enumerate() {
+        let Some(bytes) = yami_px::paths::read_capped(&p, crate::icons::MAX_FILE) else { continue };
+        let Some(dec) = crate::icons::decode(&bytes, crate::icons::MAX_DECODE) else { continue };
+        let img = crate::icons::from_rgba(&dec.to_rgba8());
+        let flipped = flip_img_x(&img);
+        ds.frames.push(std::sync::Arc::new(img));
+        ds.frames_flip.push(std::sync::Arc::new(flipped));
+        let d = meta_delays.get(i).copied().unwrap_or(0.17);
+        ds.delays.push(d);
+        ds.total_s += d;
+    }
+}
+
+fn dancer_has_frames() -> bool {
+    let mut ds = dancer_store().lock().unwrap();
+    if ds.checked.elapsed().as_secs() >= 2 {
+        reload_dancer(&mut ds);
+    }
+    !ds.frames.is_empty()
+}
+
+fn dancer_frame_at(t: f32, flip_x: bool) -> Option<(std::sync::Arc<Img>, bool)> {
+    let mut ds = dancer_store().lock().unwrap();
+    if ds.checked.elapsed().as_secs() >= 2 {
+        reload_dancer(&mut ds);
+    }
+    if ds.frames.is_empty() {
+        return None;
+    }
+    let total = ds.total_s.max(0.05);
+    let mut rem = t.rem_euclid(total);
+    let list = if flip_x { &ds.frames_flip } else { &ds.frames };
+    for (i, &d) in ds.delays.iter().enumerate() {
+        if rem <= d || i + 1 == list.len() {
+            let is_heart = ds.heart_frames.contains(&i);
+            return list.get(i).cloned().map(|im| (im, is_heart));
+        }
+        rem -= d;
+    }
+    list.first().cloned().map(|im| (im, false))
+}
+
+fn draw_pixel_heart(ui: &mut Ui, cx: i32, cy: i32, px: i32, col: C) {
+    const ROWS: [u8; 5] = [
+        0b01010,
+        0b11111,
+        0b11111,
+        0b01110,
+        0b00100,
+    ];
+    let ox = cx - (5 * px) / 2;
+    let oy = cy - (5 * px) / 2;
+    for (ry, &mask) in ROWS.iter().enumerate() {
+        for rx in 0..5 {
+            if (mask & (1 << (4 - rx))) != 0 {
+                ui.cv.fill(
+                    R::new(ox + rx as i32 * px, oy + ry as i32 * px, px, px),
+                    col,
+                );
+            }
+        }
+    }
+}
+
+/// Draw the chibi dancer with 360° rotation, bass bounce, and floating cute pastel hearts.
+/// When `walk` is true, she dances & rotates while strolling left->right->left across `slot`.
+#[allow(clippy::too_many_arguments)]
+fn draw_chibi_stage(
+    ui: &mut Ui,
+    st: &State,
+    slot: R,
+    alpha: f32,
+    dancer_t: f32,
+    accent: C,
+    walk: bool,
+    flip_override: bool,
+) {
+    let bass = if st.media.playing() && !st.viz.is_empty() {
+        let n = st.viz.len().min(4);
+        st.viz[..n].iter().copied().sum::<f32>() / n as f32
+    } else {
+        0.0
+    };
+
+    // Ping-pong walk cycle: 14s left->right, 14s right->left (with smooth ease at edges)
+    let cycle_s = 28.0f32;
+    let phase = (dancer_t.rem_euclid(cycle_s)) / cycle_s;
+    let going_left = if walk { phase >= 0.5 } else { flip_override };
+    let leg = if phase < 0.5 { phase * 2.0 } else { (1.0 - phase) * 2.0 };
+    let u = leg * leg * (3.0 - 2.0 * leg);
+
+    let Some((img, is_heart)) = dancer_frame_at(dancer_t, going_left) else { return };
+    if img.w <= 0 || img.h <= 0 {
+        return;
+    }
+
+    let max_h = (slot.h - 22).max(64) as f32;
+    let max_w = if walk {
+        max_h.min((slot.w / 3).max(80) as f32)
+    } else {
+        (slot.w - 10).max(64) as f32
+    };
+    let k = (max_w / img.w as f32).min(max_h / img.h as f32);
+    let dw = (img.w as f32 * k).round().max(1.0) as i32;
+    let dh = (img.h as f32 * k).round().max(1.0) as i32;
+
+    let step_bob = if st.media.playing() {
+        ((dancer_t * if walk { 6.2 } else { 5.4 }).sin().abs() * if walk { 4.5 } else { 3.5 }).round() as i32
+    } else {
+        0
+    };
+    let bounce = (bass * 5.0).round() as i32 + step_bob;
+
+    let dx = if walk {
+        let pad_x = 14;
+        let travel = (slot.w - dw - pad_x * 2).max(0);
+        slot.x + pad_x + (travel as f32 * u).round() as i32
+    } else {
+        slot.x + (slot.w - dw) / 2
+    };
+    let base_y = slot.y + (slot.h - dh) / 2;
+    let dy = base_y - bounce;
+
+    // Grounded soft shadow pill beneath her feet
+    let sh_w = (dw * 56 / 100).max(28);
+    let sh_x = dx + (dw - sh_w) / 2;
+    let sh_y = base_y + dh - 5;
+    ui.cv.fill(
+        R::new(sh_x, sh_y, sh_w, 4),
+        accent.alpha(0.20 * alpha),
+    );
+    ui.cv.image_scaled(&img, R::new(dx, dy, dw, dh), alpha);
+
+    // Cute floating Sakura Pink pixel hearts & cream sparkles during heart poses
+    if is_heart && st.media.playing() {
+        let pink = C::hex(0xF4A7BE);
+        let cream = C::hex(0xFFF2EE);
+        for h_idx in 0..3 {
+            let p = ((dancer_t * 1.35 + h_idx as f32 * 0.33).fract()).clamp(0.0, 1.0);
+            let fade = (1.0 - (p - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+            let side = match h_idx {
+                0 => -1.0f32,
+                1 => 1.0f32,
+                _ => 0.15f32,
+            };
+            let hx = dx + dw / 2 + (side * (dw as f32 * 0.34) + (dancer_t * 4.0 + h_idx as f32 * 2.1).sin() * 6.0).round() as i32;
+            let hy = dy + (dh as f32 * 0.24).round() as i32 - (p * 30.0).round() as i32;
+            draw_pixel_heart(ui, hx, hy, if h_idx == 2 { 2 } else { 3 }, pink.alpha(0.92 * fade * alpha));
+            ui.cv.fill(R::new(hx + 6, hy - 4, 2, 2), cream.alpha(0.85 * fade * alpha));
+        }
+    }
+}
+
 pub fn desktop_lyrics_dirty(st: &State) -> bool {
+    let (mode, vis) = {
+        let s = state().lock().unwrap();
+        (s.w_dancer_mode, s.w_vis)
+    };
+    let has_dancer = mode != 3 && dancer_has_frames();
     let want = st.media.playing()
         && !st.media.title.is_empty()
-        && (!st.lyrics.done || !st.lyrics.lines.is_empty());
-    let s = state().lock().unwrap();
-    (want && s.w_vis < 0.996) || (!want && s.w_vis > 0.004)
+        && (has_dancer || !st.lyrics.done || !st.lyrics.lines.is_empty());
+    (want && vis < 0.996) || (!want && vis > 0.004)
 }
 
 pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, framed: bool, show_label: bool) {
     let m = &st.media;
     let ly = &st.lyrics;
     let is_playing = m.playing();
-    let want_show = is_playing && !m.title.is_empty() && (!ly.done || !ly.lines.is_empty());
+    let mode_now = state().lock().unwrap().w_dancer_mode;
+    let has_dancer = mode_now != 3 && dancer_has_frames();
+    let no_lyrics = ly.done && ly.lines.is_empty();
+    let want_show = is_playing && !m.title.is_empty() && (has_dancer || !no_lyrics);
 
-    // Smooth fade-in (when starting playback) and fade-out (when pausing/stopping)
-    let (dt, vis, vis_moving) = {
+    let (dt, vis, vis_moving, dancer_mode, dancer_t) = {
         let mut s = state().lock().unwrap();
         let now = Instant::now();
         let raw_dt = now.duration_since(s.w_last_frame).as_secs_f32();
@@ -3093,6 +3395,9 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
         } else {
             raw_dt.clamp(0.001, 0.05)
         };
+        if is_playing {
+            s.w_dancer_t += dt;
+        }
         let target = if want_show { 1.0 } else { 0.0 };
         let rate = if want_show { 9.5 } else { 7.5 };
         let vk = 1.0 - (-rate * dt).exp();
@@ -3101,10 +3406,9 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
         if !moving {
             s.w_vis = target;
         }
-        (dt, s.w_vis, moving)
+        (dt, s.w_vis, moving, s.w_dancer_mode, s.w_dancer_t)
     };
 
-    // Completely hidden and idle -> zero frame callbacks, 0% CPU
     if vis <= 0.002 && !want_show {
         return;
     }
@@ -3112,7 +3416,6 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
         ui.anim = true;
     }
 
-    // Fade-aware glass panel frame when frame is enabled
     if framed {
         ui.cv.pxbox(
             outer_r,
@@ -3143,13 +3446,14 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
     let sub_ink = base_ink.lerp(accent, 0.32);
     let hov_widget = vis > 0.25 && ui.hover(r);
 
-    // Optional slim floating header (track title + fade-aware [EN] toggle pill)
     let mut stage = r;
     if show_label || hov_widget {
         let (tr_on, tr_loading, tr_lang) = {
             let s = state().lock().unwrap();
             (s.lyrics_translate, s.tr_loading, s.tr_lang.clone())
         };
+        let p_tmp = palette(ui);
+
         let tr_lbl = if !tr_on {
             "EN OFF".to_string()
         } else if tr_loading {
@@ -3161,7 +3465,6 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
         };
         let tr_w = ui.f.width(f_sm, &tr_lbl) + 18;
         let tr_r = R::new(r.right() - tr_w, r.y, tr_w, 20);
-        let p_tmp = palette(ui);
         let tr_hov = vis > 0.25 && ui.hover(tr_r);
         let bg = if tr_on {
             p_tmp.inv_bg.alpha(vis)
@@ -3184,16 +3487,48 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
             ui.zone(tr_r, Act::XiniLyricsTranslate, Cur::Pointer);
         }
 
+        // Chibi mode pill: WALK -> SIDE -> AUTO -> OFF
+        let ch_lbl = match dancer_mode {
+            0 => "CHIBI · WALK",
+            1 => "CHIBI · SIDE",
+            2 => "CHIBI · AUTO",
+            _ => "CHIBI · OFF",
+        };
+        let ch_on = dancer_mode != 3;
+        let ch_w = ui.f.width(f_sm, ch_lbl) + 18;
+        let ch_r = R::new(tr_r.x - 6 - ch_w, r.y, ch_w, 20);
+        let ch_hov = vis > 0.25 && ui.hover(ch_r);
+        let cbg = if ch_on {
+            p_tmp.inv_bg.alpha(vis)
+        } else if ch_hov {
+            p_tmp.hov.alpha(vis)
+        } else {
+            p_tmp.card.alpha(0.68 * vis)
+        };
+        let cbc = if ch_on {
+            p_tmp.inv_bg.alpha(vis)
+        } else if ch_hov {
+            p_tmp.accent.alpha(vis)
+        } else {
+            p_tmp.accent_rim.alpha(vis)
+        };
+        let cfg = if ch_on { p_tmp.inv_fg.alpha(vis) } else { p_tmp.text.alpha(vis) };
+        ui.cv.pxbox(ch_r, &BoxStyle::new(cbg, cbc));
+        ui.cv.text_center(ui.f, f_sm, ch_r, ch_lbl, cfg);
+        if vis > 0.25 {
+            ui.zone(ch_r, Act::XiniLyricsDancer, Cur::Pointer);
+        }
+
         if !m.title.is_empty() {
             let hdr = if m.artist.is_empty() {
-                trunc(&m.title, 48)
+                trunc(&m.title, 44)
             } else {
-                trunc(&format!("{}  ·  {}", m.title, m.artist), 56)
+                trunc(&format!("{}  ·  {}", m.title, m.artist), 52)
             };
             ui.cv.text_in(
                 ui.f,
                 f_sm,
-                R::new(r.x + 2, r.y + 2, (tr_r.x - r.x - 10).max(60), 18),
+                R::new(r.x + 2, r.y + 2, (ch_r.x - r.x - 10).max(60), 18),
                 &hdr,
                 base_ink.alpha((if framed { 0.58 } else { 0.70 }) * vis),
             );
@@ -3201,15 +3536,77 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
         stage = R::new(r.x, r.y + 26, r.w, (r.h - 26).max(80));
     }
 
+    // No lyrics for the current track:
+    // - Mode 1 (CHIBI · SIDE): dances on BOTH sides (left & right) framing the track title
+    // - Mode 0 / 2 (CHIBI · WALK / AUTO): dances, rotates 360° & walks across the full 900x300 box
+    if no_lyrics {
+        if has_dancer {
+            if is_playing || vis_moving {
+                ui.anim = true;
+            }
+            let title_s = if m.artist.is_empty() {
+                trunc(&m.title, 44)
+            } else {
+                trunc(&format!("{}  ·  {}", m.title, m.artist), 50)
+            };
+            if dancer_mode == 1 && stage.w >= 540 {
+                let dw = (stage.h - 8).clamp(148, 192);
+                let left_slot = R::new(stage.x, stage.y, dw, stage.h);
+                let right_slot = R::new(stage.right() - dw, stage.y, dw, stage.h);
+                draw_chibi_stage(ui, st, left_slot, vis, dancer_t, accent, false, false);
+                draw_chibi_stage(ui, st, right_slot, vis, dancer_t + 1.20, accent, false, true);
+                let mid = R::new(left_slot.right() + 8, stage.y, (stage.w - dw * 2 - 16).max(160), stage.h);
+                ui.cv.text_center(ui.f, font::px(16), mid, &title_s, base_ink.alpha(0.86 * vis));
+            } else {
+                let cap_h = 30;
+                let dance_r = R::new(stage.x, stage.y, stage.w, (stage.h - cap_h).max(100));
+                draw_chibi_stage(ui, st, dance_r, vis, dancer_t, accent, true, false);
+                ui.cv.text_center(
+                    ui.f,
+                    font::px(15),
+                    R::new(stage.x + 12, dance_r.bottom() + 2, stage.w - 24, 24),
+                    &title_s,
+                    base_ink.alpha(0.82 * vis),
+                );
+            }
+        }
+        return;
+    }
+
+    // With lyrics:
+    // - Mode 0 (CHIBI · WALK): dances, rotates 360° & walks across the full 900x300 box behind lyrics
+    // - Mode 1 (CHIBI · SIDE): dances on BOTH sides (left & right) framing centered synced lyrics
+    // - Mode 2 (CHIBI · AUTO): lyrics only when lyrics exist
+    if has_dancer && dancer_mode == 0 {
+        draw_chibi_stage(ui, st, stage, vis * 0.85, dancer_t, accent, true, false);
+        if is_playing {
+            ui.anim = true;
+        }
+    } else if has_dancer && dancer_mode == 1 && stage.w >= 540 {
+        let dw = (stage.h - 10).clamp(146, 188);
+        let left_slot = R::new(stage.x, stage.y, dw, stage.h);
+        let right_slot = R::new(stage.right() - dw, stage.y, dw, stage.h);
+        draw_chibi_stage(ui, st, left_slot, vis, dancer_t, accent, false, false);
+        draw_chibi_stage(ui, st, right_slot, vis, dancer_t + 1.20, accent, false, true);
+        stage = R::new(left_slot.right() + 8, stage.y, (stage.w - dw * 2 - 16).max(200), stage.h);
+        if is_playing {
+            ui.anim = true;
+        }
+    } else if has_dancer && dancer_mode == 1 && stage.w >= 420 {
+        let dw = (stage.h - 10).clamp(136, 180);
+        let left_slot = R::new(stage.x, stage.y, dw, stage.h);
+        draw_chibi_stage(ui, st, left_slot, vis, dancer_t, accent, false, false);
+        stage = R::new(left_slot.right() + 8, stage.y, (stage.w - dw - 8).max(200), stage.h);
+        if is_playing {
+            ui.anim = true;
+        }
+    }
+
     if !ly.done {
         if want_show {
             ui.anim = true;
             ui.cv.text_center(ui.f, font::px(18), stage, "Loading synced lyrics…", base_ink.alpha(0.55 * vis));
         }
-        return;
-    }
-
-    if ly.lines.is_empty() {
         return;
     }
 
@@ -3446,10 +3843,8 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
                 let ly_pos = draw_y + li as i32 * lh_act;
                 let lx_pos = stage.x + (stage.w - *lw) / 2;
 
-                // Unsung muted text
                 ui.cv.text(ui.f, f_act, lx_pos, ly_pos, line_str, base_ink.alpha(0.34 * edge_fade));
 
-                // Progressive glowing sweep clipped left-to-right
                 let sung_w = lit_px.clamp(0, *lw + 8);
                 lit_px = (lit_px - *lw).max(0);
                 if sung_w > 0 {
