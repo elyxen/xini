@@ -1809,7 +1809,7 @@ fn draw_popup_chibi_talk(ui: &mut Ui, st: &State, slot: R, dancer_t: f32, accent
         let col = if deep_marathon {
             C::hex(0xC9B6FF)
         } else {
-            C::hex(0xFF94B8)
+            lyrics_color(st, accent)
         };
         (pool[seq % pool.len()], pdur, lt, col)
     };
@@ -1867,9 +1867,10 @@ pub fn draw_launcher_chibi(ui: &mut Ui, st: &State, slot: R, preview_title: Opti
     }
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
-    let pink = C::hex(0xF4A7BE);
+    let stage_col = if st.set.lyrics_accent { ui.t.ember } else { C::hex(DEFAULT_CHIBI_PINK) };
+    let active_lyr = lyrics_color(st, ui.t.ember);
 
-    draw_chibi_stage(ui, st, slot, 0.98, t, pink, false, false);
+    draw_chibi_stage(ui, st, slot, 0.98, t, stage_col, false, false);
 
     let (words, local_t, dur, _seed) = launcher_sfx_source(st, preview_title, t);
     if words.is_empty() {
@@ -1937,7 +1938,7 @@ pub fn draw_launcher_chibi(ui: &mut Ui, st: &State, slot: R, preview_title: Opti
                 (left_edge - lw).max(slot.x + 10)
             };
 
-            let fill = if is_active { C::hex(0xFF94B8) } else { C::hex(0xFFF3E8) };
+            let fill = if is_active { active_lyr } else { C::hex(0xFFF3E8) };
             draw_manga_sfx(ui, face, x, y, phrase, fill, alpha);
         }
     } else {
@@ -1968,11 +1969,22 @@ pub fn draw_launcher_chibi(ui: &mut Ui, st: &State, slot: R, preview_title: Opti
                 (slot.x + 6).min(slot.right() - lw - 6)
             };
             let y = (slot.y + 10 + i as i32 * row_h + pop_y).clamp(slot.y + 4, slot.bottom() - 28);
-            let fill = if is_active { C::hex(0xFF94B8) } else { C::hex(0xFFF3E8) };
+            let fill = if is_active { active_lyr } else { C::hex(0xFFF3E8) };
             draw_manga_sfx(ui, face, x, y, phrase, fill, alpha);
         }
     }
     ui.cv.pop_clip();
+}
+
+const DEFAULT_LYRICS_PINK: u32 = 0xFF94B8;
+const DEFAULT_CHIBI_PINK: u32 = 0xF4A7BE;
+
+fn lyrics_color(st: &State, accent: C) -> C {
+    if st.set.lyrics_accent {
+        accent
+    } else {
+        C::hex(DEFAULT_LYRICS_PINK)
+    }
 }
 
 pub fn lyrics_mode() -> bool {
@@ -3590,9 +3602,11 @@ fn draw_lyrics_stage(
         s.lyrics_scroll_y.round() as i32
     };
 
+    let lyr_col = lyrics_color(st, p.accent);
     let base_ink = if p.is_light { C::hex(0x12151c) } else { C::hex(0xffffff) };
-    let glow_col = if p.is_light { p.accent } else { C::hex(0xffffff).lerp(p.accent, 0.25) };
-    let tr_ink = base_ink.lerp(p.accent, 0.35);
+    let active_ink = if p.is_light { lyr_col } else { C::hex(0xffffff).lerp(lyr_col, 0.62) };
+    let glow_col = lyr_col;
+    let tr_ink = base_ink.lerp(lyr_col, 0.55);
 
     ui.cv.push_clip(r);
 
@@ -3613,14 +3627,14 @@ fn draw_lyrics_stage(
         let hov = can_seek && ui.hover(row_r);
         if can_seek {
             if hov {
-                ui.cv.fill(row_r, p.accent.alpha(0.10 * edge_fade));
+                ui.cv.fill(row_r, lyr_col.alpha(0.10 * edge_fade));
                 let ts = yami_px::clock(blk.at);
                 ui.cv.text_right(
                     ui.f,
                     f_sm,
                     R::new(r.x, draw_y + 4, r.w - 10, 16),
                     &ts,
-                    p.accent.alpha(0.92 * edge_fade),
+                    lyr_col.alpha(0.92 * edge_fade),
                 );
             }
             ui.zone(row_r, Act::XiniLyricsSeek(blk.idx), Cur::Pointer);
@@ -3646,17 +3660,17 @@ fn draw_lyrics_stage(
                     let clip_r = R::new(lx_pos - 4, ly_pos - 4, sung_w + 6, lh_act + 8).inter(&r);
                     if clip_r.w > 0 && clip_r.h > 0 {
                         ui.cv.push_clip(clip_r);
-                        let h2 = glow_col.alpha(0.09 * edge_fade);
+                        let h2 = glow_col.alpha(0.12 * edge_fade);
                         ui.cv.text(ui.f, f_act, lx_pos - 2, ly_pos, line_str, h2);
                         ui.cv.text(ui.f, f_act, lx_pos + 2, ly_pos, line_str, h2);
                         ui.cv.text(ui.f, f_act, lx_pos, ly_pos - 2, line_str, h2);
                         ui.cv.text(ui.f, f_act, lx_pos, ly_pos + 2, line_str, h2);
-                        let h1 = glow_col.alpha(0.24 * edge_fade);
+                        let h1 = glow_col.alpha(0.30 * edge_fade);
                         ui.cv.text(ui.f, f_act, lx_pos - 1, ly_pos, line_str, h1);
                         ui.cv.text(ui.f, f_act, lx_pos + 1, ly_pos, line_str, h1);
                         ui.cv.text(ui.f, f_act, lx_pos, ly_pos - 1, line_str, h1);
                         ui.cv.text(ui.f, f_act, lx_pos, ly_pos + 1, line_str, h1);
-                        ui.cv.text(ui.f, f_act, lx_pos, ly_pos, line_str, base_ink.alpha(0.98 * edge_fade));
+                        ui.cv.text(ui.f, f_act, lx_pos, ly_pos, line_str, active_ink.alpha(0.98 * edge_fade));
                         ui.cv.pop_clip();
                     }
                 }
@@ -3959,7 +3973,7 @@ fn draw_chibi_stage(
 
     // Cute floating Sakura Pink pixel hearts & cream sparkles during heart poses
     if is_heart && st.media.playing() {
-        let pink = C::hex(0xF4A7BE);
+        let pink = if st.set.lyrics_accent { accent } else { C::hex(DEFAULT_CHIBI_PINK) };
         let cream = C::hex(0xFFF2EE);
         for h_idx in 0..3 {
             let p = ((dancer_t * 1.35 + h_idx as f32 * 0.33).fract()).clamp(0.0, 1.0);
@@ -4054,9 +4068,11 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
     let lh_sub_near = ui.f.line(f_sub_near) + 4;
     let gap_block = if compact { 12 } else { 16 };
 
+    let lyr_col = lyrics_color(st, accent);
     let base_ink = if ui.t.light { C::hex(0x111318) } else { C::hex(0xffffff) };
-    let glow_col = if ui.t.light { accent } else { C::hex(0xffffff).lerp(accent, 0.25) };
-    let sub_ink = base_ink.lerp(accent, 0.32);
+    let active_ink = if ui.t.light { lyr_col } else { C::hex(0xffffff).lerp(lyr_col, 0.62) };
+    let glow_col = lyr_col;
+    let sub_ink = base_ink.lerp(lyr_col, 0.55);
     let hov_widget = vis > 0.25 && ui.hover(r);
 
     let mut stage = r;
@@ -4449,7 +4465,7 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
         let hov = can_seek && ui.hover(row_r);
         if can_seek {
             if hov {
-                ui.cv.fill(row_r, accent.alpha(0.10 * edge_fade));
+                ui.cv.fill(row_r, lyr_col.alpha(0.10 * edge_fade));
             }
             ui.zone(row_r, Act::XiniLyricsSeek(blk.idx), Cur::Pointer);
         }
@@ -4473,17 +4489,17 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
                     let clip_r = R::new(lx_pos - 4, ly_pos - 4, sung_w + 6, lh_act + 8).inter(&stage);
                     if clip_r.w > 0 && clip_r.h > 0 {
                         ui.cv.push_clip(clip_r);
-                        let h2 = glow_col.alpha(0.11 * edge_fade);
+                        let h2 = glow_col.alpha(0.14 * edge_fade);
                         ui.cv.text(ui.f, f_act, lx_pos - 2, ly_pos, line_str, h2);
                         ui.cv.text(ui.f, f_act, lx_pos + 2, ly_pos, line_str, h2);
                         ui.cv.text(ui.f, f_act, lx_pos, ly_pos - 2, line_str, h2);
                         ui.cv.text(ui.f, f_act, lx_pos, ly_pos + 2, line_str, h2);
-                        let h1 = glow_col.alpha(0.26 * edge_fade);
+                        let h1 = glow_col.alpha(0.32 * edge_fade);
                         ui.cv.text(ui.f, f_act, lx_pos - 1, ly_pos, line_str, h1);
                         ui.cv.text(ui.f, f_act, lx_pos + 1, ly_pos, line_str, h1);
                         ui.cv.text(ui.f, f_act, lx_pos, ly_pos - 1, line_str, h1);
                         ui.cv.text(ui.f, f_act, lx_pos, ly_pos + 1, line_str, h1);
-                        ui.cv.text(ui.f, f_act, lx_pos, ly_pos, line_str, base_ink.alpha(0.98 * edge_fade));
+                        ui.cv.text(ui.f, f_act, lx_pos, ly_pos, line_str, active_ink.alpha(0.98 * edge_fade));
                         ui.cv.pop_clip();
                     }
                 }

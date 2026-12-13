@@ -89,15 +89,17 @@ pub(crate) fn tab_color(ui: &mut Ui, st: &State, b: R) {
     ui.button(R::new(rx + bw + 8, y + 20, bw, 24), "светлая", "sun", Tone::Plain, s.light, true, Act::SCycle("theme_light"));
     y += 54;
     // образец
-    let r = R::new(b.x, y, b.w, (b.bottom() - y).min(70));
-    if r.h > 30 {
-        ui.cv.pxbox(r, &BoxStyle::new(t.glass_panel(), t.border));
-        let mut x = r.x + 10;
-        for c in [t.bg, t.panel, t.surface, t.surface_hi, t.border, t.dim, t.blood, t.red, t.glow, t.ember, t.text_dim, t.text] {
-            ui.cv.pxbox(R::new(x, r.y + 10, 26, r.h - 20), &BoxStyle::new(c, t.border));
-            x += 32;
-        }
+    let r = R::new(b.x, y, b.w, 52);
+    ui.cv.pxbox(r, &BoxStyle::new(t.glass_panel(), t.border));
+    let mut x = r.x + 10;
+    for c in [t.bg, t.panel, t.surface, t.surface_hi, t.border, t.dim, t.blood, t.red, t.glow, t.ember, t.text_dim, t.text] {
+        ui.cv.pxbox(R::new(x, r.y + 10, 26, r.h - 20), &BoxStyle::new(c, t.border));
+        x += 32;
     }
+    y += 62;
+    y = title(ui, b.x, y, b.w, "Lyrics color");
+    ui.toggle(R::new(lx, y, hw, 40), "Default pink", "Sakura pink (#FF94B8)", !s.lyrics_accent, Act::SBool("lyrics_pink"));
+    ui.toggle(R::new(rx, y, hw, 40), "Accent sync", "Follow shell palette accent", s.lyrics_accent, Act::SBool("lyrics_accent"));
 }
 
 /// чужие программы в цветах палитры (themeApps, #17): каждую можно выключить — тогда yami её не трогает
@@ -497,6 +499,8 @@ pub(crate) fn tab_dock(ui: &mut Ui, st: &State, b: R) {
     y += 46;
     ui.toggle(R::new(b.x, y, half, 40), "кнопка программ", "в начале дока", s.dock_launcher, Act::SBool("dock_launcher"));
     ui.toggle(R::new(b.x + half + 20, y, half, 40), "корзина", "в конце дока", s.dock_trash, Act::SBool("dock_trash"));
+    y += 46;
+    ui.toggle(R::new(b.x, y, b.w, 40), "Trash sound effects", "KDE Dolphin style on trash / empty", s.trash_sfx, Act::SBool("trash_sfx"));
     y += 48;
     let side = match s.dock_side.as_str() {
         "top" => "сверху",

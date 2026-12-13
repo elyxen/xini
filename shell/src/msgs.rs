@@ -249,6 +249,12 @@ impl App {
                 }
             }
             Msg::SetAdded(r) => self.sets_added(r),
+            Msg::Trash(full) => {
+                if self.st.trash_full != full {
+                    self.st.trash_full = full;
+                    self.dirty_where(|k| matches!(k, SKind::Dock | SKind::Modal));
+                }
+            }
         }
     }
 

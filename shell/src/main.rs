@@ -98,6 +98,7 @@ mod welcome;
 mod widgets;
 mod wizinst;
 mod wizpages;
+mod trash_sfx;
 mod xini_sound;
 
 fn main() {

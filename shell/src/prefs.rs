@@ -57,6 +57,7 @@ impl App {
         self.setup_idle();
         self.sync_bar_outputs();
         self.sync_widgets();
+        crate::trash_sfx::set_enabled(self.st.set.trash_sfx);
         self.sync_dock();
         self.sync_bar();
         self.dirty_all();

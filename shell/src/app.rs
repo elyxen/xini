@@ -210,6 +210,8 @@ pub enum Msg {
     SkwdLayers(Vec<String>),
     /// проверка обновлений (update.rs)
     Update(crate::update::Info),
+    /// корзина пуста / не пуста (trash_sfx.rs)
+    Trash(bool),
 }
 
 pub struct Res {
@@ -720,6 +722,8 @@ pub fn run() {
     media::spawn(tx.clone());
     net::spawn_bt(tx.clone());
     crate::bright::spawn(tx.clone());
+    crate::trash_sfx::set_enabled(app.st.set.trash_sfx);
+    crate::trash_sfx::spawn(tx.clone());
     app.sleep_ack = Some(crate::sleep::spawn(tx.clone()));
     app.write_palette();
     crate::prefs::write_style(&app.st.set);

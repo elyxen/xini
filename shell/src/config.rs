@@ -321,6 +321,8 @@ pub struct Settings {
     pub dock_running: bool,
     pub dock_launcher: bool,
     pub dock_trash: bool,
+    /// KDE Dolphin style sound effects on trash / empty trash
+    pub trash_sfx: bool,
     pub dock_pins: Vec<String>,
 
     // курсор: yami (пиксельный в палитре) | system
@@ -405,6 +407,8 @@ pub struct Settings {
     pub media_art_net: bool,
     /// тексты песен с lrclib.net (иначе — только от плеера и файлы .lrc рядом с треком)
     pub lyrics_net: bool,
+    /// sync lyrics highlight/glow color with shell theme accent (false = default Sakura pink)
+    pub lyrics_accent: bool,
     /// когда bluetooth включается, переподключать сопряжённые доверенные устройства (наушники, мыши…; #36)
     pub bt_reconnect: bool,
     /// эквалайзер всплывашки музыки и модуля `media`: стиль виджета (bars, line…) или "off" (#13)
@@ -647,6 +651,7 @@ impl Default for Settings {
             dock_running: true,
             dock_launcher: true,
             dock_trash: true,
+            trash_sfx: true,
             cursor: "yami".into(),
             cursor_size: 24,
             font_size: 0,
@@ -693,6 +698,7 @@ impl Default for Settings {
             notif_cast: false,
             media_art_net: true,
             lyrics_net: true,
+            lyrics_accent: false,
             bt_reconnect: true,
             media_viz: "bars".into(),
             media_view: "cover".into(),

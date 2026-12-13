@@ -179,7 +179,12 @@ impl App {
 
     pub fn menu_act(&mut self, a: MAct) {
         match a {
-            MAct::Win(id, op) => self.window_op(id, op),
+            MAct::Win(id, op) => {
+                self.window_op(id, op);
+                if op == "focus" && self.st.modal == Some(crate::app::Modal::Launcher) {
+                    self.close_modal();
+                }
+            }
             MAct::Tray(svc, path, item) => {
                 crate::dbus::tray_menu_click(&svc, &path, item);
                 // пункт выбран из меню во всплывашке трея — закрыть и её

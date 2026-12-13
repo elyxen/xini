@@ -5,7 +5,7 @@
 // ЛКМ — открыть или переключиться (ещё раз — свернуть, несколько окон — по кругу),
 // СКМ — новое окно, колесо — окна по кругу, ПКМ — меню: окна, закрепить, закрыть все.
 
-use crate::app::{App, SKind, State};
+use crate::app::{App, Modal, SKind, State};
 use crate::font::PX;
 use crate::gfx::{BoxStyle, R};
 use crate::icons::{self, App as DApp};
@@ -305,6 +305,176 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
     }
 }
 
+/// Horizontal bottom dock embedded inside the fullscreen Floating launcher.
+pub fn draw_embedded_bottom(ui: &mut Ui, st: &State, w: i32, h: i32, interactive: bool) {
+    let t = ui.t;
+    let list = items(st);
+    let c = cell(st);
+    let sz = st.set.dock_size;
+    let th = sz + 24;
+    let len = (slots(st, list.len()) * c
+        + 16
+        + if st.set.dock_launcher { 9 } else { 0 }
+        + if st.set.dock_trash { 9 } else { 0 })
+        .max(120);
+    let p = R::new((w - len) / 2, h - th - MARGIN, len, th);
+
+    ui.cv.pxbox(p, &BoxStyle::new(t.glass_bg(), t.border).shadow(4));
+    if interactive {
+        ui.zone(p, Act::Block, Cur::Default);
+    }
+
+    let mut pos = 8;
+    let mut tip: Option<(R, String)> = None;
+    let slot = |pos: i32| R::new(p.x + pos, p.y, c, p.h);
+    let sep = |ui: &mut Ui, pos: i32| {
+        ui.cv.fill(R::new(p.x + pos + 4, p.y + 8, 1, p.h - 16), t.border);
+    };
+    let lift = |r: R, d: i32| R::new(r.x, r.y - d, r.w, r.h);
+
+    if st.set.dock_launcher {
+        let r = slot(pos);
+        let hov = interactive && ui.hover(r);
+        let active = hov || st.modal == Some(Modal::Launcher);
+        let ic = lift(
+            R::new(r.x + (r.w - sz) / 2, r.y + (r.h - sz) / 2, sz, sz),
+            if hov { 3 } else { 0 },
+        );
+        let q = (sz / 2 - 3).max(4);
+        for i in 0..4 {
+            let col = if i == 0 || active { t.red } else { t.dim };
+            ui.cv.pxbox(
+                R::new(ic.x + 2 + (i % 2) * (q + 4), ic.y + 2 + (i / 2) * (q + 4), q, q),
+                &BoxStyle::new(col, crate::theme::CLEAR).bevel(true),
+            );
+        }
+        if interactive {
+            ui.zone(r, Act::DockLauncher, Cur::Pointer);
+            if hov {
+                tip = Some((r, crate::i18n::tr("программы").to_string()));
+            }
+        }
+        pos += c;
+        sep(ui, pos);
+        pos += 9;
+    }
+
+    let first = pos;
+    let now_hov = if interactive && st.menu.is_none() {
+        (0..list.len()).find(|i| ui.hover(slot(first + *i as i32 * c)))
+    } else {
+        None
+    };
+    let (mut cur, mut prev, mut at) = st.dock_hov.get();
+    if now_hov != cur {
+        (prev, cur, at) = (cur, now_hov, Instant::now());
+        st.dock_hov.set((cur, prev, at));
+    }
+    let dur = if st.set.anim() { 140.0 * st.set.anim_speed.max(0.1) } else { 0.0 };
+    let k = if dur <= 0.0 { 1.0 } else { (at.elapsed().as_millis() as f32 / dur).min(1.0) };
+    if k < 1.0 {
+        ui.anim = true;
+    }
+    let ease = 1.0 - (1.0 - k) * (1.0 - k);
+    let wave = st.set.dock_anim == "wave";
+    let weight = |h: Option<usize>, i: usize| -> f32 {
+        let Some(h) = h else { return 0.0 };
+        match (h as i32 - i as i32).unsigned_abs() {
+            0 => 1.0,
+            1 if wave => 0.5,
+            2 if wave => 0.2,
+            _ => 0.0,
+        }
+    };
+
+    for (i, it) in list.iter().enumerate() {
+        let r = slot(pos);
+        let hov = now_hov == Some(i);
+        let amount = weight(cur, i) * ease + weight(prev, i) * (1.0 - ease);
+        let focused = it.focused();
+        if focused {
+            ui.cv.pxbox(r.inset(3), &BoxStyle::new(t.selection.alpha(0.55), crate::theme::CLEAR));
+        } else if hov {
+            ui.cv.pxbox(r.inset(3), &BoxStyle::new(t.surface_hi.alpha(0.7), crate::theme::CLEAR));
+        }
+        let (grow, rise) = match st.set.dock_anim.as_str() {
+            "none" => (0.0, 0.0),
+            "lift" => (0.0, 6.0),
+            _ => (8.0, 4.0),
+        };
+        let up = bounce(st, &it.id) + (rise * amount).round() as i32;
+        let isz = sz + ((grow * amount / 2.0).round() as i32) * 2;
+        let ic = lift(R::new(r.x + (r.w - isz) / 2, r.y + (r.h - isz) / 2 - 2, isz, isz), up);
+        let dim = !it.wins.is_empty() && it.wins.iter().all(|w| st.niri.is_min(w));
+        ui.app_icon(&it.icon, ic.x, ic.y, isz, if dim { 0.5 } else { 1.0 });
+
+        let n = it.wins.len().min(3) as i32;
+        if n > 0 {
+            let (dw, gap) = (4, 3);
+            let total = if focused { 14 } else { n * dw + (n - 1) * gap };
+            let (dx, dy) = (r.x + (r.w - total) / 2, r.bottom() - 7);
+            if focused {
+                ui.cv.fill(R::new(dx, dy, total, 4), t.ember);
+            } else {
+                for idx in 0..n {
+                    ui.cv.fill(
+                        R::new(dx + idx * (dw + gap), dy, 4, 4),
+                        if dim { t.text_faint } else { t.red },
+                    );
+                }
+            }
+        }
+        if it.wins.iter().any(|w| w.urgent) && (st.started.elapsed().as_millis() / 400) % 2 == 0 {
+            ui.cv.outline(r.inset(2), t.ember, 2);
+        }
+        if interactive {
+            ui.zone(r, Act::DockItem(i), Cur::Pointer);
+            if hov && st.set.dock_labels {
+                let label = if it.wins.len() == 1 && !it.wins[0].title.is_empty() {
+                    it.wins[0].title.clone()
+                } else {
+                    it.name.clone()
+                };
+                tip = Some((r, label));
+            }
+        }
+        pos += c;
+    }
+
+    if st.set.dock_trash {
+        sep(ui, pos);
+        pos += 9;
+        let r = slot(pos);
+        let hov = interactive && ui.hover(r);
+        let full = st.trash_full;
+        let k = (sz / 7).max(2);
+        let ic = lift(
+            R::new(r.x + (r.w - 7 * k) / 2, r.y + (r.h - 7 * k) / 2, 7 * k, 7 * k),
+            if hov { 3 } else { 0 },
+        );
+        ui.cv.icon("trash", ic.x, ic.y, k, if hov { t.ember } else if full { t.red } else { t.text_dim });
+        if full {
+            ui.cv.fill(R::new(ic.right() - k, ic.y - k, k * 2, k * 2), t.ember);
+        }
+        if interactive {
+            ui.zone(r, Act::DockTrash, Cur::Pointer);
+            if hov {
+                tip = Some((r, crate::i18n::tr("корзина").to_string()));
+            }
+        }
+    }
+
+    if let Some((r, s)) = tip {
+        let tw = ui.w(PX, &s).min(260) + 18;
+        let tr = R::new((r.x + r.w / 2 - tw / 2).clamp(8, (w - tw - 8).max(8)), p.y - 28, tw, 22);
+        ui.cv.pxbox(tr, &BoxStyle::new(t.panel.alpha(0.97), t.red));
+        ui.text_in(PX, R::new(tr.x + 9, tr.y, tr.w - 14, tr.h), &s, t.text);
+    }
+    if st.dock_bounce.iter().any(|b| b.1.elapsed().as_millis() < 600) {
+        ui.anim = true;
+    }
+}
+
 impl App {
     /// показывать ли док сейчас (без учёта наведения)
     fn dock_shown(&self, out: &str) -> bool {
@@ -465,16 +635,35 @@ impl App {
     pub fn dock_click(&mut self, i: usize, button: u32, sid: u32, zone: R) {
         let list = items(&self.st);
         let Some(it) = list.get(i).cloned() else { return };
+        let close_launcher = self.st.modal == Some(Modal::Launcher);
         match button {
-            0x112 => self.dock_launch(&it),
+            0x112 => {
+                self.dock_launch(&it);
+                if close_launcher {
+                    self.close_modal();
+                }
+            }
             0x111 => self.dock_menu(&it, sid, zone),
             _ => {
                 if it.wins.is_empty() {
                     self.dock_launch(&it);
+                    if close_launcher {
+                        self.close_modal();
+                    }
                     return;
                 }
                 let mut ws = it.wins.clone();
                 ws.sort_by(|a, b| b.ts.partial_cmp(&a.ts).unwrap_or(std::cmp::Ordering::Equal));
+                if close_launcher {
+                    let w = &ws[0];
+                    if self.st.niri.is_min(w) {
+                        self.st.niri.restore(w.id);
+                    } else {
+                        self.st.niri.act(serde_json::json!({"FocusWindow": {"id": w.id}}));
+                    }
+                    self.close_modal();
+                    return;
+                }
                 if let Some(f) = ws.iter().position(|w| w.focused) {
                     if ws.len() == 1 {
                         self.st.niri.toggle_minimize(ws[0].id);
@@ -522,7 +711,14 @@ impl App {
     }
 
     fn dock_menu(&mut self, it: &Item, sid: u32, zone: R) {
-        let (out, ox, oy, p) = self.dock_origin(sid);
+        let in_modal = self.surf_kind(sid) == Some(SKind::Modal);
+        let (out, ox, oy, p) = if in_modal {
+            let out = self.surfs.get(&sid).map(|s| s.output.clone()).unwrap_or_else(|| self.focus_out());
+            let (bt, _, _, bl) = self.bar_reserve(&out);
+            (out, bl, bt, zone)
+        } else {
+            self.dock_origin(sid)
+        };
         let id: &'static str = Box::leak(it.id.clone().into_boxed_str());
         let mut items = vec![];
         for w in &it.wins {
@@ -550,18 +746,82 @@ impl App {
         let (mw, mh) = crate::menu::size(&m, &mut self.res.fonts);
         let cx = ox + zone.x + zone.w / 2;
         let cy = oy + zone.y + zone.h / 2;
-        let (x, y) = match self.st.set.dock_side.as_str() {
-            "top" => (cx - mw / 2, oy + p.bottom() + 6),
-            "left" => (ox + p.right() + 6, cy - mh / 2),
-            "right" => (ox + p.x - mw - 6, cy - mh / 2),
-            _ => (cx - mw / 2, oy + p.y - mh - 6),
+        let (x, y) = if in_modal {
+            (cx - mw / 2, oy + p.y - mh - 6)
+        } else {
+            match self.st.set.dock_side.as_str() {
+                "top" => (cx - mw / 2, oy + p.bottom() + 6),
+                "left" => (ox + p.right() + 6, cy - mh / 2),
+                "right" => (ox + p.x - mw - 6, cy - mh / 2),
+                _ => (cx - mw / 2, oy + p.y - mh - 6),
+            }
         };
         m.x = x;
         m.y = y;
         self.open_menu(m);
     }
 
+    pub fn dock_trash_click(&mut self, button: u32, sid: u32, zone: R) {
+        if button == 0x111 {
+            let in_modal = self.surf_kind(sid) == Some(SKind::Modal);
+            let (out, ox, oy, p) = if in_modal {
+                let out = self.surfs.get(&sid).map(|s| s.output.clone()).unwrap_or_else(|| self.focus_out());
+                let (bt, _, _, bl) = self.bar_reserve(&out);
+                (out, bl, bt, zone)
+            } else {
+                self.dock_origin(sid)
+            };
+            let mut empty = MItem::new(
+                crate::i18n::select("очистить корзину", "empty trash"),
+                "trash",
+                MAct::Dock("__trash__", "empty"),
+            )
+            .danger();
+            empty.enabled = self.st.trash_full;
+            let items = vec![
+                MItem::new("открыть", "folder", MAct::Dock("__trash__", "open")),
+                MItem::sep(),
+                empty,
+            ];
+            let mut m = MenuState::new(&out, 0, 0, "корзина", items);
+            let (mw, mh) = crate::menu::size(&m, &mut self.res.fonts);
+            let cx = ox + zone.x + zone.w / 2;
+            let cy = oy + zone.y + zone.h / 2;
+            let (x, y) = if in_modal {
+                (cx - mw / 2, oy + p.y - mh - 6)
+            } else {
+                match self.st.set.dock_side.as_str() {
+                    "top" => (cx - mw / 2, oy + p.bottom() + 6),
+                    "left" => (ox + p.right() + 6, cy - mh / 2),
+                    "right" => (ox + p.x - mw - 6, cy - mh / 2),
+                    _ => (cx - mw / 2, oy + p.y - mh - 6),
+                }
+            };
+            m.x = x;
+            m.y = y;
+            self.open_menu(m);
+            return;
+        }
+        App::open_dir("trash:///".into());
+        if self.st.modal == Some(Modal::Launcher) {
+            self.close_modal();
+        }
+    }
+
     pub fn dock_op(&mut self, id: &str, op: &str) {
+        if id == "__trash__" {
+            match op {
+                "open" => {
+                    App::open_dir("trash:///".into());
+                    if self.st.modal == Some(Modal::Launcher) {
+                        self.close_modal();
+                    }
+                }
+                "empty" => crate::trash_sfx::empty_trash(self.tx.clone()),
+                _ => {}
+            }
+            return;
+        }
         let list = items(&self.st);
         let it = list.iter().find(|i| i.id == id).cloned();
         let pins = &mut self.st.set.dock_pins;
@@ -569,6 +829,9 @@ impl App {
             "new" => {
                 if let Some(it) = it {
                     self.dock_launch(&it);
+                    if self.st.modal == Some(Modal::Launcher) {
+                        self.close_modal();
+                    }
                 }
                 return;
             }

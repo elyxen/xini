@@ -171,6 +171,8 @@ impl App {
                     "dock_labels" => s.dock_labels = !s.dock_labels,
                     "dock_launcher" => s.dock_launcher = !s.dock_launcher,
                     "dock_trash" => s.dock_trash = !s.dock_trash,
+                    "trash_sfx" => s.trash_sfx = !s.trash_sfx,
+                    "lyrics_accent" | "lyrics_pink" => s.lyrics_accent = !s.lyrics_accent,
                     "float_pip" => s.float_pip = !s.float_pip,
                     "game_fullscreen" => s.game_fullscreen = !s.game_fullscreen,
                     "game_vrr" => s.game_vrr = !s.game_vrr,

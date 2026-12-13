@@ -2913,18 +2913,32 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
         false,
         Act::Block,
     );
+    let real_bottom_dock = st.set.dock && st.set.dock_hide == "never" && st.set.dock_side == "bottom";
+    let embed_dock = !real_bottom_dock;
+    let dock_clear = if embed_dock {
+        (st.set.dock_size + 24 + crate::dock::MARGIN + 14).max(76)
+    } else {
+        18
+    };
+
     if kw_active.is_some() {
         let pw = (w - 36).max(640);
         let top = field.bottom() + 20;
-        let ph = (h - top - 24).max(360);
+        let bot_pad = if embed_dock { dock_clear + 12 } else { 24 };
+        let ph = (h - top - bot_pad).max(320);
         let panel = R::new((w - pw) / 2, top, pw, ph);
         draw_keyword_results(ui, st, panel, true);
+        if embed_dock {
+            crate::dock::draw_embedded_bottom(ui, st, w, h, true);
+        }
         return;
     }
 
-    let dock_clear = 76;
     if n == 0 {
         ui.text_center(PX, R::new(0, h / 2 - 12, w, 24), "ничего не нашлось", t.text_faint);
+        if embed_dock {
+            crate::dock::draw_embedded_bottom(ui, st, w, h, true);
+        }
         return;
     }
 
@@ -3090,6 +3104,10 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
                 ui.zone(dr, Act::LPage(p), Cur::Pointer);
             }
         }
+    }
+
+    if embed_dock {
+        crate::dock::draw_embedded_bottom(ui, st, w, h, !folder_open);
     }
 
     if let Some(fid) = &l.open_folder {

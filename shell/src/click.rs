@@ -359,7 +359,7 @@ impl App {
             }
             Act::DockItem(i) => self.dock_click(i, button, sid, zone),
             Act::DockLauncher => self.toggle_modal(Modal::Launcher, button == RMB),
-            Act::DockTrash => App::open_dir("trash:///".into()),
+            Act::DockTrash => self.dock_trash_click(button, sid, zone),
             Act::Pavu => {
                 self.close_all();
                 App::spawn(&["pavucontrol".into()]);
