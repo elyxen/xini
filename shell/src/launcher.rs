@@ -1358,7 +1358,6 @@ pub fn stop_yt_preview() {
         let _ = ch.wait();
     }
     st.playing_id = None;
-    crate::xini_sound::stop_preview_lyrics();
 }
 
 /// Toggle audio-only preview playback for a validated 11-char YouTube ID via Spacebar.

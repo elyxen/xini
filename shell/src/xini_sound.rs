@@ -1391,49 +1391,6 @@ pub fn play_yt_in_sonora(id: &str, title: &str, channel: &str, music: bool) {
 }
 
 
-struct PreviewLyrics {
-    vid: String,
-    key: String,
-    started: Instant,
-    lines: Vec<crate::lyrics::Line>,
-    synced: bool,
-}
-
-fn preview_lyrics_store() -> &'static Mutex<Option<PreviewLyrics>> {
-    static ST: OnceLock<Mutex<Option<PreviewLyrics>>> = OnceLock::new();
-    ST.get_or_init(|| Mutex::new(None))
-}
-
-pub fn stop_preview_lyrics() {
-    *preview_lyrics_store().lock().unwrap() = None;
-}
-
-pub fn start_preview_lyrics(vid: &str, title: &str, artist: &str) {
-    let vid_s = vid.to_string();
-    let key = format!("prev:{vid_s}");
-    let t_s = title.to_string();
-    let a_s = artist.to_string();
-    *preview_lyrics_store().lock().unwrap() = Some(PreviewLyrics {
-        vid: vid_s.clone(),
-        key: key.clone(),
-        started: Instant::now(),
-        lines: Vec::new(),
-        synced: false,
-    });
-    std::thread::spawn(move || {
-        if let Ok(Some(raw)) = crate::lyrics::from_net_with_vid(&a_s, &t_s, 0.0, Some(&vid_s)) {
-            let (lines, synced) = crate::lyrics::parse(&raw);
-            let mut g = preview_lyrics_store().lock().unwrap();
-            if let Some(pl) = g.as_mut() {
-                if pl.vid == vid_s {
-                    pl.lines = lines;
-                    pl.synced = synced;
-                }
-            }
-        }
-    });
-}
-
 fn draw_manga_sfx(ui: &mut Ui, face: crate::font::Face, x: i32, y: i32, txt: &str, fill: C, alpha: f32) {
     let a = alpha.clamp(0.0, 1.0);
     if a <= 0.03 || txt.is_empty() {
@@ -1495,39 +1452,8 @@ fn launcher_sfx_source(st: &State, preview_title: Option<&str>, t: f32) -> (Vec<
         }
     }
 
-    // 2. Live synced lyrics for Alt+Space preview (if fetched), else her own cute thoughts
+    // 2. Cute thoughts during audio preview
     if preview_title.is_some() {
-        let prev_hit = {
-            let g = preview_lyrics_store().lock().unwrap();
-            g.as_ref().and_then(|pl| {
-                if !pl.synced || pl.lines.is_empty() {
-                    return None;
-                }
-                let pos = (pl.started.elapsed().as_secs_f64() - 1.2).max(0.0);
-                let idx = pl.lines.iter().rposition(|l| l.at <= pos)?;
-                let start_at = pl.lines[idx].at;
-                let end_at = pl.lines.get(idx + 1).map(|l| l.at).unwrap_or(start_at + 4.2);
-                Some((pl.key.clone(), pl.lines.clone(), idx, pos, start_at, end_at))
-            })
-        };
-        if let Some((pkey, plines, idx, pos, start_at, end_at)) = prev_hit {
-            ensure_lyrics_translation(&pkey, &plines);
-            let tr = {
-                let s = state().lock().unwrap();
-                if s.lyrics_translate && s.tr_key == pkey {
-                    s.tr_lines.get(idx).filter(|x| !x.trim().is_empty()).cloned()
-                } else {
-                    None
-                }
-            };
-            let raw = tr.unwrap_or_else(|| plines[idx].text.clone());
-            let words = split_clean(&raw);
-            if !words.is_empty() {
-                let dur = (end_at - start_at).clamp(1.2, 7.5) as f32;
-                let local_t = (pos - start_at).max(0.0) as f32;
-                return (words, local_t.min(dur), dur, idx * 13);
-            }
-        }
         const PREV_THOUGHTS: &[&str] = &[
             "OOH THIS HITS",
             "LOVE THIS VIBE",
@@ -1594,6 +1520,345 @@ fn group_manga_phrases(words: &[String], max_chars: usize, max_chunks: usize) ->
         chunks.push(cur);
     }
     chunks
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TalkReact {
+    Next,
+    Prev,
+    Pause,
+    Resume,
+    Marathon,
+}
+
+struct PopupTalkState {
+    initialized: bool,
+    last_key: String,
+    prev_stack: Vec<String>,
+    was_playing: bool,
+    react: Option<(TalkReact, Instant, usize)>,
+    react_seq: usize,
+    session_start: Option<Instant>,
+    last_play_at: Option<Instant>,
+    tracks_in_session: usize,
+    last_marathon_mark: u64,
+}
+
+impl Default for PopupTalkState {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            last_key: String::new(),
+            prev_stack: Vec::new(),
+            was_playing: false,
+            react: None,
+            react_seq: 0,
+            session_start: None,
+            last_play_at: None,
+            tracks_in_session: 0,
+            last_marathon_mark: 0,
+        }
+    }
+}
+
+fn draw_popup_chibi_talk(ui: &mut Ui, st: &State, slot: R, dancer_t: f32, accent: C) {
+    draw_chibi_stage(ui, st, slot, 0.96, dancer_t, accent, false, true);
+    if slot.w < 140 || slot.h < 140 {
+        return;
+    }
+
+    let playing = st.media.playing();
+    let hr = crate::clock::local_now().hour;
+    let is_late_night = hr >= 23 || hr < 5;
+    let is_deep_night = hr >= 1 && hr < 5;
+    let track_key = if st.media.title.is_empty() {
+        String::new()
+    } else {
+        format!("{}|{}", st.media.title, st.media.art)
+    };
+    let now = Instant::now();
+
+    static TALK_STATE: OnceLock<Mutex<PopupTalkState>> = OnceLock::new();
+    let (active_react, session_mins, tracks_count) = {
+        let mut s = TALK_STATE
+            .get_or_init(|| Mutex::new(PopupTalkState::default()))
+            .lock()
+            .unwrap();
+
+        if !s.initialized {
+            s.initialized = true;
+            s.last_key = track_key.clone();
+            s.was_playing = playing;
+            if playing {
+                s.session_start = Some(now);
+                s.last_play_at = Some(now);
+                if !track_key.is_empty() {
+                    s.tracks_in_session = 1;
+                }
+            }
+        } else {
+            if !playing {
+                if let Some(lp) = s.last_play_at {
+                    if now.duration_since(lp).as_secs() > 20 * 60 {
+                        s.session_start = None;
+                        s.tracks_in_session = 0;
+                        s.last_marathon_mark = 0;
+                    }
+                }
+            } else {
+                if s.session_start.is_none() {
+                    s.session_start = Some(now);
+                    s.tracks_in_session = if track_key.is_empty() { 0 } else { 1 };
+                    s.last_marathon_mark = 0;
+                }
+                s.last_play_at = Some(now);
+            }
+
+            let mut track_changed = false;
+            if !track_key.is_empty() && !s.last_key.is_empty() && track_key != s.last_key {
+                track_changed = true;
+                let kind = if s.prev_stack.last().map(|k| k == &track_key).unwrap_or(false) {
+                    s.prev_stack.pop();
+                    TalkReact::Prev
+                } else {
+                    let old = s.last_key.clone();
+                    s.prev_stack.push(old);
+                    if s.prev_stack.len() > 24 {
+                        s.prev_stack.remove(0);
+                    }
+                    TalkReact::Next
+                };
+                s.last_key = track_key.clone();
+                s.tracks_in_session = s.tracks_in_session.saturating_add(1);
+                s.react_seq = s.react_seq.wrapping_add(1);
+                s.react = Some((kind, now, s.react_seq));
+            } else if !track_key.is_empty() && s.last_key.is_empty() {
+                s.last_key = track_key.clone();
+                if playing {
+                    s.tracks_in_session = s.tracks_in_session.max(1);
+                }
+            }
+
+            if !track_changed && playing != s.was_playing {
+                let kind = if playing {
+                    TalkReact::Resume
+                } else {
+                    TalkReact::Pause
+                };
+                s.react_seq = s.react_seq.wrapping_add(1);
+                s.react = Some((kind, now, s.react_seq));
+            }
+            s.was_playing = playing;
+
+            if playing && is_late_night {
+                if let Some(start) = s.session_start {
+                    let mins = now.duration_since(start).as_secs() / 60;
+                    let mark = mins / 30;
+                    if mark >= 1 && mark > s.last_marathon_mark && s.react.is_none() {
+                        s.last_marathon_mark = mark;
+                        s.react_seq = s.react_seq.wrapping_add(1);
+                        s.react = Some((TalkReact::Marathon, now, s.react_seq));
+                    }
+                }
+            }
+        }
+
+        let active = match s.react {
+            Some((kind, at, seq)) => {
+                let dur = match kind {
+                    TalkReact::Next | TalkReact::Prev => 2.8f32,
+                    TalkReact::Resume => 2.6f32,
+                    TalkReact::Pause => 3.4f32,
+                    TalkReact::Marathon => 4.2f32,
+                };
+                let elapsed = now.duration_since(at).as_secs_f32();
+                if elapsed < dur {
+                    Some((kind, elapsed, dur, seq))
+                } else {
+                    s.react = None;
+                    None
+                }
+            }
+            None => None,
+        };
+
+        let mins = s
+            .session_start
+            .map(|st0| now.duration_since(st0).as_secs() / 60)
+            .unwrap_or(0);
+        (active, mins, s.tracks_in_session)
+    };
+
+    let (line, dur, local_t, active_color) = if let Some((kind, elapsed, rdur, rseq)) = active_react {
+        ui.anim = true;
+        let (rpool, col): (&[&str], C) = match kind {
+            TalkReact::Next => (
+                &[
+                    "OOOH NEXT TRACK! ♪",
+                    "FRESH BEAT INCOMING ♫",
+                    "SKIPPING AHEAD ~",
+                    "NEW VIBE UNLOCKED ♪",
+                    "WHAT IS NEXT?! ♫",
+                ],
+                C::hex(0x7CE8FF),
+            ),
+            TalkReact::Prev => (
+                &[
+                    "RUN THAT BACK! ♪",
+                    "ONE MORE TIME ~",
+                    "LOVED THAT ONE TOO ♫",
+                    "REWINDING THE VIBE ♪",
+                    "BACK TO A FAVORITE ~",
+                ],
+                C::hex(0xFFD27D),
+            ),
+            TalkReact::Pause => (
+                &[
+                    "BREATHER TIME ~",
+                    "PAUSED... WAITING HERE ♪",
+                    "HOLDING THE BEAT ~",
+                    "QUIET MOMENT ♫",
+                    "READY WHEN YOU ARE ~",
+                ],
+                C::hex(0xC9B6FF),
+            ),
+            TalkReact::Resume => (
+                &[
+                    "AND WE ARE BACK! ♪",
+                    "RESUME THE GROOVE ♫",
+                    "DANCE MODE ON ~",
+                    "HERE WE GO AGAIN! ♪",
+                ],
+                C::hex(0x98F5B1),
+            ),
+            TalkReact::Marathon => (
+                &[
+                    "MIDNIGHT MARATHON! ♪",
+                    "STILL GOING STRONG ~",
+                    "NIGHT OWL SESSION ♫",
+                    "HYDRATE A LITTLE OKAY? ♪",
+                    "NO SLEEP JUST MUSIC ~",
+                ],
+                C::hex(0xFFB6D9),
+            ),
+        };
+        (rpool[rseq % rpool.len()], rdur, elapsed, col)
+    } else {
+        let deep_marathon = is_late_night
+            && (session_mins >= 45
+                || tracks_count >= 10
+                || (is_deep_night && (session_mins >= 15 || tracks_count >= 4)));
+        let pool: &[&str] = if playing {
+            if deep_marathon {
+                &[
+                    "SLEEPY BUT STILL DANCING ~",
+                    "DEEP NIGHT MARATHON ♫",
+                    "STILL VIBING THIS LATE? ♪",
+                    "REST SOON OKAY? ~",
+                    "LATE NIGHT SOUL SESH ♫",
+                    "SIP SOME WATER ~",
+                    "EYES GETTING HEAVY ♪",
+                    "BEST NIGHT COMPANION ♫",
+                ]
+            } else if is_late_night {
+                &[
+                    "MIDNIGHT VIBES ♪",
+                    "LATE NIGHT GROOVE ~",
+                    "JUST US & THE BEAT ♫",
+                    "STILL UP WITH YOU ~",
+                    "AFTER HOURS PLAYLIST ♪",
+                    "NIGHT OWL JAM ♫",
+                    "COZY LATE SESSION ~",
+                    "ONE MORE TRACK? ♪",
+                ]
+            } else {
+                &[
+                    "LOVE THIS SONG ♪",
+                    "DANCING WITH YOU ~",
+                    "SUCH A GOOD VIBE",
+                    "THIS PART HITS ♪",
+                    "FEEL THE BEAT ♫",
+                    "RIGHT HERE WITH YOU",
+                    "STAY A LITTLE LONGER ~",
+                    "BEST PLAYLIST EVER ♫",
+                ]
+            }
+        } else if is_late_night && (session_mins >= 25 || tracks_count >= 6) {
+            &[
+                "GOOD MARATHON TONIGHT ♪",
+                "REST YOUR EARS A BIT ~",
+                "SLEEPY VIBES NOW ♫",
+            ]
+        } else if hr >= 22 || hr < 5 {
+            &["LATE NIGHT CHILL ♪", "QUIET NIGHTS ~", "RIGHT HERE WITH YOU ♫"]
+        } else if hr < 12 {
+            &["GOOD MORNING ♪", "READY FOR MUSIC? ~", "PLAY SOMETHING FRESH ♫"]
+        } else if hr < 17 {
+            &["HEY THERE ♪", "HIT PLAY & WATCH ME DANCE ~", "CHILL BREAK ♫"]
+        } else {
+            &["COZY EVENING ♪", "PLAY SOMETHING WARM ~", "RIGHT HERE WITH YOU ♫"]
+        };
+
+        let pdur = 4.6f32;
+        let (seq, lt) = if playing {
+            ui.anim = true;
+            ((dancer_t / pdur) as usize, dancer_t % pdur)
+        } else {
+            (0usize, pdur * 0.55)
+        };
+        let col = if deep_marathon {
+            C::hex(0xC9B6FF)
+        } else {
+            C::hex(0xFF94B8)
+        };
+        (pool[seq % pool.len()], pdur, lt, col)
+    };
+
+    let words: Vec<String> = line.split_whitespace().map(|w| w.to_string()).collect();
+    let phrases = group_manga_phrases(&words, 12, 3);
+    let n = phrases.len();
+    if n == 0 {
+        return;
+    }
+
+    let reveal_frac = if active_react.is_some() { 0.42 } else { 0.62 };
+    let reveal_span = (dur * reveal_frac).max(0.4);
+    let step = (reveal_span / n as f32).clamp(0.18, 0.90);
+    let line_fade_out = ((dur - local_t) / 0.35).clamp(0.0, 1.0);
+    let active_idx = ((local_t / step).floor() as usize).min(n - 1);
+    let max_side_w = (slot.w * 64 / 100).max(110);
+
+    ui.cv.push_clip(slot);
+    for (i, phrase) in phrases.iter().enumerate() {
+        let born = i as f32 * step;
+        let age = local_t - born;
+        if age < 0.0 {
+            continue;
+        }
+        let fade_in = (age / 0.16).clamp(0.0, 1.0);
+        let is_active = i == active_idx;
+        let a = (fade_in * line_fade_out).clamp(0.0, 1.0);
+        let alpha = a * a * (3.0 - 2.0 * a) * if is_active { 1.0 } else { 0.76 };
+
+        let face = if ui.f.width(font::px(22), phrase) <= max_side_w {
+            font::px(22)
+        } else {
+            font::px(16)
+        };
+        let lw = ui.f.width(face, phrase);
+        let pop_y = ((1.0 - fade_in) * 6.0).round() as i32;
+
+        // Frame the top & bottom corners so her face stays completely clear
+        let (x, y) = match i % 3 {
+            0 => (slot.x + 6, slot.y + 8 + pop_y),
+            1 => ((slot.right() - lw - 6).max(slot.x + 6), slot.y + 42 + pop_y),
+            _ => (slot.x + 6, (slot.bottom() - 40 + pop_y).max(slot.y + 76)),
+        };
+
+        let fill = if is_active { active_color } else { C::hex(0xFFF3E8) };
+        draw_manga_sfx(ui, face, x, y, phrase, fill, alpha);
+    }
+    ui.cv.pop_clip();
 }
 
 pub fn draw_launcher_chibi(ui: &mut Ui, st: &State, slot: R, preview_title: Option<&str>) {
@@ -3115,7 +3380,11 @@ fn draw_lyrics_mode(
     let lyr_w = if popup_has_chibi {
         let chibi_w = (avail_w * 44 / 100).clamp(270, 320);
         let chibi_r = R::new(stage.right() - chibi_w - 4, stage.y + 4, chibi_w, (stage.h - 8).max(200));
-        draw_chibi_stage(ui, st, chibi_r, 0.96, p_dt, p.accent, false, true);
+        if p_dmode == 3 {
+            draw_popup_chibi_talk(ui, st, chibi_r, p_dt, p.accent);
+        } else {
+            draw_chibi_stage(ui, st, chibi_r, 0.96, p_dt, p.accent, false, true);
+        }
         (avail_w - chibi_w - 12).max(260)
     } else {
         avail_w

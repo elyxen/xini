@@ -84,8 +84,10 @@ pub fn quit(inst: &str) {
     if inst.is_empty() {
         return;
     }
+    let inst_s = inst.to_string();
     let dest = format!("{MPRIS}{inst}");
     std::thread::spawn(move || {
+        let mut alive_after_quit = true;
         if let Ok(c) = zbus::blocking::Connection::session() {
             let _ = c.call_method(
                 Some(dest.as_str()),
@@ -94,35 +96,164 @@ pub fn quit(inst: &str) {
                 "Quit",
                 &(),
             );
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            alive_after_quit = zbus::blocking::fdo::DBusProxy::new(&c)
+                .ok()
+                .and_then(|p| p.list_names().ok())
+                .map(|names| names.iter().any(|n| n.as_str() == dest))
+                .unwrap_or(true);
+        }
+
+        if !alive_after_quit {
+            return;
+        }
+
+        // Fallback when CanQuit is false (e.g. Sonora, Firefox/Zen)
+        let _ = Command::new("playerctl")
+            .args(["-p", &inst_s, "stop"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        let pid = Command::new("busctl")
+            .args([
+                "--user",
+                "call",
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID",
+                "s",
+                &dest,
+            ])
+            .output()
+            .ok()
+            .and_then(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                s.split_whitespace().last().and_then(|tok| tok.parse::<u32>().ok())
+            });
+
+        if let Some(p) = pid {
+            if p > 1 {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &p.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
         }
     });
 }
 
 const MPRIS: &str = "org.mpris.MediaPlayer2.";
+const MEDIA_FMT: &str = "{{playerInstance}}\t{{playerName}}\t{{status}}\t{{artist}}\t{{title}}\t{{mpris:artUrl}}\t{{mpris:length}}\t{{position}}";
 
-/// живые плееры по шине: сразу и при каждом приходе или уходе (NameOwnerChanged их имён); соединение
-/// своё, нить спит на сокете — простоя не стоит. Шины нет — список ведёт сам playerctl (пустая строка)
+fn is_browser_player(player: &str) -> bool {
+    let lo = player.to_ascii_lowercase();
+    matches!(
+        lo.as_str(),
+        "firefox" | "chromium" | "chrome" | "brave" | "zen" | "helium" | "vivaldi" | "edge" | "opera"
+    ) || lo.starts_with("firefox.")
+        || lo.starts_with("chromium.")
+}
+
+fn parse_media_line(l: &str) -> Option<MediaState> {
+    let f: Vec<&str> = l.split("\t").collect();
+    let g = |i: usize| f.get(i).copied().unwrap_or("").to_string();
+    let inst = g(0);
+    let player = g(1);
+    if inst.is_empty() || inst == "playerctld" || player == "playerctld" {
+        return None;
+    }
+    Some(MediaState {
+        inst,
+        player,
+        status: g(2),
+        artist: g(3),
+        title: g(4),
+        art: g(5),
+        length: g(6).parse::<f64>().unwrap_or(0.0) / 1e6,
+        pos: g(7).parse::<f64>().unwrap_or(0.0) / 1e6,
+        at: Instant::now(),
+        played: None,
+    })
+}
+
+fn seed_one_player(inst: &str, tx: &Sender<Msg>) {
+    if inst.is_empty() || inst == "playerctld" {
+        return;
+    }
+    if let Ok(out) = Command::new("playerctl")
+        .args(["-p", inst, "metadata", "--format", MEDIA_FMT])
+        .stderr(Stdio::null())
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(m) = parse_media_line(line) {
+                let _ = tx.send(Msg::Media(m));
+            }
+        }
+    }
+}
+
+fn seed_all_players(tx: &Sender<Msg>) {
+    let Ok(out) = Command::new("playerctl")
+        .args(["-l"])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    for inst in String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "playerctld")
+    {
+        seed_one_player(inst, tx);
+    }
+}
+
 fn watch_players(tx: Sender<Msg>) {
     use zbus::blocking::{fdo::DBusProxy, Connection, MessageIterator};
     let Ok(c) = Connection::session() else { return };
     let list = |c: &Connection| -> Vec<String> {
-        DBusProxy::new(c).ok().and_then(|p| p.list_names().ok()).unwrap_or_default().iter().filter_map(|n| n.as_str().strip_prefix(MPRIS).map(String::from)).collect()
+        DBusProxy::new(c)
+            .ok()
+            .and_then(|p| p.list_names().ok())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|n| n.as_str().strip_prefix(MPRIS).map(String::from))
+            .filter(|n| n != "playerctld")
+            .collect()
     };
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender("org.freedesktop.DBus")
         .and_then(|b| b.interface("org.freedesktop.DBus"))
         .and_then(|b| b.member("NameOwnerChanged"))
-        .and_then(|b| b.arg0ns(MPRIS.trim_end_matches('.')));
+        .and_then(|b| b.arg0ns(MPRIS.trim_end_matches(".")));
     let Ok(rule) = rule.map(|b| b.build()) else { return };
     let Ok(it) = MessageIterator::for_match_rule(rule, &c, Some(16)) else { return };
-    let _ = tx.send(Msg::Players(list(&c)));
+    let mut prev = list(&c);
+    let _ = tx.send(Msg::Players(prev.clone()));
     for m in it {
         if m.is_err() {
             continue;
         }
-        if tx.send(Msg::Players(list(&c))).is_err() {
+        let cur = list(&c);
+        let added: Vec<String> = cur.iter().filter(|n| !prev.contains(n)).cloned().collect();
+        prev = cur.clone();
+        if tx.send(Msg::Players(cur)).is_err() {
             return;
+        }
+        if !added.is_empty() {
+            let tx2 = tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                for inst in added {
+                    seed_one_player(&inst, &tx2);
+                }
+            });
         }
     }
 }
@@ -133,9 +264,14 @@ pub fn spawn(tx: Sender<Msg>) {
     std::thread::Builder::new()
         .name("media".into())
         .spawn(move || loop {
-            let fmt = "{{playerInstance}}\t{{playerName}}\t{{status}}\t{{artist}}\t{{title}}\t{{mpris:artUrl}}\t{{mpris:length}}\t{{position}}";
-            // -a: строки всех плееров, не только «главного» по мнению playerctl; пустая — плееров не осталось
-            let Ok(mut c) = crate::proc::owned(Command::new("playerctl").args(["-a", "-F", "metadata", "--format", fmt]).stdout(Stdio::piped()).stderr(Stdio::null())).spawn() else {
+            seed_all_players(&tx);
+            let Ok(mut c) = crate::proc::owned(
+                Command::new("playerctl")
+                    .args(["-a", "-F", "--ignore-player=playerctld", "metadata", "--format", MEDIA_FMT])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null()),
+            )
+            .spawn() else {
                 std::thread::sleep(std::time::Duration::from_secs(30));
                 continue;
             };
@@ -146,21 +282,11 @@ pub fn spawn(tx: Sender<Msg>) {
             };
             for l in BufReader::new(out).lines() {
                 let Ok(l) = l else { break };
-                let f: Vec<&str> = l.split('\t').collect();
-                let g = |i: usize| f.get(i).copied().unwrap_or("").to_string();
-                let m = MediaState {
-                    inst: g(0),
-                    player: g(1),
-                    status: g(2),
-                    artist: g(3),
-                    title: g(4),
-                    art: g(5),
-                    length: g(6).parse::<f64>().unwrap_or(0.0) / 1e6,
-                    pos: g(7).parse::<f64>().unwrap_or(0.0) / 1e6,
-                    at: Instant::now(),
-                    played: None,
-                };
-                let _ = tx.send(Msg::Media(m));
+                if let Some(m) = parse_media_line(&l) {
+                    let _ = tx.send(Msg::Media(m));
+                } else if l.trim().is_empty() {
+                    let _ = tx.send(Msg::Media(MediaState::default()));
+                }
             }
             let _ = c.wait();
             let _ = tx.send(Msg::Media(MediaState::default()));
@@ -220,6 +346,7 @@ fn pick<'a>(ps: &'a [MediaState], picked: &str) -> Option<&'a MediaState> {
     ps.iter()
         .find(|p| !picked.is_empty() && p.inst == picked)
         .or_else(|| ps.iter().filter(|p| p.played.is_some()).max_by_key(|p| p.played))
+        .or_else(|| ps.iter().filter(|p| !is_browser_player(&p.player)).max_by_key(|p| p.at))
         .or_else(|| ps.iter().max_by_key(|p| p.at))
 }
 

@@ -225,6 +225,7 @@ impl App {
             Act::XiniPlayer(inst) => {
                 if button == RMB {
                     crate::xini_sound::toggle_quit_target(&inst);
+                    self.dirty_where(|k| matches!(k, crate::app::SKind::Popup));
                 } else {
                     crate::xini_sound::clear_quit_target();
                     self.st.media_pick = inst;
@@ -234,6 +235,7 @@ impl App {
             Act::XiniQuit(inst) => {
                 crate::xini_sound::clear_quit_target();
                 crate::media::quit(&inst);
+                    self.dirty_where(|k| matches!(k, crate::app::SKind::Popup));
             }
             Act::XiniShuffle => {
                 crate::xini_sound::toggle_shuffle();
