@@ -300,6 +300,10 @@ impl Niri {
     pub fn has_windows(&self, ws: u64) -> bool {
         self.wins.iter().any(|w| w.ws == Some(ws) && !self.is_min(w))
     }
+    /// есть ли на активном столе монитора открытые (не свёрнутые) окна
+    pub fn output_has_windows(&self, output: &str) -> bool {
+        self.ws.iter().any(|ws| ws.output == output && ws.active && self.has_windows(ws.id))
+    }
     /// окна стола в порядке колонок, плавающие — после
     pub fn windows_on(&self, ws: u64) -> Vec<Win> {
         let mut v: Vec<Win> = self.wins.iter().filter(|w| w.ws == Some(ws) && !self.is_min(w)).cloned().collect();

@@ -3269,68 +3269,119 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
         h: i32,
         main_h: i32,
         lines: Vec<String>,
+        widths: Vec<i32>,
         sub_lines: Vec<String>,
+        sub_widths: Vec<i32>,
         is_cur: bool,
     }
-
-    let max_text_w = (stage.w - 32).max(200);
-    let mut blocks: Vec<WBlock> = Vec::with_capacity(ly.lines.len());
-    let mut cursor_y = 0i32;
-    let mut cur_center_y: Option<i32> = None;
-
-    for (i, l) in ly.lines.iter().enumerate() {
-        let is_cur = ly.synced && cur == Some(i);
-        let face = if is_cur { f_act } else { f_near };
-        let lh = if is_cur { lh_act } else { lh_near };
-        let raw_txt = l.text.trim();
-        let en_txt = if tr_on {
-            tr_lines.get(i).map(|s| s.trim()).filter(|s| !s.is_empty())
-        } else {
-            None
-        };
-        let (primary_txt, sub_txt): (&str, Option<&str>) = match en_txt {
-            Some(en) if !raw_txt.is_empty() => (en, Some(raw_txt)),
-            _ => {
-                let d = if raw_txt.is_empty() {
-                    if is_cur { "• • •" } else { "" }
-                } else {
-                    raw_txt
-                };
-                (d, None)
-            }
-        };
-        let wrapped: Vec<String> = if primary_txt.is_empty() {
-            vec![String::new()]
-        } else {
-            ui.f.wrap(face, primary_txt, max_text_w, 2)
-        };
-        let main_h = (wrapped.len() as i32 * lh).max(lh);
-        let sub_lines: Vec<String> = match sub_txt {
-            Some(sub) => ui.f.wrap(if is_cur { f_sub_act } else { f_sub_near }, sub, max_text_w, 2),
-            None => Vec::new(),
-        };
-        let sub_h = if sub_lines.is_empty() {
-            0
-        } else {
-            2 + sub_lines.len() as i32 * if is_cur { lh_sub_act } else { lh_sub_near }
-        };
-        let bh = main_h + sub_h;
-        if is_cur {
-            cur_center_y = Some(cursor_y + bh / 2);
-        }
-        blocks.push(WBlock {
-            idx: i,
-            at: l.at,
-            y: cursor_y,
-            h: bh,
-            main_h,
-            lines: wrapped,
-            sub_lines,
-            is_cur,
-        });
-        cursor_y += bh + gap_block;
+    #[derive(PartialEq, Eq)]
+    struct WLyrKey {
+        track_key: String,
+        cur: Option<usize>,
+        stage_w: i32,
+        compact: bool,
+        tr_on: bool,
+        tr_len: usize,
+        lines_len: usize,
     }
-    let total_h = cursor_y.max(1);
+    struct WLyrCache {
+        key: Option<WLyrKey>,
+        blocks: Vec<WBlock>,
+        total_h: i32,
+        cur_center_y: Option<i32>,
+    }
+    static W_LYR_CACHE: OnceLock<Mutex<WLyrCache>> = OnceLock::new();
+    let cache_mtx = W_LYR_CACHE.get_or_init(|| {
+        Mutex::new(WLyrCache {
+            key: None,
+            blocks: Vec::new(),
+            total_h: 1,
+            cur_center_y: None,
+        })
+    });
+
+    let layout_key = WLyrKey {
+        track_key: ly.key.clone(),
+        cur: if ly.synced { cur } else { None },
+        stage_w: stage.w,
+        compact,
+        tr_on,
+        tr_len: tr_lines.len(),
+        lines_len: ly.lines.len(),
+    };
+
+    let mut cache = cache_mtx.lock().unwrap();
+    if cache.key.as_ref() != Some(&layout_key) {
+        let max_text_w = (stage.w - 32).max(200);
+        let mut blocks: Vec<WBlock> = Vec::with_capacity(ly.lines.len());
+        let mut cursor_y = 0i32;
+        let mut cur_center_y: Option<i32> = None;
+
+        for (i, l) in ly.lines.iter().enumerate() {
+            let is_cur = ly.synced && cur == Some(i);
+            let face = if is_cur { f_act } else { f_near };
+            let lh = if is_cur { lh_act } else { lh_near };
+            let sub_face = if is_cur { f_sub_act } else { f_sub_near };
+            let raw_txt = l.text.trim();
+            let en_txt = if tr_on {
+                tr_lines.get(i).map(|s| s.trim()).filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let (primary_txt, sub_txt): (&str, Option<&str>) = match en_txt {
+                Some(en) if !raw_txt.is_empty() => (en, Some(raw_txt)),
+                _ => {
+                    let d = if raw_txt.is_empty() {
+                        if is_cur { "• • •" } else { "" }
+                    } else {
+                        raw_txt
+                    };
+                    (d, None)
+                }
+            };
+            let wrapped: Vec<String> = if primary_txt.is_empty() {
+                vec![String::new()]
+            } else {
+                ui.f.wrap(face, primary_txt, max_text_w, 2)
+            };
+            let widths: Vec<i32> = wrapped.iter().map(|s| ui.f.width(face, s)).collect();
+            let main_h = (wrapped.len() as i32 * lh).max(lh);
+            let sub_lines: Vec<String> = match sub_txt {
+                Some(sub) => ui.f.wrap(sub_face, sub, max_text_w, 2),
+                None => Vec::new(),
+            };
+            let sub_widths: Vec<i32> = sub_lines.iter().map(|s| ui.f.width(sub_face, s)).collect();
+            let sub_h = if sub_lines.is_empty() {
+                0
+            } else {
+                2 + sub_lines.len() as i32 * if is_cur { lh_sub_act } else { lh_sub_near }
+            };
+            let bh = main_h + sub_h;
+            if is_cur {
+                cur_center_y = Some(cursor_y + bh / 2);
+            }
+            blocks.push(WBlock {
+                idx: i,
+                at: l.at,
+                y: cursor_y,
+                h: bh,
+                main_h,
+                lines: wrapped,
+                widths,
+                sub_lines,
+                sub_widths,
+                is_cur,
+            });
+            cursor_y += bh + gap_block;
+        }
+        cache.total_h = cursor_y.max(1);
+        cache.cur_center_y = cur_center_y;
+        cache.blocks = blocks;
+        cache.key = Some(layout_key);
+    }
+
+    let total_h = cache.total_h;
+    let cur_center_y = cache.cur_center_y;
 
     let focal_offset = stage.h / 2;
     let target_scroll = if ly.synced {
@@ -3363,7 +3414,7 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
     }
 
     ui.cv.push_clip(stage);
-    for blk in &blocks {
+    for blk in &cache.blocks {
         let draw_y = stage.y + blk.y - scroll_y;
         if draw_y + blk.h < stage.y - 24 || draw_y > stage.bottom() + 24 {
             continue;
@@ -3384,11 +3435,10 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
         }
 
         if blk.is_cur {
-            let widths: Vec<i32> = blk.lines.iter().map(|s| ui.f.width(f_act, s)).collect();
-            let total_w: i32 = widths.iter().sum::<i32>().max(1);
+            let total_w: i32 = blk.widths.iter().sum::<i32>().max(1);
             let mut lit_px = (total_w as f32 * line_prog).round() as i32;
 
-            for (li, (line_str, lw)) in blk.lines.iter().zip(widths.iter()).enumerate() {
+            for (li, (line_str, lw)) in blk.lines.iter().zip(blk.widths.iter()).enumerate() {
                 if line_str.is_empty() {
                     continue;
                 }
@@ -3420,9 +3470,8 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
                     }
                 }
             }
-            for (si, sub_str) in blk.sub_lines.iter().enumerate() {
-                let sw = ui.f.width(f_sub_act, sub_str);
-                let sx = stage.x + (stage.w - sw) / 2;
+            for (si, (sub_str, sw)) in blk.sub_lines.iter().zip(blk.sub_widths.iter()).enumerate() {
+                let sx = stage.x + (stage.w - *sw) / 2;
                 let sy = draw_y + blk.main_h + 2 + si as i32 * lh_sub_act;
                 ui.cv.text(ui.f, f_sub_act, sx, sy, sub_str, sub_ink.alpha(0.76 * edge_fade));
             }
@@ -3443,18 +3492,16 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
             };
             let a_fin = (alpha_base * edge_fade).clamp(0.0, 1.0);
             if a_fin > 0.015 {
-                for (li, line_str) in blk.lines.iter().enumerate() {
+                for (li, (line_str, lw)) in blk.lines.iter().zip(blk.widths.iter()).enumerate() {
                     if line_str.is_empty() {
                         continue;
                     }
-                    let lw = ui.f.width(f_near, line_str);
-                    let lx_pos = stage.x + (stage.w - lw) / 2;
+                    let lx_pos = stage.x + (stage.w - *lw) / 2;
                     let ly_pos = draw_y + li as i32 * lh_near;
                     ui.cv.text(ui.f, f_near, lx_pos, ly_pos, line_str, base_ink.alpha(a_fin));
                 }
-                for (si, sub_str) in blk.sub_lines.iter().enumerate() {
-                    let sw = ui.f.width(f_sub_near, sub_str);
-                    let sx = stage.x + (stage.w - sw) / 2;
+                for (si, (sub_str, sw)) in blk.sub_lines.iter().zip(blk.sub_widths.iter()).enumerate() {
+                    let sx = stage.x + (stage.w - *sw) / 2;
                     let sy = draw_y + blk.main_h + 2 + si as i32 * lh_sub_near;
                     ui.cv.text(ui.f, f_sub_near, sx, sy, sub_str, sub_ink.alpha(a_fin * 0.68));
                 }
@@ -4801,8 +4848,11 @@ pub fn smooth_desktop_viz(ui: &mut Ui, r: R, raw: &[f32], active: bool) -> Optio
 
     let any_lit = entry.bars.iter().any(|&v| v > 0.004);
     if active || any_lit {
-        // Lock redraws to each monitor's native vsync while playing or gliding down to idle
-        ui.anim = true;
+        // Only request vsync frames while gliding down after pause; while playing,
+        // `Msg::Viz` (~60Hz) drives smooth updates without 144Hz/180Hz software blits.
+        if !active {
+            ui.anim = true;
+        }
         Some(entry.bars.clone())
     } else {
         entry.bars.clear();
@@ -4889,7 +4939,9 @@ pub fn smooth_bar_viz(ui: &mut Ui, raw: &[f32], active: bool) -> [f32; 5] {
     }
 
     let any_lit = s.bars.iter().any(|&v| v > 0.005);
-    if active || any_lit {
+    // Only request vsync frames while gliding down after pause; while playing,
+    // `Msg::Viz` (~60Hz) drives bar updates and re-enables `render.rs` `frame_hash` dedup.
+    if !active && any_lit {
         ui.anim = true;
     }
     s.bars

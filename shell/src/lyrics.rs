@@ -139,7 +139,7 @@ fn stamp(tag: &str) -> Option<f64> {
     Some(m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?)
 }
 
-/// найти текст в своей нити → Msg::Lyrics; net — LRCLIB → SimpMusic → NetEase → Lyrics.ovh
+/// найти текст в своей нити → Msg::Lyrics; net — LRCLIB → SimpMusic → Lyrics.ovh
 pub fn fetch(m: &MediaState, net: bool, tx: Sender<Msg>) {
     let key = key(m);
     let (player, artist, title, art, len) = (m.player.clone(), m.artist.clone(), m.title.clone(), m.art.clone(), m.length);
@@ -294,8 +294,8 @@ fn meta_fits(nt: &str, na: &str, len: f64, xt: &str, xa: &str, dur: f64) -> bool
 /// Multi-provider fallback chain:
 /// 1. LRCLIB (lrclib.net) — synced LRC / plain
 /// 2. SimpMusic (api-lyrics.simpmusic.org) — YouTube videoId + search synced LRC / plain
-/// 3. NetEase Cloud Music (music.163.com) — synced LRC
-/// 4. Lyrics.ovh (api.lyrics.ovh) — plain text fallback
+/// 3. Lyrics.ovh (api.lyrics.ovh) — plain text fallback
+#[cfg(test)]
 fn from_net(artist: &str, title: &str, len: f64) -> Result<Option<String>, ()> {
     from_net_with_vid(artist, title, len, None)
 }
@@ -399,60 +399,7 @@ fn from_net_with_vid(artist: &str, title: &str, len: f64, vid: Option<&str>) -> 
         }
     }
 
-    // ── 3. NetEase Cloud Music (huge global synced LRC catalog) ─────────────
-    let ne_hdrs = ["-H", "Referer: https://music.163.com/", "-A", "Mozilla/5.0"];
-    if let Ok(opt) = http_json(
-        "https://music.163.com/api/search/get",
-        &[("s", query.clone()), ("type", "1".into()), ("limit", "6".into())],
-        &ne_hdrs,
-    ) {
-        any_ok = true;
-        if let Some(songs) = opt.as_ref().and_then(|v| v["result"]["songs"].as_array()) {
-            let matched_ids: Vec<u64> = songs
-                .iter()
-                .filter(|s| {
-                    let st = s["name"].as_str().unwrap_or("");
-                    let sa: String = s["artists"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join(" "))
-                        .unwrap_or_default();
-                    let sd = s["duration"].as_f64().unwrap_or(0.0) / 1000.0;
-                    meta_fits(&nt, &na, len, st, &sa, sd)
-                })
-                .filter_map(|s| s["id"].as_u64())
-                .take(2)
-                .collect();
-            for sid in matched_ids {
-                if let Ok(Some(lv)) = http_json(
-                    "https://music.163.com/api/song/lyric",
-                    &[
-                        ("os", "osx".into()),
-                        ("id", sid.to_string()),
-                        ("lv", "-1".into()),
-                        ("kv", "-1".into()),
-                        ("tv", "-1".into()),
-                    ],
-                    &ne_hdrs,
-                ) {
-                    if let Some(lrc) = json_text(&lv["lrc"], "lyric") {
-                        // Skip NetEase instrumental notices
-                        if lrc.contains("纯音乐") && lrc.lines().count() <= 3 {
-                            continue;
-                        }
-                        let (parsed, is_synced) = parse(&lrc);
-                        if is_synced && !parsed.is_empty() {
-                            return Ok(Some(lrc));
-                        }
-                        if best_plain.is_none() && !parsed.is_empty() {
-                            best_plain = Some(lrc);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // ── 4. Plain text fallback (best plain from above, else Lyrics.ovh) ─────
+    // ── 3. Plain text fallback (best plain from above, else Lyrics.ovh) ─────
     if best_plain.is_some() {
         return Ok(best_plain);
     }

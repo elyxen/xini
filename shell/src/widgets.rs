@@ -344,6 +344,11 @@ pub fn graph(ui: &mut Ui, r: R, data: &[f32], style: &str, anim: &str, phase: f3
 
 /// эквалайзер: полосы 0..1
 pub fn viz(ui: &mut Ui, r: R, bands: &[f32], style: &str, c: C, idle: bool) {
+    let _xini_dviz = crate::xini_sound::smooth_desktop_viz(ui, r, bands, !idle && !bands.is_empty());
+    let (bands, idle) = match _xini_dviz.as_deref() {
+        Some(s) => (s, false),
+        None => (bands, idle),
+    };
     let t = ui.t;
     let n = bands.len().max(1) as i32;
     let bw = (r.w / n).max(2);
