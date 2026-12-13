@@ -1390,13 +1390,117 @@ pub fn play_yt_in_sonora(id: &str, title: &str, channel: &str, music: bool) {
     );
 }
 
-pub fn draw_launcher_chibi(ui: &mut Ui, st: &State, slot: R) {
-    if !dancer_has_frames() || slot.h < 68 || slot.w < 68 {
+fn launcher_companion_line(st: &State, preview_title: Option<&str>, t: f32) -> (String, bool) {
+    if let Some(pt) = preview_title {
+        let short: String = pt.chars().take(34).collect();
+        return (format!("♪ vibing to {short} ~"), true);
+    }
+    if st.media.playing() {
+        let ly = &st.lyrics;
+        if ly.synced && !ly.lines.is_empty() {
+            ensure_lyrics_translation(&ly.key, &ly.lines);
+            if let Some(idx) = ly.now(st.media.now_pos()) {
+                let tr = {
+                    let s = state().lock().unwrap();
+                    if s.lyrics_translate && s.tr_key == ly.key {
+                        s.tr_lines.get(idx).filter(|x| !x.trim().is_empty()).cloned()
+                    } else {
+                        None
+                    }
+                };
+                let raw = tr.unwrap_or_else(|| ly.lines[idx].text.clone());
+                let clean = raw.trim();
+                if !clean.is_empty() {
+                    return (format!("♪ {clean} ♫"), true);
+                }
+            }
+        }
+        if !st.media.title.is_empty() {
+            let short: String = st.media.title.chars().take(32).collect();
+            return (format!("♪ singing along to {short} ~"), true);
+        }
+    }
+    let hr = crate::clock::local_now().hour;
+    let pool: &[&str] = if hr >= 22 || hr < 5 {
+        &[
+            "late night music session? ♪",
+            "i'm right here, pick a vibe ~",
+            "quiet nights hit better with music ♫",
+        ]
+    } else if hr < 12 {
+        &[
+            "good morning! first track of the day? ♪",
+            "ready for a fresh playlist? ~",
+            "pick a song, i'll dance to it ♫",
+        ]
+    } else if hr < 17 {
+        &[
+            "hey! found a good song yet? ♪",
+            "pick anything, i'll dance with you ~",
+            "ctrl+space plays right in sonora ♫",
+        ]
+    } else {
+        &[
+            "evening chill time ♪",
+            "let's queue something cozy ~",
+            "i'm here whenever you want music ♫",
+        ]
+    };
+    let idx = ((t as usize) / 10) % pool.len();
+    (pool[idx].to_string(), false)
+}
+
+pub fn draw_launcher_chibi(ui: &mut Ui, st: &State, slot: R, preview_title: Option<&str>) {
+    if !dancer_has_frames() || slot.h < 76 || slot.w < 76 {
         return;
     }
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
-    draw_chibi_stage(ui, st, slot, 0.96, t, ui.t.ember, true, false);
+    let (msg, singing) = launcher_companion_line(st, preview_title, t);
+
+    let pink = C::hex(0xF4A7BE);
+    let cream = C::hex(0xFFF2EE);
+    let bub_h = 34;
+    let bub_w = (slot.w - 8).max(120);
+    let bub_r = R::new(slot.x + (slot.w - bub_w) / 2, slot.y, bub_w, bub_h);
+    let bd = if singing { pink.alpha(0.85) } else { ui.t.border.alpha(0.85) };
+    ui.cv.pxbox(bub_r, &BoxStyle::new(ui.t.bg.alpha(0.80), bd).bevel(true));
+
+    // Cute 3-step pixel speech-bubble tail pointing down to her head
+    let tx = bub_r.x + bub_r.w / 2;
+    let ty = bub_r.bottom();
+    ui.cv.fill(R::new(tx - 5, ty - 1, 10, 2), ui.t.bg.alpha(0.82));
+    ui.cv.fill(R::new(tx - 4, ty, 8, 2), bd);
+    ui.cv.fill(R::new(tx - 2, ty + 2, 4, 2), bd);
+    ui.cv.fill(R::new(tx - 1, ty + 4, 2, 2), bd);
+
+    // Smooth marquee inside the bubble if the lyric is long
+    let inner = bub_r.inset(8);
+    let col = if singing { cream } else { pink };
+    let tw = ui.f.width(PX, &msg);
+    if tw <= inner.w {
+        ui.cv.text_center(ui.f, PX, inner, &msg, col);
+    } else {
+        let gap = 36;
+        let cycle = (tw + gap).max(1);
+        let step = ((t * 36.0) as i32) % (cycle + 32);
+        let off = (step - 32).max(0);
+        ui.cv.push_clip(inner);
+        ui.cv.text_in(ui.f, PX, R::new(inner.x - off, inner.y, tw + 8, inner.h), &msg, col);
+        ui.cv.text_in(ui.f, PX, R::new(inner.x - off + cycle, inner.y, tw + 8, inner.h), &msg, col);
+        ui.cv.pop_clip();
+    }
+
+    // Floating musical notes beside the bubble while singing
+    if singing {
+        let bob1 = (t * 4.2).sin() * 3.0;
+        let bob2 = (t * 4.2 + 1.8).sin() * 3.0;
+        ui.cv.text_in(ui.f, PX, R::new(bub_r.x - 2, bub_r.y - 10 + bob1.round() as i32, 14, 14), "♪", pink.alpha(0.9));
+        ui.cv.text_in(ui.f, PX, R::new(bub_r.right() - 10, bub_r.y - 8 + bob2.round() as i32, 14, 14), "♫", cream.alpha(0.85));
+    }
+
+    let dancer_r = R::new(slot.x, bub_r.bottom() + 4, slot.w, (slot.bottom() - (bub_r.bottom() + 4)).max(64));
+    draw_chibi_stage(ui, st, dancer_r, 0.96, t, pink, false, false);
 }
 
 pub fn lyrics_mode() -> bool {

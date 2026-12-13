@@ -1638,12 +1638,88 @@ fn draw_floating_yt_showcase(ui: &mut Ui, st: &State, inner: R) {
     }
     ui.cv.pop_clip();
 
+    // Cozy Companion Lounge Strip in the open space below the card rows
+    let used_h = vis_rows as i32 * (card_h + gap) - gap;
+    let rem_h = grid_r.h - used_h;
+    if rem_h >= 58 {
+        let bar_h = (rem_h - 10).clamp(52, 74);
+        let bar_y = grid_r.bottom() - bar_h;
+        let bar_r = R::new(grid_r.x, bar_y, grid_r.w, bar_h);
+        let pink = crate::gfx::C::hex(0xF4A7BE);
+        ui.cv.pxbox(bar_r, &BoxStyle::new(t.glass_panel(), t.border).bevel(true));
+        let bi = bar_r.inset(10);
+
+        // Mini cover art or sakura music badge
+        let cov_s = (bi.h).clamp(32, 52);
+        let cov_r = R::new(bi.x, bi.y + (bi.h - cov_s) / 2, cov_s, cov_s);
+        ui.cv.pxbox(cov_r, &BoxStyle::new(t.bg.alpha(0.75), if st.media.playing() { pink } else { t.border }).bevel(true));
+        if let Some(Some(img)) = st.art.get(&st.media.art) {
+            ui.cv.image_scaled(img.as_ref(), cov_r.inset(2), 1.0);
+        } else {
+            ui.cv.text_center(ui.f, PX, cov_r, "♪", pink);
+        }
+
+        // Right-side clickable transport pills (Prev / Play-Pause / Next)
+        let bw = 34;
+        let bh = 28;
+        let by = bi.y + (bi.h - bh) / 2;
+        let b_next = R::new(bi.right() - bw, by, bw, bh);
+        let b_play = R::new(b_next.x - bw - 6, by, bw, bh);
+        let b_prev = R::new(b_play.x - bw - 6, by, bw, bh);
+        for (br, lbl, act) in [
+            (b_prev, "⏮", Act::MediaPrev),
+            (b_play, if st.media.playing() { "⏸" } else { "▶" }, Act::MediaPlay),
+            (b_next, "⏭", Act::MediaNext),
+        ] {
+            let hv = ui.hover(br);
+            ui.cv.pxbox(br, &BoxStyle::new(if hv { t.selection } else { t.bg.alpha(0.65) }, if hv { pink } else { t.border }).bevel(hv));
+            ui.cv.text_center(ui.f, PX, br, lbl, if hv { t.text_hi } else { t.text });
+            ui.zone(br, act, Cur::Pointer);
+        }
+
+        // Subtle animated mini equalizer bars next to transport controls
+        let eq_w = 108;
+        let eq_r = R::new(b_prev.x - eq_w - 16, bi.y + 4, eq_w, (bi.h - 8).max(16));
+        if eq_r.x > cov_r.right() + 140 {
+            let bars = 14;
+            let bw_eq = 4;
+            let bgap = 3;
+            let phase = st.started.elapsed().as_secs_f32();
+            for i in 0..bars {
+                let lvl = if st.media.playing() && !st.viz.is_empty() {
+                    st.viz[i % st.viz.len()].clamp(0.12, 1.0)
+                } else if st.media.playing() {
+                    ((phase * 4.5 + i as f32 * 0.55).sin() * 0.35 + 0.52).clamp(0.15, 0.95)
+                } else {
+                    ((phase * 1.6 + i as f32 * 0.45).sin() * 0.12 + 0.22).clamp(0.12, 0.38)
+                };
+                let bh_eq = ((eq_r.h as f32 * lvl).round() as i32).max(3);
+                let col = if i % 2 == 0 { pink.alpha(0.82) } else { t.ember.alpha(0.82) };
+                ui.cv.fill(R::new(eq_r.x + i as i32 * (bw_eq + bgap), eq_r.bottom() - bh_eq, bw_eq, bh_eq), col);
+            }
+        }
+
+        // Now Playing title/artist or friendly companion guide
+        let tx = cov_r.right() + 12;
+        let right_lim = if eq_r.x > cov_r.right() + 140 { eq_r.x - 12 } else { b_prev.x - 12 };
+        let tw = (right_lim - tx).max(80);
+        if !st.media.title.is_empty() {
+            let status_dot = if st.media.playing() { "● NOW PLAYING" } else { "○ PAUSED" };
+            ui.cv.text_in(ui.f, PX, R::new(tx, bi.y + 2, tw, 15), &format!("{status_dot}  ·  {}", st.media.title), t.text_hi);
+            let sub = if st.media.artist.is_empty() { "Ctrl+Space: play selected in Sonora · Alt+Space: preview".to_string() } else { format!("{}  ·  Ctrl+Space plays in Sonora", st.media.artist) };
+            ui.cv.text_in(ui.f, PX, R::new(tx, bi.y + 20, tw, 15), &sub, t.text_dim);
+        } else {
+            ui.cv.text_in(ui.f, PX, R::new(tx, bi.y + 2, tw, 15), "♪ Your music companion is ready", t.text_hi);
+            ui.cv.text_in(ui.f, PX, R::new(tx, bi.y + 20, tw, 15), "Ctrl+Space — play in Sonora  ·  Alt+Space — audio preview  ·  Scroll — browse more", t.text_dim);
+        }
+    }
+
     // Right: exclusive centered showcase stage
     ui.cv.pxbox(pane_r, &BoxStyle::new(t.glass_panel(), t.border).bevel(true));
     let pi = pane_r.inset(16);
     let Some(it) = l.items.get(l.cur) else { return };
 
-    let art_s = (pi.w - 16).min((pi.h - 130).max(160)).clamp(180, 380);
+    let art_s = (pi.w - 24).min((pi.h - 320).max(145)).clamp(155, 290);
     let art_r = R::new(pi.x + (pi.w - art_s) / 2, pi.y + 6, art_s, art_s);
     ui.cv.pxbox(art_r, &BoxStyle::new(t.surface, t.ember).bevel(true));
     if let Kind::Yt(id) = &it.kind {
@@ -1665,10 +1741,14 @@ fn draw_floating_yt_showcase(ui: &mut Ui, st: &State, inner: R) {
 
     // Bottom-center mouse action pills + chibi dancer in the showcase gap
     let btn_y = (pi.bottom() - 32).max(ty + 46);
-    let chibi_y = ty + 44;
-    if btn_y - chibi_y >= 74 {
-        let chibi_r = R::new(pi.x, chibi_y, pi.w, btn_y - chibi_y - 8);
-        crate::xini_sound::draw_launcher_chibi(ui, st, chibi_r);
+    let prev_title = match &it.kind {
+        Kind::Yt(id) if preview_audio_mtx().lock().unwrap().playing_id.as_deref() == Some(id.as_str()) => Some(it.name.as_str()),
+        _ => None,
+    };
+    let chibi_y = ty + 40;
+    if btn_y - chibi_y >= 78 {
+        let chibi_r = R::new(pi.x, chibi_y, pi.w, btn_y - chibi_y - 2);
+        crate::xini_sound::draw_launcher_chibi(ui, st, chibi_r, prev_title);
     }
     if let Kind::Yt(id) = &it.kind {
         let playing = preview_audio_mtx().lock().unwrap().playing_id.as_deref() == Some(id.as_str());
