@@ -638,7 +638,7 @@ impl App {
         let cat = if self.st.keys.cat.is_empty() { "shell" } else { self.st.keys.cat };
         let n = if cat == "custom" { self.st.set.custom_binds.len() + 3 } else { BINDS.iter().filter(|b| b.cat == cat).count() };
         // видно строк: высота окна минус шапка, категории и подсказка
-        let seen = (crate::settings::SIZE.1 - 64 - 100) / ROW_H;
+        let seen = (crate::settings::size_for(&self.st.set).1 - 64 - 100) / ROW_H;
         let max = (n as i32 - seen).max(0) * ROW_H;
         self.st.keys.scroll = self.st.keys.scroll.min(max);
         self.dirty(&SKind::Modal);

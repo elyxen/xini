@@ -167,6 +167,8 @@ pub struct Settings {
     pub icon_tint: bool,
     /// modern anti-aliased vector UI icons (wifi, battery, volume, power, weather…)
     pub modern_icons: bool,
+    /// new 900x680 modern card layout for Settings window (false = classic 800x600)
+    pub settings_modern: bool,
     /// свои обои (путь); пусто — пиксельные обои из палитры
     pub wallpaper: String,
     /// папка выбора обоев (walls.rs); пусто — ~/Pictures/Wallpapers, папка текущих обоев или ~/Pictures
@@ -567,6 +569,7 @@ impl Default for Settings {
             icon_pixel: true,
             icon_tint: false,
             modern_icons: false,
+            settings_modern: true,
             wallpaper: String::new(),
             wall_dir: String::new(),
             wall_pixel: 1,

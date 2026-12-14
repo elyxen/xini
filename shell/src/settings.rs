@@ -14,9 +14,35 @@ use crate::settabs::{tab_about, tab_color, tab_dock, tab_look, tab_notif, tab_sh
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
 
 pub const SIZE: (i32, i32) = (800, 600);
+pub const MODERN_SIZE: (i32, i32) = (1586, 900);
 const SIDE_W: i32 = 168;
 const ROW_H: i32 = 26;
 const HEAD_H: i32 = 22;
+const MODERN_HEAD_H: i32 = 42;
+const MODERN_SUB_H: i32 = 42;
+
+pub fn size_for(set: &crate::config::Settings) -> (i32, i32) {
+    if set.settings_modern {
+        MODERN_SIZE
+    } else {
+        SIZE
+    }
+}
+
+/// Screen-aware centered window size: tall, spacious layout with slightly wider frame
+/// while keeping clean clearance for the top bar and bottom dock.
+pub fn size_for_output(set: &crate::config::Settings, ow: i32, oh: i32) -> (i32, i32) {
+    if !set.settings_modern {
+        return SIZE;
+    }
+    if ow <= 0 || oh <= 0 {
+        return MODERN_SIZE;
+    }
+    let frame_w = (ow * 88 / 100).clamp(820, 1580).min(ow - 48);
+    let w = frame_w + 6;
+    let h = (oh * 84 / 100).clamp(760, 960).min((oh - 100).max(640));
+    (w, h)
+}
 /// шаг колеса, пикселей
 const WHEEL: i32 = 48;
 
@@ -89,10 +115,25 @@ pub fn find(id: &str) -> Option<&'static Tab> {
     tabs().find(|t| t.id == id)
 }
 
+fn group_of(id: &str) -> &'static str {
+    GROUPS
+        .iter()
+        .find(|(_, tabs)| tabs.iter().any(|t| t.id == id))
+        .map(|(g, _)| *g)
+        .unwrap_or("")
+}
+
 /// где рисовать содержимое (видимая часть) — общее для рисования и колеса
-fn body_rect(w: i32, h: i32, sw: i32) -> R {
+fn body_rect(w: i32, h: i32, sw: i32, modern: bool) -> R {
     let fr = R::new(0, 0, w - 6, h - 6);
-    R::new(1 + sw + 20, 48, fr.right() - sw - 1 - 48, fr.h - 64)
+    if modern {
+        let top = 1 + MODERN_HEAD_H + MODERN_SUB_H + 14;
+        let card = R::new(fr.x + 18, top, fr.w - 36, (fr.bottom() - top - 16).max(200));
+        let inner_w = (card.w - 44).max(200);
+        R::new(card.x + 20, card.y + 16, inner_w, (card.h - 32).max(160))
+    } else {
+        R::new(1 + sw + 20, 48, fr.right() - sw - 1 - 48, fr.h - 64)
+    }
 }
 
 fn side_rect(h: i32, sw: i32) -> R {
@@ -132,6 +173,9 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
     if st.welcome.is_some() {
         return crate::welcome::draw(ui, st, w, h);
     }
+    if st.set.settings_modern {
+        return draw_modern(ui, st, w, h);
+    }
     let t = ui.t;
     let fr = R::new(0, 0, w - 6, h - 6);
     ui.frame(fr, false);
@@ -168,7 +212,7 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
     ui.cv.pop_clip();
     scrollbar(ui, R::new(side.right() - 5, side.y + 2, 4, side.h - 4), side.h, side_full, st.stab_scroll);
     // содержимое: фон-зона для колеса, вкладка со сдвигом, полоса прокрутки справа
-    let body = body_rect(w, h, sw);
+    let body = body_rect(w, h, sw, false);
     let tb = find(st.stab).unwrap_or(&GROUPS[0].1[0]);
     let off = if tb.own_scroll { 0 } else { scroll_of(st) };
     ui.zone(R::new(side.right() + 1, 31, fr.right() - side.right() - 2, fr.h - 32), Act::SScroll, Cur::Default);
@@ -181,13 +225,124 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
     scrollbar(ui, R::new(body.right() + 18, body.y, 4, body.h), body.h, full, off);
 }
 
+fn draw_modern(ui: &mut Ui, st: &State, w: i32, h: i32) {
+    let t = ui.t;
+    let fr = R::new(0, 0, w - 6, h - 6);
+    ui.frame(fr, false);
+
+    // ── Row 1: Clean Window Titlebar (42px) with Centered Category Deck ────
+    let head = R::new(1, 1, fr.w - 2, MODERN_HEAD_H);
+    ui.cv.blur_rect(head, 0);
+    ui.cv.fill(head, t.glass_panel());
+    ui.cv.fill(R::new(head.x, head.bottom() - 1, head.w, 1), t.border);
+    ui.zone(head, Act::MDrag, Cur::Default);
+
+    // Left: gear badge + title + subtle version/RAM info
+    let badge = R::new(head.x + 14, head.y + 8, 26, 26);
+    ui.cv.pxbox(badge, &BoxStyle::new(t.surface_hi, t.red));
+    ui.cv.icon_in("gear", badge, 2, t.ember);
+    let title_x = badge.right() + 10;
+    let tw = ui.text_in(PX, R::new(title_x, head.y, 140, head.h - 1), "настройки", t.text_hi);
+    let sub = crate::tf!("{} · {:.0} МБ", "{} · {:.0} MB", "{} · {:.0} MB", env!("CARGO_PKG_VERSION"), st.rss);
+    ui.text_in(PX, R::new(title_x + tw + 10, head.y, 130, head.h - 1), &sub, t.text_faint);
+
+    // Center: 4 Category pills (Appearance, Desktop, Actions, System)
+    let active_grp = group_of(st.stab);
+    let mut cat_items: Vec<(&str, &str, &'static str)> = Vec::with_capacity(GROUPS.len());
+    for (gname, tabs) in GROUPS {
+        if let Some(first) = tabs.iter().find(|tb| st.mods_here.shows(tb.id)) {
+            cat_items.push((gname, first.icon, first.id));
+        }
+    }
+    let cat_ws: Vec<i32> = cat_items.iter().map(|(g, _, _)| (ui.w(PX, g) + 34).max(96)).collect();
+    let cat_gap = 6;
+    let total_cw: i32 = cat_ws.iter().sum::<i32>() + cat_gap * (cat_ws.len().saturating_sub(1) as i32);
+    let mut cx = head.x + (head.w - total_cw) / 2;
+    let min_cx = title_x + tw + 140;
+    if cx < min_cx {
+        cx = min_cx;
+    }
+    for ((gname, _, first_id), cw) in cat_items.iter().zip(cat_ws.iter()) {
+        let r = R::new(cx, head.y + 8, *cw, 26);
+        let sel = *gname == active_grp;
+        let hov = ui.hover(r);
+        if sel {
+            ui.cv.pxbox(r, &BoxStyle::new(t.selection, t.red));
+            ui.cv.fill(R::new(r.x + 6, r.bottom() - 2, r.w - 12, 2), t.ember);
+        } else if hov {
+            ui.cv.pxbox(r, &BoxStyle::new(t.surface_hi.alpha(0.75), t.border));
+        }
+        ui.text_center(PX, r, gname, if sel || hov { t.text_hi } else { t.text_dim });
+        ui.zone(r, Act::STab(first_id), Cur::Pointer);
+        cx += *cw + cat_gap;
+    }
+
+    // Right: Close button only (clean native window)
+    ui.button(R::new(head.right() - 34, head.y + 9, 24, 24), "", "close", Tone::Danger, false, true, Act::CloseModal);
+
+    // ── Row 2: Horizontal Sub-Tab Bar (42px) for Active Category ───────────
+    let subbar = R::new(1, head.bottom(), fr.w - 2, MODERN_SUB_H);
+    ui.cv.fill(subbar, t.panel.alpha(0.55));
+    ui.cv.fill(R::new(subbar.x, subbar.bottom() - 1, subbar.w, 1), t.border);
+
+    let active_tabs: Vec<&Tab> = GROUPS
+        .iter()
+        .find(|(g, _)| *g == active_grp)
+        .map(|(_, ts)| ts.iter().filter(|tb| st.mods_here.shows(tb.id)).collect())
+        .unwrap_or_default();
+    let tab_ws: Vec<i32> = active_tabs.iter().map(|tb| (ui.w(PX, tb.name) + 42).max(94)).collect();
+    let tab_gap = 8;
+    let total_tw: i32 = tab_ws.iter().sum::<i32>() + tab_gap * (tab_ws.len().saturating_sub(1) as i32);
+    let mut tx = subbar.x + ((subbar.w - total_tw) / 2).max(16);
+    for (tb, tw) in active_tabs.iter().zip(tab_ws.iter()) {
+        let r = R::new(tx, subbar.y + 7, *tw, 28);
+        let active = st.stab == tb.id;
+        let hov = ui.hover(r);
+        if active {
+            ui.cv.pxbox(r, &BoxStyle::new(t.surface_hi, t.red));
+            ui.cv.fill(R::new(r.x + 4, r.bottom() - 2, r.w - 8, 2), t.ember);
+        } else if hov {
+            ui.cv.pxbox(r, &BoxStyle::new(t.surface.alpha(0.8), t.border));
+        }
+        let ic = if active { t.ember } else if hov { t.red } else { t.text_dim };
+        let tc = if active || hov { t.text_hi } else { t.text };
+        ui.cv.icon(tb.icon, r.x + 11, r.cy() - 7, 2, ic);
+        ui.text_in(PX, R::new(r.x + 31, r.y, r.w - 37, r.h), tb.name, tc);
+        ui.zone(r, Act::STab(tb.id), Cur::Pointer);
+        tx += *tw + tab_gap;
+    }
+
+    // ── Row 3: Spacious Framed Content Card ─────────────────────────────────
+    let tb = find(st.stab).unwrap_or(&GROUPS[0].1[0]);
+    let top = subbar.bottom() + 14;
+    let card = R::new(fr.x + 18, top, fr.w - 36, (fr.bottom() - top - 16).max(200));
+    ui.zone(R::new(fr.x + 1, subbar.bottom(), fr.w - 2, fr.bottom() - subbar.bottom() - 1), Act::SScroll, Cur::Default);
+    ui.cv.pxbox(card, &BoxStyle::new(t.panel.alpha(0.36), t.border.alpha(0.75)));
+
+    let body = body_rect(w, h, 0, true);
+    let off = if tb.own_scroll { 0 } else { scroll_of(st) };
+    ui.cv.push_clip(R::new(body.x - 4, body.y - 4, body.w + 8, body.h + 8));
+    ui.cv.reach = i32::MIN;
+    (tb.draw)(ui, st, R::new(body.x, body.y - off, body.w, body.h));
+    let full = if tb.own_scroll { body.h } else { ui.cv.reach.saturating_add(off + 18 - body.y).max(body.h) };
+    st.sscroll_h.set(full);
+    ui.cv.pop_clip();
+    scrollbar(ui, R::new(card.right() - 10, card.y + 12, 4, card.h - 24), body.h, full, off);
+}
+
 impl App {
     /// колесо над вкладкой: листать, если есть куда (true — пролистали)
     pub fn settings_scroll(&mut self, d: i32) -> bool {
-        let (w, h) = SIZE;
+        let (w, h) = self
+            .surfs
+            .values()
+            .find(|s| s.kind == SKind::Modal && !s.closing && s.w > 0 && s.h > 12)
+            .map(|s| (s.w, s.h - 12))
+            .unwrap_or_else(|| size_for(&self.st.set));
+        let modern = self.st.set.settings_modern;
         let (view, own) = match &self.st.welcome {
             Some(wz) => (crate::welcome::body_rect(wz, w, h).h, wz.own_scroll()),
-            None => (body_rect(w, h, SIDE_W).h, find(self.st.stab).is_some_and(|t| t.own_scroll)),
+            None => (body_rect(w, h, SIDE_W, modern).h, find(self.st.stab).is_some_and(|t| t.own_scroll)),
         };
         let max = (self.st.sscroll_h.get() - view).max(0);
         if max == 0 || own {
@@ -201,6 +356,9 @@ impl App {
 
     /// колесо над списком вкладок
     pub fn settings_side_scroll(&mut self, d: i32) {
+        if self.st.set.settings_modern {
+            return;
+        }
         let h = SIZE.1;
         let max = (self.st.stab_h.get() - side_rect(h, SIDE_W).h).max(0);
         self.st.stab_scroll = (self.st.stab_scroll + d * WHEEL).clamp(0, max);
@@ -363,7 +521,9 @@ impl App {
             }
             // листать вкладку: страница, начало, конец
             Keysym::Page_Down | Keysym::Page_Up => {
-                let page = (body_rect(SIZE.0, SIZE.1, SIDE_W).h - 40) / WHEEL;
+                let (sw, sh) = size_for(&self.st.set);
+                let m = self.st.set.settings_modern;
+                let page = (body_rect(sw, sh, SIDE_W, m).h - 40) / WHEEL;
                 self.settings_scroll(if e.keysym == Keysym::Page_Down { page } else { -page });
             }
             Keysym::Home => {

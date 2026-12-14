@@ -55,7 +55,10 @@ impl App {
         let (w, h) = match m {
             Modal::Launcher => launcher::size_for(&self.st.set, clip),
             Modal::Power => crate::power::SIZE,
-            Modal::Settings => crate::settings::SIZE,
+            Modal::Settings => {
+                let (ow, oh) = self.output_size(&out);
+                crate::settings::size_for_output(&self.st.set, ow, oh)
+            }
             Modal::Reply => crate::reply::SIZE,
             Modal::Walls => crate::walls::SIZE,
         };
@@ -214,6 +217,27 @@ impl App {
             ((at.0 - w / 2).clamp(6, (ow - w - 6).max(6)), bt + 6)
         };
         (x, (y - 12).max(0))
+    }
+
+    pub fn resize_settings(&mut self) {
+        if self.st.modal != Some(Modal::Settings) {
+            return;
+        }
+        let out = self.focus_out();
+        let (ow, oh) = self.output_size(&out);
+        let (w, h) = crate::settings::size_for_output(&self.st.set, ow, oh);
+        self.st.sscroll = (0, self.st.stab);
+        self.st.stab_scroll = 0;
+        self.modal_at = None;
+        for s in self.surfs.values_mut() {
+            if s.kind == SKind::Modal && !s.closing {
+                s.layer.set_anchor(Anchor::empty());
+                s.layer.set_margin(0, 0, 0, 0);
+                s.layer.set_size(w as u32, (h + 12) as u32);
+                s.layer.commit();
+                s.dirty = true;
+            }
+        }
     }
 
     pub fn resize_popup(&mut self) {

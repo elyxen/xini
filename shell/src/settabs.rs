@@ -323,6 +323,8 @@ pub(crate) fn tab_look(ui: &mut Ui, st: &State, b: R) {
     y += 38;
     ui.toggle(R::new(b.x, y, b.w, 40), "Modern UI icons", "Clean vector wifi, battery, volume & bar icons (off = pixel)", s.modern_icons, Act::SBool("modern_icons"));
     y += 46;
+    ui.toggle(R::new(b.x, y, b.w, 40), "New Settings UI", "Wide centered top-nav window (off = classic 800x600)", s.settings_modern, Act::SBool("settings_modern"));
+    y += 46;
     y = title(ui, b.x, y, b.w, "значки программ");
     y = crate::iconsets::draw_icons(ui, st, b, y);
     y = title(ui, b.x, y, b.w, "курсор");

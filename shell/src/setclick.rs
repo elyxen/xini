@@ -123,6 +123,12 @@ impl App {
                     "icon_pixel" => s.icon_pixel = !s.icon_pixel,
                     "icon_tint" => s.icon_tint = !s.icon_tint,
                     "modern_icons" => s.modern_icons = !s.modern_icons,
+                    "settings_modern" => {
+                        s.settings_modern = !s.settings_modern;
+                        self.settings_changed();
+                        self.resize_settings();
+                        return true;
+                    }
                     "stacking" => {
                         s.stacking = !s.stacking;
                         let on = s.stacking;
