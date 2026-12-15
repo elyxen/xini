@@ -153,12 +153,54 @@ pub struct Ui<'a, 'b, A> {
     pub tr: fn(&str) -> &str,
 }
 
+std::thread_local! {
+    static SEARCH_PROBE: std::cell::RefCell<Option<Vec<(String, String, i32)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Begin capturing rendered control labels, hints, and y-positions for live Settings search indexing.
+pub fn probe_begin() {
+    SEARCH_PROBE.with(|p| *p.borrow_mut() = Some(Vec::with_capacity(32)));
+}
+
+/// Record a control label + hint + local y-position during a search dry-run pass (no-op otherwise).
+pub fn probe_record(title: &str, hint: &str, y: i32) {
+    let t = title.trim();
+    if t.is_empty() {
+        return;
+    }
+    SEARCH_PROBE.with(|p| {
+        if let Some(list) = p.borrow_mut().as_mut() {
+            list.push((t.to_string(), hint.trim().to_string(), y));
+        }
+    });
+}
+
+/// Finish a search dry-run pass and return all captured `(title, hint, y)` entries.
+pub fn probe_end() -> Vec<(String, String, i32)> {
+    SEARCH_PROBE.with(|p| p.borrow_mut().take().unwrap_or_default())
+}
+
 /// действие зоны: каждое приложение со своим набором; `block` глушит клики по фону рамки
 pub trait Action: Clone {
     fn block() -> Self;
 }
 
 impl<'a, 'b, A: Action> Ui<'a, 'b, A> {
+    /// Construct a zero-pixel dry-run `Ui` used to index Settings controls & locations automatically.
+    pub fn dry_run(cv: Canvas<'b>, f: &'a mut Fonts, ic: &'a mut Icons, t: Theme, tr: fn(&str) -> &str) -> Ui<'a, 'b, A> {
+        Ui {
+            cv,
+            f,
+            ic,
+            t,
+            zones: Vec::new(),
+            ptr: None,
+            down: false,
+            anim: false,
+            blink: false,
+            tr,
+        }
+    }
     pub fn hover(&self, r: R) -> bool {
         let r = R::new(r.x + self.cv.ox, r.y + self.cv.oy, r.w, r.h);
         self.ptr.map(|(x, y)| r.contains(x, y)).unwrap_or(false)
@@ -208,12 +250,17 @@ impl<'a, 'b, A: Action> Ui<'a, 'b, A> {
     /// жёсткая тень; при нажатии вдавливается на пиксель
     #[allow(clippy::too_many_arguments)]
     pub fn button(&mut self, r: R, text: &str, icon: &str, tone: Tone, selected: bool, enabled: bool, act: A) -> bool {
+        if !text.is_empty() && !matches!(text, "применить" | "apply" | "x" | "+" | "-") {
+            probe_record((self.tr)(text), "", r.y);
+        }
         let t = self.t;
         let hov = enabled && self.hover(r);
         let down = hov && self.down;
         if self.cv.slab_buttons {
             let h = if hov { 1.0 } else { 0.0 };
             let solid = tone != Tone::Ghost || selected;
+            let is_accent = matches!(tone, Tone::Primary | Tone::Danger) || (selected && tone != Tone::Ghost);
+            let glass_neutral = self.cv.slab_glass && solid && !is_accent;
             let mut base = match tone {
                 Tone::Primary => t.red,
                 Tone::Danger => t.blood,
@@ -231,7 +278,24 @@ impl<'a, 'b, A: Action> Ui<'a, 'b, A> {
                 base = t.surface.lerp(t.bg, 0.35);
             }
             let fill = if !solid {
-                t.selection.alpha(0.55 * h)
+                if self.cv.slab_glass {
+                    C::hex(0xffffff).alpha((if t.light { 0.24 } else { 0.10 }) * h)
+                } else {
+                    t.selection.alpha(0.55 * h)
+                }
+            } else if glass_neutral {
+                let a = if !enabled {
+                    0.12
+                } else if selected {
+                    if t.light { 0.44 } else { 0.24 }
+                } else if hov {
+                    if t.light { 0.46 } else { 0.22 }
+                } else if t.light {
+                    0.30
+                } else {
+                    0.14
+                };
+                if t.light { C::hex(0xffffff).alpha(a) } else { t.surface_hi.lerp(C::hex(0xffffff), 0.14).alpha(a) }
             } else if hov && !down {
                 let lift_to = if t.light { C::hex(0xffffff) } else { t.ember.lerp(C::hex(0xffffff), 0.55) };
                 base.lerp(lift_to, if t.light && crate::theme::lightness(base) > 0.90 { 0.0 } else { 0.10 })
@@ -242,13 +306,32 @@ impl<'a, 'b, A: Action> Ui<'a, 'b, A> {
                 t.text_faint
             } else if !solid {
                 t.text_dim.lerp(t.text_hi, h)
+            } else if glass_neutral {
+                if hov || selected { t.text_hi } else { t.text }
             } else if crate::theme::lightness(fill) > 0.52 {
                 C::hex(0x1f1c18)
             } else {
                 C::hex(0xf5f2eb)
             };
-            let (dx, dy) = if solid && down { (-1, 2) } else { (0, 0) };
-            if solid {
+            let (dx, dy) = if glass_neutral {
+                if down { (0, 1) } else { (0, 0) }
+            } else if solid && down {
+                (-1, 2)
+            } else {
+                (0, 0)
+            };
+            if glass_neutral {
+                let gbd = if selected {
+                    t.red.alpha(0.80)
+                } else if hov {
+                    t.border.alpha(0.85)
+                } else if t.light {
+                    C::hex(0x000000).alpha(0.16)
+                } else {
+                    C::hex(0xffffff).alpha(0.18)
+                };
+                self.cv.glass_slab(r, 4, fill, gbd, down);
+            } else if solid {
                 self.cv.slab_3d(r, 4, fill, down);
             } else if hov {
                 self.cv.rounded_fill(r, 4, fill);
@@ -341,11 +424,17 @@ impl<'a, 'b, A: Action> Ui<'a, 'b, A> {
 
     /// пиксельный флажок: квадрат с «лампочкой» внутри и подпись
     pub fn toggle(&mut self, r: R, text: &str, hint: &str, on: bool, act: A) {
+        probe_record((self.tr)(text), if hint.is_empty() { "" } else { (self.tr)(hint) }, r.y);
         let t = self.t;
         let hov = self.hover(r);
         if self.cv.slab_buttons {
             if hov {
-                self.cv.rounded_fill(r, 4, t.surface.alpha(0.55));
+                let hov_bg = if self.cv.slab_glass {
+                    C::hex(0xffffff).alpha(if t.light { 0.22 } else { 0.07 })
+                } else {
+                    t.surface.alpha(0.55)
+                };
+                self.cv.rounded_fill(r, 4, hov_bg);
             }
             let sw_w = 40;
             let sw_h = 22;
@@ -376,6 +465,7 @@ impl<'a, 'b, A: Action> Ui<'a, 'b, A> {
     /// ползунок из клеток: подпись, значение справа, шкала под ними
     #[allow(clippy::too_many_arguments)]
     pub fn slider(&mut self, r: R, text: &str, v: f32, vtext: &str, segments: i32, act: A) {
+        probe_record((self.tr)(text), "", r.y);
         let t = self.t;
         if self.cv.slab_buttons {
             let v = v.clamp(0.0, 1.0);
@@ -386,12 +476,20 @@ impl<'a, 'b, A: Action> Ui<'a, 'b, A> {
             let hov = self.hover(hit);
             let down = hov && self.down;
 
-            // Recessed groove channel with subtle vertical tick dividers (palette-tinted in dark/glass modes)
-            let well_bg = if t.light { C::hex(0xdfd9ce) } else { t.code_bg };
-            let well_bd = if t.light { C::hex(0xcbc4b7) } else { t.border };
+            // Recessed groove channel with subtle vertical tick dividers (glass-translucent in Classic Glass)
+            let (well_bg, well_bd, tick_c) = if self.cv.slab_glass {
+                if t.light {
+                    (C::hex(0x000000).alpha(0.10), C::hex(0x000000).alpha(0.16), C::hex(0x000000).alpha(0.14))
+                } else {
+                    (C::hex(0x000000).alpha(0.26), C::hex(0xffffff).alpha(0.18), C::hex(0xffffff).alpha(0.12))
+                }
+            } else if t.light {
+                (C::hex(0xdfd9ce), C::hex(0xcbc4b7), C::hex(0xc1b9ab))
+            } else {
+                (t.code_bg, t.border, t.surface)
+            };
             self.cv.tactile_well(tr, 3, well_bg, well_bd, t.light);
             let segs = segments.clamp(4, 16);
-            let tick_c = if t.light { C::hex(0xc1b9ab) } else { t.surface };
             for i in 1..segs {
                 let tx = tr.x + (tr.w * i) / segs;
                 self.cv.fill(R::new(tx, tr.y + 3, 1, tr.h - 6), tick_c);
@@ -404,29 +502,27 @@ impl<'a, 'b, A: Action> Ui<'a, 'b, A> {
             let kx = tr.x + ((travel as f32) * v).round() as i32;
             let fill_w = (kx + thumb_w / 2 - tr.x - 4).max(0);
             if fill_w > 3 {
-                let rail_c = if t.light {
+                let rail_c = if t.light && !self.cv.slab_glass {
                     C::hex(0x59524a).lerp(t.red, 0.16)
                 } else {
                     t.red.lerp(t.ember, 0.22)
                 };
                 self.cv.rounded_fill(R::new(tr.x + 4, tr.y + 4, fill_w, 4), 2, rail_c);
             }
+            // Always keep the 22x24 sculpted vertical adjuster 100% opaque ceramic across White, Matte Black, and Classic Glass
             let thumb_r = R::new(kx, tr.cy() - thumb_h / 2, thumb_w, thumb_h);
             let (dx, dy) = if down { (-1, 2) } else { (0, 0) };
-            if t.light {
-                let thumb_face = if hov { C::hex(0xffffff) } else { C::hex(0xfcfbf9) };
-                self.cv.slab_3d(thumb_r, 4, thumb_face, down);
-                if hov {
-                    self.cv.fill(R::new(thumb_r.x + thumb_r.w / 2 - 1 + dx, thumb_r.y + 7 + dy, 2, thumb_r.h - 14), C::hex(0xd4cdc1));
-                }
+            let thumb_face = if t.light {
+                if hov { C::hex(0xffffff) } else { C::hex(0xfcfbf9) }
+            } else if hov {
+                C::hex(0xffffff)
             } else {
-                let thumb_face = t.surface_hi.lerp(C::hex(0xffffff), if hov { 0.18 } else { 0.10 });
-                self.cv.slab_3d(thumb_r, 4, thumb_face, down);
-                let top_r = R::new(thumb_r.x + dx, thumb_r.y + dy, thumb_r.w, thumb_r.h);
-                let rim = t.border.lerp(C::hex(0xffffff), if hov { 0.28 } else { 0.14 });
-                self.cv.rounded_outline(top_r, 4, 1, rim);
-                let grip_c = if hov { t.ember } else { t.red.lerp(t.text_dim, 0.35) };
-                self.cv.fill(R::new(top_r.x + top_r.w / 2 - 1, top_r.y + 7, 2, top_r.h - 14), grip_c);
+                C::hex(0xf4f1ea)
+            };
+            self.cv.slab_3d(thumb_r, 4, thumb_face, down);
+            if hov {
+                let grip_c = if t.light { C::hex(0xd4cdc1) } else { t.red };
+                self.cv.fill(R::new(thumb_r.x + thumb_r.w / 2 - 1 + dx, thumb_r.y + 7 + dy, 2, thumb_r.h - 14), grip_c);
             }
             self.zone(hit, act, Cur::Pointer);
             return;
@@ -441,10 +537,18 @@ impl<'a, 'b, A: Action> Ui<'a, 'b, A> {
 
     /// поле ввода: тёмное, рамка, при фокусе — акцент, курсор-уголь
     pub fn field(&mut self, r: R, f: &Field, placeholder: &str, focused: bool, masked: bool, act: A) {
+        if !placeholder.is_empty() {
+            probe_record((self.tr)(placeholder), "", r.y);
+        }
         let t = self.t;
         if self.cv.slab_buttons {
-            let fill = if t.light { C::hex(0xffffff) } else { t.code_bg };
-            let bd = if focused { t.red } else { t.border };
+            let (fill, bd) = if self.cv.slab_glass {
+                let f = if t.light { C::hex(0xffffff).alpha(0.36) } else { C::hex(0x000000).alpha(0.28) };
+                let b = if focused { t.red } else if t.light { C::hex(0x000000).alpha(0.18) } else { C::hex(0xffffff).alpha(0.20) };
+                (f, b)
+            } else {
+                (if t.light { C::hex(0xffffff) } else { t.code_bg }, if focused { t.red } else { t.border })
+            };
             self.cv.tactile_well(r, 4, fill, bd, t.light);
         } else {
             self.cv.pxbox(r, &BoxStyle::new(t.code_bg, if focused { t.red } else { t.border }));

@@ -122,8 +122,10 @@ pub struct Canvas<'a> {
     pub text_shade: Option<C>,
     /// углы, тени, значки (style.rs)
     pub style: Style,
-    /// tactile borderless 3D matte slab controls (Settings & Card Deck)
+    /// tactile borderless 3D matte slab controls (Settings)
     pub slab_buttons: bool,
+    /// translucent frosted-glass variant of tactile controls (Classic Glass Settings)
+    pub slab_glass: bool,
 }
 
 /// проверка вёрстки для `shot --fit`: где лёг каждый текст (координаты буфера), под какой
@@ -272,7 +274,7 @@ fn hash(x: i32, y: i32) -> u32 {
 
 impl<'a> Canvas<'a> {
     pub fn new(buf: &'a mut [u32], w: i32, h: i32) -> Canvas<'a> {
-        Canvas { buf, w, h, ox: 0, oy: 0, clip: R::new(0, 0, w, h), clips: vec![], opacity: 1.0, blur: vec![], reach: 0, shade: C(SHADE.load(std::sync::atomic::Ordering::Relaxed)), text_shade: None, style: crate::style::current(), slab_buttons: false }
+        Canvas { buf, w, h, ox: 0, oy: 0, clip: R::new(0, 0, w, h), clips: vec![], opacity: 1.0, blur: vec![], reach: 0, shade: C(SHADE.load(std::sync::atomic::Ordering::Relaxed)), text_shade: None, style: crate::style::current(), slab_buttons: false, slab_glass: false }
     }
 
     /// проявление панели: при k клетка видна, если её порог ниже k. Узор — из настроек
@@ -567,6 +569,9 @@ impl<'a> Canvas<'a> {
 
     /// размыть фон под r (углы с фаской n остаются чистыми)
     pub fn blur_rect(&mut self, r: R, n: i32) {
+        if self.clip.empty() {
+            return;
+        }
         let rad = self.rad(r, n);
         let n = if self.style.corners == Corners::Square { 0 } else { n };
         let r = R::new(r.x + self.ox, r.y + self.oy, r.w, r.h);
@@ -653,6 +658,9 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn pxbox(&mut self, r: R, st: &BoxStyle) {
+        if self.clip.empty() {
+            return;
+        }
         if self.style.corners != Corners::Notch || self.style.shadow != Shadow::Hard {
             return self.box_styled(r, st);
         }
@@ -739,6 +747,9 @@ impl<'a> Canvas<'a> {
 
     /// иконка 7×7 из битмапа клетками cell (в сглаженных стилях — со скруглением)
     pub fn icon(&mut self, name: &str, x: i32, y: i32, cell: i32, c: C) {
+        if self.clip.empty() {
+            return;
+        }
         if self.style.modern_icons {
             let src = self.eff(c);
             let size = 7 * cell.max(1);
@@ -876,6 +887,9 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn image(&mut self, img: &Img, x: i32, y: i32, k: f32) {
+        if self.clip.empty() {
+            return;
+        }
         let k = k * self.opacity;
         for j in 0..img.h {
             for i in 0..img.w {
@@ -954,27 +968,57 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// elevated tactile Bento card (molded warm alabaster ceramic / velvety tinted matte dark slab)
+    /// translucent frosted-glass slab (zero opaque shadow or extruded wall bleeding through the glass)
+    pub fn glass_slab(&mut self, r: R, rad: i32, face: C, border: C, pressed: bool) {
+        if r.empty() {
+            return;
+        }
+        let rad = rad.min(r.w / 2).min(r.h / 2).max(0);
+        let dy = if pressed { 1 } else { 0 };
+        let top_r = R::new(r.x, r.y + dy, r.w, r.h);
+        self.rounded_fill(top_r, rad, face);
+        if border.a() > 0 {
+            self.rounded_outline(top_r, rad, 1, border);
+        }
+        if top_r.w > rad * 2 + 4 {
+            let light_face = crate::theme::lightness(face) > 0.65;
+            let sheen = if light_face { C(0x48ffffff) } else { C(0x24ffffff) };
+            self.fill(R::new(top_r.x + rad, top_r.y + 1, top_r.w - rad * 2, 1), sheen);
+            if !pressed {
+                self.fill(R::new(top_r.x + rad, top_r.bottom(), top_r.w - rad * 2, 1), C(0x22000000));
+            }
+        }
+    }
+
+    /// elevated tactile Bento card (molded warm alabaster ceramic / velvety tinted matte dark slab / clean frosted glass)
     pub fn tactile_card(&mut self, r: R, rad: i32, face: C, border: C, light: bool) {
         if r.empty() {
             return;
         }
         let rad = rad.min(r.w / 2).min(r.h / 2).max(0);
-        if light {
-            self.rounded_fill(R::new(r.x - 1, r.y + 5, r.w + 2, r.h), rad + 2, C(0x09000000));
-            self.rounded_fill(R::new(r.x, r.y + 3, r.w, r.h), rad + 1, C(0x12000000));
-            self.rounded_fill(R::new(r.x, r.y + 2, r.w, r.h), rad, C(0x18000000));
-        } else {
-            self.rounded_fill(R::new(r.x - 2, r.y + 6, r.w + 4, r.h + 1), rad + 2, C(0x18000000));
-            self.rounded_fill(R::new(r.x - 1, r.y + 4, r.w + 2, r.h), rad + 1, C(0x2a000000));
-            self.rounded_fill(R::new(r.x, r.y + 2, r.w, r.h), rad, C(0x3a000000));
+        if !self.slab_glass {
+            if light {
+                self.rounded_fill(R::new(r.x - 1, r.y + 5, r.w + 2, r.h), rad + 2, C(0x09000000));
+                self.rounded_fill(R::new(r.x, r.y + 3, r.w, r.h), rad + 1, C(0x12000000));
+                self.rounded_fill(R::new(r.x, r.y + 2, r.w, r.h), rad, C(0x18000000));
+            } else {
+                self.rounded_fill(R::new(r.x - 2, r.y + 6, r.w + 4, r.h + 1), rad + 2, C(0x18000000));
+                self.rounded_fill(R::new(r.x - 1, r.y + 4, r.w + 2, r.h), rad + 1, C(0x2a000000));
+                self.rounded_fill(R::new(r.x, r.y + 2, r.w, r.h), rad, C(0x3a000000));
+            }
         }
         self.rounded_fill(r, rad, face);
         if border.a() > 0 {
             self.rounded_outline(r, rad, 1, border);
         }
         if r.w > rad * 2 + 4 {
-            let sheen = if light { C(0xc8ffffff) } else { C(0x1effffff) };
+            let sheen = if self.slab_glass {
+                if light { C(0x52ffffff) } else { C(0x22ffffff) }
+            } else if light {
+                C(0xc8ffffff)
+            } else {
+                C(0x1effffff)
+            };
             self.fill(R::new(r.x + rad, r.y + 1, r.w - rad * 2, 1), sheen);
         }
     }
@@ -987,34 +1031,49 @@ impl<'a> Canvas<'a> {
         let rad = rad.min(r.w / 2).min(r.h / 2).max(0);
         self.rounded_fill(r, rad, fill);
         if r.w > rad * 2 + 2 && r.h > 4 {
-            self.fill(R::new(r.x + rad, r.y + 1, r.w - rad * 2, 1), C(if light { 0x20000000 } else { 0x38000000 }));
-            self.fill(R::new(r.x + rad, r.bottom() - 2, r.w - rad * 2, 1), C(if light { 0x78ffffff } else { 0x12ffffff }));
+            let top_sh = if self.slab_glass {
+                if light { 0x16000000 } else { 0x22000000 }
+            } else if light {
+                0x20000000
+            } else {
+                0x38000000
+            };
+            let bot_hi = if self.slab_glass {
+                if light { 0x42ffffff } else { 0x18ffffff }
+            } else if light {
+                0x78ffffff
+            } else {
+                0x12ffffff
+            };
+            self.fill(R::new(r.x + rad, r.y + 1, r.w - rad * 2, 1), C(top_sh));
+            self.fill(R::new(r.x + rad, r.bottom() - 2, r.w - rad * 2, 1), C(bot_hi));
         }
         if border.a() > 0 {
             self.rounded_outline(r, rad, 1, border);
         }
     }
 
-    /// modern squared tactile toggle switch (4px squared recessed track + 3px squared 3D ceramic block thumb)
+    /// modern squared tactile toggle switch (4px squared recessed track + 3px squared 3D ceramic block thumb).
+    /// In Classic Glass mode (slab_glass), OFF toggles use frosted translucent glass so they blend naturally
+    /// with the glass window, while ON toggles keep their crisp vibrant accent fill.
     pub fn pill_switch(&mut self, r: R, on: bool, accent: C, light: bool) {
         if r.empty() {
             return;
         }
         let track_rad = 4;
         let knob_rad = 3;
-        let track_fill = if on {
-            accent
+        let (track_fill, track_bd) = if on {
+            (accent, accent.lerp(C::hex(0x000000), 0.16))
+        } else if self.slab_glass {
+            if light {
+                (C::hex(0xffffff).alpha(0.30), C::hex(0x000000).alpha(0.18))
+            } else {
+                (C::hex(0xffffff).alpha(0.11), C::hex(0xffffff).alpha(0.24))
+            }
         } else if light {
-            C::hex(0xe0dcd3)
+            (C::hex(0xe0dcd3), C::hex(0xcac3b6))
         } else {
-            C::hex(0x232630)
-        };
-        let track_bd = if on {
-            accent.lerp(C::hex(0x000000), 0.16)
-        } else if light {
-            C::hex(0xcac3b6)
-        } else {
-            C::hex(0x363b4a)
+            (C::hex(0x1b1b20), C::hex(0x34343e))
         };
         self.tactile_well(r, track_rad, track_fill, track_bd, light);
         let pad = 3;
@@ -1122,7 +1181,7 @@ impl<'a> Canvas<'a> {
 
     /// картинка, растянутая без сглаживания в прямоугольник (обои, обложки)
     pub fn image_scaled(&mut self, img: &Img, r: R, k: f32) {
-        if img.w == 0 || img.h == 0 || r.empty() {
+        if self.clip.empty() || img.w == 0 || img.h == 0 || r.empty() {
             return;
         }
         let k = k * self.opacity;
@@ -1196,6 +1255,9 @@ impl<'a> Canvas<'a> {
     }
 
     fn glyphs(&mut self, fonts: &mut Fonts, face: Face, x: i32, y: i32, s: &str, c: C) -> i32 {
+        if self.clip.empty() {
+            return fonts.width(face, s);
+        }
         let col = self.eff(c);
         let mut pen = x;
         let base = y + fonts.ascent(face);
@@ -1514,6 +1576,7 @@ pub fn icon7(name: &str) -> Option<&'static [&'static str; 7]> {
         "save" => &["######.", "#....##", "#.....#", "#######", "#.###.#", "#.###.#", "#######"],
         "slides" => &["#######", "#.....#", "#.#...#", "#.##..#", "#.#...#", "#.....#", "#######"],
         "redo" => &["...#...", "....#..", "#######", "....#..", "...#...", ".......", "......."],
+        "home" => &["...#...", "..###..", ".#####.", "#######", ".#...#.", ".#.#.#.", ".#####."],
         _ => return None,
     })
 }

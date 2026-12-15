@@ -173,6 +173,8 @@ pub struct Settings {
     pub settings_paper: bool,
     /// eink | black
     pub settings_paper_mode: String,
+    /// inline | left | right (top sub-tabs, drop-left menu, or push-right sidebar)
+    pub settings_tabs_mode: String,
     /// sync Paper & Ink accent color with skwd-wall / shell palette
     pub settings_paper_accent: bool,
     /// свои обои (путь); пусто — пиксельные обои из палитры
@@ -578,6 +580,7 @@ impl Default for Settings {
             settings_modern: true,
             settings_paper: true,
             settings_paper_mode: "black".into(),
+            settings_tabs_mode: "inline".into(),
             settings_paper_accent: false,
             wallpaper: String::new(),
             wall_dir: String::new(),
@@ -834,6 +837,12 @@ impl Settings {
         }
         if !matches!(self.settings_paper_mode.as_str(), "eink" | "black" | "glass") {
             self.settings_paper_mode = if self.light { "eink" } else { "black" }.into();
+        }
+        if self.settings_tabs_mode == "expand" {
+            self.settings_tabs_mode = "left".into();
+        }
+        if !matches!(self.settings_tabs_mode.as_str(), "inline" | "left" | "right") {
+            self.settings_tabs_mode = "inline".into();
         }
         if self.launcher_layout == "grid" {
             self.launcher_layout = "float".into();

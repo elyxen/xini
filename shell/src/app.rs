@@ -249,9 +249,37 @@ pub struct State {
     pub stab_scroll: i32,
     pub stab_h: std::cell::Cell<i32>,
     pub sfind: Field,
+    /// auto-indexed Settings pages & controls for Space search (cleared on close)
+    pub sfind_idx: Vec<crate::settings::SearchHit>,
     pub stab_anim: Option<(Instant, i8)>,
     /// last visited sub-tab id per Settings category group (0..4)
     pub sgroup_last: [Option<&'static str>; 4],
+    /// expanded left-rail drawer in Settings when settings_tabs_mode == "expand": (group_idx, opened_at)
+    pub srail_open: Option<(usize, Instant)>,
+    /// vertical scroll offset inside the expanded left-rail sub-tab list
+    pub srail_scroll: i32,
+    /// keyboard card-travel mode in Settings (Space enters; hjkl glides between cards; Enter/Space activates; Esc exits)
+    pub skbd_on: bool,
+    /// currently focused card rectangle in Modal buffer coordinates
+    pub skbd_rect: std::cell::Cell<Option<R>>,
+    /// previous card rectangle + start instant for smooth animated card travel (0% idle CPU once settled)
+    pub skbd_anim: Option<(R, Instant)>,
+    /// Space Quick-Nav Icon-Card Popup: (group_idx, card_idx, on_rail, opened_at)
+    pub snav_open: Option<(usize, usize, bool, Instant)>,
+    /// current focused card rect inside the Space Quick-Nav Popup (local coords)
+    pub snav_rect: std::cell::Cell<Option<R>>,
+    /// previous focused card rect + start instant for animated HJKL card travel inside the Space Popup
+    pub snav_anim: Option<(R, Instant)>,
+    /// previous continuous card index + instant for smooth horizontal wave magnification in Space Popup
+    pub snav_ci_anim: Option<(f32, Instant)>,
+    /// last activity instant (open / hjkl / hover change) for auto-hiding the Space popup bottom bar when idle
+    pub snav_bar_at: std::cell::Cell<Option<Instant>>,
+    /// last hovered card index inside Space popup + whether hover owns the bottom bar readout
+    pub snav_hov: std::cell::Cell<(Option<usize>, bool)>,
+    /// custom Home Gate pictures decoded from ~/.config/yami/settings-home (0=banner, 1..4=categories); freed on close
+    pub shome_imgs: [Option<crate::gfx::Img>; 5],
+    /// whether shome_imgs have been loaded for the current Settings session
+    pub shome_loaded: bool,
     pub hex: Field,
     pub field_focus: Option<&'static str>,
     pub prof: crate::profile::Prof,
@@ -485,14 +513,28 @@ impl State {
             bar_hidden: false,
             launcher: launcher::LState::default(),
             power_cur: 0,
-            stab: "color",
+            stab: if set.settings_modern { "home" } else { "color" },
             sscroll: (0, ""),
             sscroll_h: Default::default(),
             stab_scroll: 0,
             stab_h: Default::default(),
             sfind: Field::default(),
+            sfind_idx: Vec::new(),
             stab_anim: None,
             sgroup_last: [None; 4],
+            srail_open: None,
+            srail_scroll: 0,
+            skbd_on: false,
+            skbd_rect: std::cell::Cell::new(None),
+            skbd_anim: None,
+            snav_open: None,
+            snav_rect: std::cell::Cell::new(None),
+            snav_anim: None,
+            snav_ci_anim: None,
+            snav_bar_at: std::cell::Cell::new(None),
+            snav_hov: std::cell::Cell::new((None, false)),
+            shome_imgs: [None, None, None, None, None],
+            shome_loaded: false,
             hex: Field::default(),
             field_focus: None,
             prof: Default::default(),

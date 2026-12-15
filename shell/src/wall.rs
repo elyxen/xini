@@ -378,10 +378,18 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
     };
     if ui.cv.slab_buttons {
         let strip = R::new(pv.x + 8, pv.bottom() - 18, pv.w - 16, 22);
-        let strip_bg = if t.light { C::hex(0xffffff) } else { t.surface_hi };
-        let strip_fg = if crate::theme::lightness(strip_bg) > 0.50 { C::hex(0x1f1c18) } else { C::hex(0xf5f2eb) };
-        ui.cv.slab_3d(strip, 5, strip_bg, false);
-        ui.cv.text_center(ui.f, PX, strip.inset(4), &fname_slab, strip_fg);
+        if ui.cv.slab_glass {
+            let strip_bg = if t.light { C::hex(0xffffff).alpha(0.76) } else { t.bg.alpha(0.76) };
+            let strip_bd = if t.light { C::hex(0x000000).alpha(0.18) } else { C::hex(0xffffff).alpha(0.24) };
+            let strip_fg = if t.light { C::hex(0x1f1c18) } else { C::hex(0xf5f2eb) };
+            ui.cv.glass_slab(strip, 4, strip_bg, strip_bd, false);
+            ui.cv.text_center(ui.f, PX, strip.inset(4), &fname_slab, strip_fg);
+        } else {
+            let strip_bg = if t.light { C::hex(0xffffff) } else { t.surface_hi };
+            let strip_fg = if crate::theme::lightness(strip_bg) > 0.50 { C::hex(0x1f1c18) } else { C::hex(0xf5f2eb) };
+            ui.cv.slab_3d(strip, 5, strip_bg, false);
+            ui.cv.text_center(ui.f, PX, strip.inset(4), &fname_slab, strip_fg);
+        }
         ui.text_in(PX, R::new(rx, ry + 4, rw, 18), what_lbl, if what_ok { t.text_faint } else { t.warn });
         ry += 28;
     } else {

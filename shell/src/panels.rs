@@ -76,6 +76,9 @@ impl App {
             Modal::Reply | Modal::Walls => {}
             Modal::Settings => {
                 self.st.mods_here = crate::welcome::Here::probe();
+                if self.st.set.settings_modern {
+                    self.settings_home_load(false);
+                }
                 self.tab_probe();
                 self.st.hex.set(&self.st.set.accent.clone());
                 if self.st.sel_widget == 0 {
@@ -151,6 +154,22 @@ impl App {
             self.sets_free();
             self.welcome_park();
             self.st.sfind.clear();
+            self.st.sfind_idx.clear();
+            self.st.srail_open = None;
+            self.st.srail_scroll = 0;
+            self.st.skbd_on = false;
+            self.st.skbd_rect.set(None);
+            self.st.skbd_anim = None;
+            self.st.snav_open = None;
+            self.st.snav_rect.set(None);
+            self.st.snav_anim = None;
+            self.st.snav_ci_anim = None;
+            self.st.snav_bar_at.set(None);
+            self.st.snav_hov.set((None, false));
+            self.settings_home_free();
+            if self.st.set.settings_modern {
+                self.st.stab = "home";
+            }
         }
         if self.st.modal == Some(Modal::Launcher) {
             self.st.launcher.thumbs_free();
@@ -229,6 +248,12 @@ impl App {
         let (w, h) = crate::settings::size_for_output(&self.st.set, ow, oh);
         self.st.sscroll = (0, self.st.stab);
         self.st.stab_scroll = 0;
+        self.st.skbd_rect.set(None);
+        self.st.skbd_anim = None;
+        self.st.snav_rect.set(None);
+        self.st.snav_anim = None;
+        self.st.snav_ci_anim = None;
+        self.st.snav_hov.set((None, false));
         self.modal_at = None;
         for s in self.surfs.values_mut() {
             if s.kind == SKind::Modal && !s.closing {

@@ -24,11 +24,29 @@ impl App {
                     self.st.stab_anim = Some((std::time::Instant::now(), dir));
                 }
                 self.st.stab = id;
-                let gi = crate::settings::group_idx_of(id);
-                if gi < self.st.sgroup_last.len() {
-                    self.st.sgroup_last[gi] = Some(id);
+                if *id != "home" {
+                    let gi = crate::settings::group_idx_of(id);
+                    if gi < self.st.sgroup_last.len() {
+                        self.st.sgroup_last[gi] = Some(id);
+                    }
+                } else {
+                    self.settings_home_load(false);
                 }
                 self.st.sfind.clear();
+                self.st.srail_open = None;
+                self.st.srail_scroll = 0;
+                self.st.snav_open = None;
+                self.st.snav_rect.set(None);
+                self.st.snav_anim = None;
+                self.st.snav_ci_anim = None;
+                self.st.snav_bar_at.set(None);
+                self.st.snav_hov.set((None, false));
+                if self.st.skbd_on {
+                    if let Some(prev) = self.st.skbd_rect.get() {
+                        self.st.skbd_anim = Some((prev, std::time::Instant::now()));
+                    }
+                    self.st.skbd_rect.set(None);
+                }
                 self.st.field_focus = None;
                 self.keys_capture(None);
                 if *id == "screens" {
@@ -595,6 +613,16 @@ impl App {
                     self.st.sfind.clear();
                     self.st.stab_scroll = 0;
                     self.st.field_focus = None;
+                    if let Some((gi, _, on_rail, opened_at)) = self.st.snav_open {
+                        self.st.snav_open = Some((gi, 0, on_rail, opened_at));
+                        self.st.snav_anim = None;
+                        self.st.snav_ci_anim = None;
+                    }
+                }
+                "sfind_pick_0" | "sfind_pick_1" | "sfind_pick_2" | "sfind_pick_3"
+                | "sfind_pick_4" | "sfind_pick_5" | "sfind_pick_6" | "sfind_pick_7" => {
+                    let idx = k.as_bytes()[11].saturating_sub(b'0') as usize;
+                    self.settings_sfind_pick(idx);
                 }
                 "paper_eink" => {
                     s.settings_paper = true;
@@ -611,6 +639,24 @@ impl App {
                     s.settings_paper_mode = "glass".into();
                     self.settings_changed();
                 }
+                "shome" => {
+                    self.settings_click(&Act::STab("home"));
+                }
+                "shome_dir" => {
+                    self.settings_home_open_dir();
+                }
+                "shome_reload" => {
+                    self.settings_home_load(true);
+                }
+                "shome_g0" | "shome_g1" | "shome_g2" | "shome_g3" => {
+                    let gi = match *k {
+                        "shome_g0" => 0,
+                        "shome_g1" => 1,
+                        "shome_g2" => 2,
+                        _ => 3,
+                    };
+                    self.settings_enter_group(gi);
+                }
                 "sgrp_0" | "sgrp_1" | "sgrp_2" | "sgrp_3" => {
                     let gi = match *k {
                         "sgrp_0" => 0,
@@ -619,6 +665,46 @@ impl App {
                         _ => 3,
                     };
                     self.settings_open_group(gi);
+                }
+                "settings_tabs_mode" => {
+                    s.settings_tabs_mode = match s.settings_tabs_mode.as_str() {
+                        "inline" => "left",
+                        "left" => "right",
+                        _ => "inline",
+                    }
+                    .into();
+                    self.st.srail_open = None;
+                    self.st.srail_scroll = 0;
+                    self.settings_changed();
+                    self.resize_settings();
+                    return true;
+                }
+                "srail_close" => {
+                    self.st.srail_open = None;
+                    self.st.srail_scroll = 0;
+                    if self.st.skbd_on {
+                        if let Some(prev) = self.st.skbd_rect.get() {
+                            self.st.skbd_anim = Some((prev, std::time::Instant::now()));
+                        }
+                        self.st.skbd_rect.set(None);
+                    }
+                }
+                "snav_close" => {
+                    self.st.snav_open = None;
+                    self.st.snav_rect.set(None);
+                    self.st.snav_anim = None;
+                    self.st.snav_ci_anim = None;
+                    self.st.snav_bar_at.set(None);
+                    self.st.snav_hov.set((None, false));
+                }
+                "snav_g0" | "snav_g1" | "snav_g2" | "snav_g3" => {
+                    let gi = match *k {
+                        "snav_g0" => 0,
+                        "snav_g1" => 1,
+                        "snav_g2" => 2,
+                        _ => 3,
+                    };
+                    self.settings_snav_select_group(gi, false);
                 }
                 k if self.update_cycle(k) || self.agents_cycle(k) || self.login_cycle(k) => {}
                 "niri_connect" | "niri_disconnect" => {

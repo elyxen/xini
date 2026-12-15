@@ -108,11 +108,35 @@ pub(crate) fn tab_color(ui: &mut Ui, st: &State, b: R) {
 fn tab_color_studio(ui: &mut Ui, st: &State, b: R) {
     let t = ui.t;
     let s = &st.set;
-    let is_glass = t.glass < 0.95;
-    let card_bg = if is_glass { t.glass_panel() } else if t.light { C::hex(0xfcfbf8) } else { t.panel };
-    let card_bd = if is_glass { t.border } else if t.light { C::hex(0xe2ddd4) } else { t.border };
-    let well_bg = if is_glass { t.code_bg.alpha((t.glass + 0.08).min(0.95)) } else if t.light { C::hex(0xebe7df) } else { t.code_bg };
-    let well_bd = if is_glass { t.border } else if t.light { C::hex(0xdad4c9) } else { t.border };
+    let is_glass = ui.cv.slab_glass;
+    let card_bg = if is_glass {
+        if t.light { C::hex(0xffffff).alpha(0.26) } else { t.panel.alpha((t.glass * 0.46).clamp(0.16, 0.42)) }
+    } else if t.light {
+        C::hex(0xfcfbf8)
+    } else {
+        t.panel
+    };
+    let card_bd = if is_glass {
+        if t.light { C::hex(0x000000).alpha(0.14) } else { C::hex(0xffffff).alpha(0.16) }
+    } else if t.light {
+        C::hex(0xe2ddd4)
+    } else {
+        t.border
+    };
+    let well_bg = if is_glass {
+        if t.light { C::hex(0x000000).alpha(0.08) } else { C::hex(0x000000).alpha(0.24) }
+    } else if t.light {
+        C::hex(0xebe7df)
+    } else {
+        t.code_bg
+    };
+    let well_bd = if is_glass {
+        if t.light { C::hex(0x000000).alpha(0.14) } else { C::hex(0xffffff).alpha(0.16) }
+    } else if t.light {
+        C::hex(0xdad4c9)
+    } else {
+        t.border
+    };
     let pad = 20;
 
     // ── CARD 1: PALETTE — RECOLOURS THE WHOLE RICE (Full-Width Bento Card) ──
@@ -145,10 +169,16 @@ fn tab_color_studio(ui: &mut Ui, st: &State, b: R) {
         let hov = ui.hover(sr);
         let down = hov && ui.down;
         if sel {
-            let sbg = if t.light { C::hex(0xffffff) } else { t.surface_hi };
-            ui.cv.slab_3d(sr, 4, sbg, down);
+            if is_glass {
+                let sbg = if t.light { C::hex(0xffffff).alpha(0.52) } else { t.surface_hi.lerp(C::hex(0xffffff), 0.12).alpha(0.32) };
+                ui.cv.glass_slab(sr, 4, sbg, t.red.alpha(0.75), down);
+            } else {
+                let sbg = if t.light { C::hex(0xffffff) } else { t.surface_hi };
+                ui.cv.slab_3d(sr, 4, sbg, down);
+            }
         } else if hov {
-            ui.cv.rounded_fill(sr, 4, card_bg.alpha(0.55));
+            let hbg = if is_glass { C::hex(0xffffff).alpha(if t.light { 0.24 } else { 0.08 }) } else { card_bg.alpha(0.55) };
+            ui.cv.rounded_fill(sr, 4, hbg);
         }
         let fg = if sel || hov { t.text_hi } else { t.text_dim };
         let (dx, dy) = if sel && down { (-1, 2) } else { (0, 0) };
@@ -204,7 +234,13 @@ fn tab_color_studio(ui: &mut Ui, st: &State, b: R) {
     // ── Wallpaper Palette Strip (bottom of Card 1) ──────────────────────────
     let wp_r = R::new(c1_x, pal_y + ch + 18, c1_w, 38);
     let wp_hov = ui.hover(wp_r);
-    let wp_bg = if t.light {
+    let wp_bg = if is_glass {
+        if t.light {
+            C::hex(0xffffff).alpha(if wp_hov { 0.34 } else { 0.20 })
+        } else {
+            C::hex(0xffffff).alpha(if wp_hov { 0.11 } else { 0.06 })
+        }
+    } else if t.light {
         if wp_hov { C::hex(0xfaf8f3) } else { C::hex(0xf5f2eb) }
     } else if wp_hov {
         t.surface_hi
@@ -218,6 +254,7 @@ fn tab_color_studio(ui: &mut Ui, st: &State, b: R) {
         crate::i18n::tr("акцент из картинки, с новыми обоями — заново")
     };
     let wp_lead = crate::i18n::tr("палитра из обоев");
+    yami_px::ui::probe_record(wp_lead, ph, wp_r.y);
     let wp_txt = format!("{}  ·  {}", wp_lead, ph);
     if s.wall_accent {
         ui.cv.icon("check", wp_r.x + 12, wp_r.cy() - 7, 2, if t.light { t.text_hi } else { t.red });
@@ -311,6 +348,7 @@ fn tab_color_studio(ui: &mut Ui, st: &State, b: R) {
     ry += 46;
 
     // Sub-section 2: theme (modern squared recessed tray; white active slab in Light, accent slab in Dark)
+    yami_px::ui::probe_record(crate::i18n::tr("тема"), "Dark / Light", ry);
     ui.text_in(PX, R::new(rx, ry, rw, 18), "тема", t.text_hi);
     ry += 24;
     let th_tray = R::new(rx, ry, rw, 36);
@@ -350,21 +388,34 @@ fn tab_color_studio(ui: &mut Ui, st: &State, b: R) {
     ry += 50;
 
     // Sub-section 3: lyrics color (two stacked modern squared tactile cards)
+    yami_px::ui::probe_record("Lyrics color", "Default pink / Accent sync", ry);
     ui.text_in(PX, R::new(rx, ry, rw, 18), "Lyrics color", t.text_hi);
     ry += 24;
     for (sel, title_s, sub_s, act) in [
         (!s.lyrics_accent, "Default pink", "Sakura pink (#FF94B8)", Act::SBool("lyrics_pink")),
         (s.lyrics_accent, "Accent sync", "Follow shell palette accent", Act::SBool("lyrics_accent")),
     ] {
+        yami_px::ui::probe_record(title_s, sub_s, ry);
         let lr = R::new(rx, ry, rw, 50);
         let hov = ui.hover(lr);
         let down = hov && ui.down;
         if sel {
-            let face = if t.light { C::hex(0xffffff) } else { t.surface_hi };
-            ui.cv.slab_3d(lr, 4, face, down);
-            ui.cv.icon("check", lr.x + 12, lr.y + 10, 2, if t.light { t.text_hi } else { t.red });
+            if is_glass {
+                let face = if t.light { C::hex(0xffffff).alpha(0.46) } else { t.surface_hi.lerp(C::hex(0xffffff), 0.10).alpha(0.28) };
+                ui.cv.glass_slab(lr, 4, face, t.red.alpha(0.75), down);
+            } else {
+                let face = if t.light { C::hex(0xffffff) } else { t.surface_hi };
+                ui.cv.slab_3d(lr, 4, face, down);
+            }
+            ui.cv.icon("check", lr.x + 12, lr.y + 10, 2, if t.light && !is_glass { t.text_hi } else { t.red });
         } else {
-            let face = if t.light {
+            let face = if is_glass {
+                if t.light {
+                    C::hex(0xffffff).alpha(if hov { 0.30 } else { 0.16 })
+                } else {
+                    C::hex(0x000000).alpha(if hov { 0.18 } else { 0.24 })
+                }
+            } else if t.light {
                 if hov { C::hex(0xfaf8f3) } else { C::hex(0xf4f1ea) }
             } else if hov {
                 t.surface_hi
@@ -640,6 +691,15 @@ pub(crate) fn tab_look(ui: &mut Ui, st: &State, b: R) {
     };
     opt_btn(ui, R::new(b.x + half + 20, y + 6, half, 28), "Settings surface", pm, Act::SCycle("settings_paper_mode"));
     y += 46;
+    if s.settings_modern {
+        let tm = match s.settings_tabs_mode.as_str() {
+            "left" => "Drop left",
+            "right" => "Drop right (push)",
+            _ => "Inline sub-tabs",
+        };
+        opt_btn(ui, R::new(b.x, y, b.w, 28), "Settings tabs", tm, Act::SCycle("settings_tabs_mode"));
+        y += 38;
+    }
     y = title(ui, b.x, y, b.w, "значки программ");
     y = crate::iconsets::draw_icons(ui, st, b, y);
     y = title(ui, b.x, y, b.w, "курсор");
