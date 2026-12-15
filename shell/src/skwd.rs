@@ -220,6 +220,10 @@ impl App {
         if hex != s.accent || light != s.light {
             s.accent = hex.clone();
             s.light = light;
+            if s.settings_paper_mode != "glass" {
+                s.settings_paper = true;
+                s.settings_paper_mode = if light { "eink" } else { "black" }.into();
+            }
             self.st.hex.set(&hex);
             self.settings_changed();
         }

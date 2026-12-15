@@ -24,6 +24,11 @@ impl App {
                     self.st.stab_anim = Some((std::time::Instant::now(), dir));
                 }
                 self.st.stab = id;
+                let gi = crate::settings::group_idx_of(id);
+                if gi < self.st.sgroup_last.len() {
+                    self.st.sgroup_last[gi] = Some(id);
+                }
+                self.st.sfind.clear();
                 self.st.field_focus = None;
                 self.keys_capture(None);
                 if *id == "screens" {
@@ -187,7 +192,8 @@ impl App {
                     "dock_launcher" => s.dock_launcher = !s.dock_launcher,
                     "dock_trash" => s.dock_trash = !s.dock_trash,
                     "trash_sfx" => s.trash_sfx = !s.trash_sfx,
-                    "lyrics_accent" | "lyrics_pink" => s.lyrics_accent = !s.lyrics_accent,
+                    "lyrics_pink" => s.lyrics_accent = false,
+                    "lyrics_accent" => s.lyrics_accent = true,
                     "float_pip" => s.float_pip = !s.float_pip,
                     "game_fullscreen" => s.game_fullscreen = !s.game_fullscreen,
                     "game_vrr" => s.game_vrr = !s.game_vrr,
@@ -423,6 +429,8 @@ impl App {
                 "hex_apply" => self.apply_hex(),
                 "theme_dark" | "theme_light" => {
                     s.light = *k == "theme_light";
+                    s.settings_paper = true;
+                    s.settings_paper_mode = if s.light { "eink" } else { "black" }.into();
                     self.settings_changed();
                 }
                 "lang" => {
@@ -555,7 +563,13 @@ impl App {
                 }
                 "reload" => self.ipc("reload"),
                 "settings_paper_mode" => {
-                    s.settings_paper_mode = if s.settings_paper_mode == "black" { "eink" } else { "black" }.into();
+                    s.settings_paper_mode = match s.settings_paper_mode.as_str() {
+                        "eink" => "black",
+                        "black" => "glass",
+                        _ => "eink",
+                    }
+                    .into();
+                    s.settings_paper = s.settings_paper_mode != "glass";
                     self.settings_changed();
                 }
                 "stab_prev" | "stab_next" => {
@@ -581,6 +595,30 @@ impl App {
                     self.st.sfind.clear();
                     self.st.stab_scroll = 0;
                     self.st.field_focus = None;
+                }
+                "paper_eink" => {
+                    s.settings_paper = true;
+                    s.settings_paper_mode = "eink".into();
+                    self.settings_changed();
+                }
+                "paper_black" => {
+                    s.settings_paper = true;
+                    s.settings_paper_mode = "black".into();
+                    self.settings_changed();
+                }
+                "paper_classic" => {
+                    s.settings_paper = false;
+                    s.settings_paper_mode = "glass".into();
+                    self.settings_changed();
+                }
+                "sgrp_0" | "sgrp_1" | "sgrp_2" | "sgrp_3" => {
+                    let gi = match *k {
+                        "sgrp_0" => 0,
+                        "sgrp_1" => 1,
+                        "sgrp_2" => 2,
+                        _ => 3,
+                    };
+                    self.settings_open_group(gi);
                 }
                 k if self.update_cycle(k) || self.agents_cycle(k) || self.login_cycle(k) => {}
                 "niri_connect" | "niri_disconnect" => {

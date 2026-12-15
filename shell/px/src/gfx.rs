@@ -122,6 +122,8 @@ pub struct Canvas<'a> {
     pub text_shade: Option<C>,
     /// углы, тени, значки (style.rs)
     pub style: Style,
+    /// tactile borderless 3D matte slab controls (Settings & Card Deck)
+    pub slab_buttons: bool,
 }
 
 /// проверка вёрстки для `shot --fit`: где лёг каждый текст (координаты буфера), под какой
@@ -270,7 +272,7 @@ fn hash(x: i32, y: i32) -> u32 {
 
 impl<'a> Canvas<'a> {
     pub fn new(buf: &'a mut [u32], w: i32, h: i32) -> Canvas<'a> {
-        Canvas { buf, w, h, ox: 0, oy: 0, clip: R::new(0, 0, w, h), clips: vec![], opacity: 1.0, blur: vec![], reach: 0, shade: C(SHADE.load(std::sync::atomic::Ordering::Relaxed)), text_shade: None, style: crate::style::current() }
+        Canvas { buf, w, h, ox: 0, oy: 0, clip: R::new(0, 0, w, h), clips: vec![], opacity: 1.0, blur: vec![], reach: 0, shade: C(SHADE.load(std::sync::atomic::Ordering::Relaxed)), text_shade: None, style: crate::style::current(), slab_buttons: false }
     }
 
     /// проявление панели: при k клетка видна, если её порог ниже k. Узор — из настроек
@@ -885,6 +887,219 @@ impl<'a> Canvas<'a> {
                 self.put(x + i, y + j, p);
             }
         }
+    }
+
+    /// public rounded rectangle fill (independent of global corner style)
+    pub fn rounded_fill(&mut self, r: R, rad: i32, c: C) {
+        let rad = rad.min(r.w / 2).min(r.h / 2).max(0);
+        self.rounded(r, rad, c);
+    }
+
+    /// public rounded rectangle outline
+    pub fn rounded_outline(&mut self, r: R, rad: i32, s: i32, c: C) {
+        let rad = rad.min(r.w / 2).min(r.h / 2).max(0);
+        if rad <= s {
+            self.outline(r, c, s);
+        } else {
+            self.round_ring(r, rad, s, c);
+        }
+    }
+
+    /// tactile 3D matte slab:
+    /// 1. 3-pass cheap soft directional cast shadow at (x - 2, y + 3)
+    /// 2. solid 2-3px extruded bottom/left wall darkened from the face's own color
+    /// 3. completely flat matte top face at (x, y) — zero border on colored/dark slabs;
+    ///    light ceramic slabs (#ffffff on light cards) get a subtle hairline so they never vanish
+    /// When pressed, shifts top face by (-1, +2) flush onto the extruded wall and shrinks shadow.
+    pub fn slab_3d(&mut self, r: R, rad: i32, face: C, pressed: bool) {
+        if r.empty() || face.a() == 0 {
+            return;
+        }
+        let rad = rad.min(r.w / 2).min(r.h / 2).max(0);
+        let light_face = crate::theme::lightness(face) > 0.78;
+        // Pass 1: short, soft directional cast shadow (3 stacked alpha passes, zero Gaussian blur)
+        if pressed {
+            self.rounded_fill(R::new(r.x - 2, r.y + 3, r.w, r.h), rad, C(if light_face { 0x18000000 } else { 0x1e000000 }));
+        } else if light_face {
+            self.rounded_fill(R::new(r.x - 4, r.y + 5, r.w + 4, r.h + 3), rad + 2, C(0x0b000000));
+            self.rounded_fill(R::new(r.x - 3, r.y + 4, r.w + 2, r.h + 2), rad + 1, C(0x18000000));
+            self.rounded_fill(R::new(r.x - 2, r.y + 3, r.w, r.h), rad, C(0x2a000000));
+        } else {
+            self.rounded_fill(R::new(r.x - 4, r.y + 4, r.w + 3, r.h + 3), rad + 2, C(0x0e000000));
+            self.rounded_fill(R::new(r.x - 3, r.y + 3, r.w + 2, r.h + 2), rad + 1, C(0x1e000000));
+            self.rounded_fill(R::new(r.x - 2, r.y + 3, r.w, r.h), rad, C(0x34000000));
+        }
+        // Pass 2: visible physical thickness (extruded side wall darkened from face color)
+        let wall = if light_face {
+            face.lerp(C::hex(0x948c7f), 0.40)
+        } else {
+            face.lerp(C::hex(0x000000), 0.42)
+        };
+        self.rounded_fill(R::new(r.x - 1, r.y + 2, r.w, r.h), rad, wall);
+        // Pass 3: sculpted matte top face with subtle top-edge light catch
+        let (dx, dy) = if pressed { (-1, 2) } else { (0, 0) };
+        let top_r = R::new(r.x + dx, r.y + dy, r.w, r.h);
+        self.rounded_fill(top_r, rad, face);
+        if light_face {
+            // Subtle warm-stone ceramic rim so white-on-white tiles/thumbs pop sharply
+            self.rounded_outline(top_r, rad, 1, C::hex(0xd9d3c8));
+        } else {
+            // Crisp matte rim on dark neutral slabs + gentle top-edge specular catch for real depth
+            if crate::theme::lightness(face) < 0.34 {
+                self.rounded_outline(top_r, rad, 1, face.lerp(C::hex(0xffffff), 0.11));
+            }
+            if top_r.w > rad * 2 + 4 {
+                self.fill(R::new(top_r.x + rad, top_r.y + 1, top_r.w - rad * 2, 1), face.lerp(C::hex(0xffffff), 0.16));
+            }
+        }
+    }
+
+    /// elevated tactile Bento card (molded warm alabaster ceramic / velvety tinted matte dark slab)
+    pub fn tactile_card(&mut self, r: R, rad: i32, face: C, border: C, light: bool) {
+        if r.empty() {
+            return;
+        }
+        let rad = rad.min(r.w / 2).min(r.h / 2).max(0);
+        if light {
+            self.rounded_fill(R::new(r.x - 1, r.y + 5, r.w + 2, r.h), rad + 2, C(0x09000000));
+            self.rounded_fill(R::new(r.x, r.y + 3, r.w, r.h), rad + 1, C(0x12000000));
+            self.rounded_fill(R::new(r.x, r.y + 2, r.w, r.h), rad, C(0x18000000));
+        } else {
+            self.rounded_fill(R::new(r.x - 2, r.y + 6, r.w + 4, r.h + 1), rad + 2, C(0x18000000));
+            self.rounded_fill(R::new(r.x - 1, r.y + 4, r.w + 2, r.h), rad + 1, C(0x2a000000));
+            self.rounded_fill(R::new(r.x, r.y + 2, r.w, r.h), rad, C(0x3a000000));
+        }
+        self.rounded_fill(r, rad, face);
+        if border.a() > 0 {
+            self.rounded_outline(r, rad, 1, border);
+        }
+        if r.w > rad * 2 + 4 {
+            let sheen = if light { C(0xc8ffffff) } else { C(0x1effffff) };
+            self.fill(R::new(r.x + rad, r.y + 1, r.w - rad * 2, 1), sheen);
+        }
+    }
+
+    /// soft recessed groove / tray (segmented switch housing, slider track, recessed input)
+    pub fn tactile_well(&mut self, r: R, rad: i32, fill: C, border: C, light: bool) {
+        if r.empty() {
+            return;
+        }
+        let rad = rad.min(r.w / 2).min(r.h / 2).max(0);
+        self.rounded_fill(r, rad, fill);
+        if r.w > rad * 2 + 2 && r.h > 4 {
+            self.fill(R::new(r.x + rad, r.y + 1, r.w - rad * 2, 1), C(if light { 0x20000000 } else { 0x38000000 }));
+            self.fill(R::new(r.x + rad, r.bottom() - 2, r.w - rad * 2, 1), C(if light { 0x78ffffff } else { 0x12ffffff }));
+        }
+        if border.a() > 0 {
+            self.rounded_outline(r, rad, 1, border);
+        }
+    }
+
+    /// modern squared tactile toggle switch (4px squared recessed track + 3px squared 3D ceramic block thumb)
+    pub fn pill_switch(&mut self, r: R, on: bool, accent: C, light: bool) {
+        if r.empty() {
+            return;
+        }
+        let track_rad = 4;
+        let knob_rad = 3;
+        let track_fill = if on {
+            accent
+        } else if light {
+            C::hex(0xe0dcd3)
+        } else {
+            C::hex(0x232630)
+        };
+        let track_bd = if on {
+            accent.lerp(C::hex(0x000000), 0.16)
+        } else if light {
+            C::hex(0xcac3b6)
+        } else {
+            C::hex(0x363b4a)
+        };
+        self.tactile_well(r, track_rad, track_fill, track_bd, light);
+        let pad = 3;
+        let kh = (r.h - pad * 2).max(8);
+        let kw = kh;
+        let kx = if on { r.right() - pad - kw } else { r.x + pad };
+        let ky = r.y + pad;
+        let knob = R::new(kx, ky, kw, kh);
+        let knob_face = if light { C::hex(0xffffff) } else { C::hex(0xf2efe8) };
+        self.rounded_fill(R::new(knob.x - 1, knob.y + 2, knob.w, knob.h), knob_rad, C(0x28000000));
+        self.rounded_fill(R::new(knob.x, knob.y + 1, knob.w, knob.h), knob_rad, knob_face.lerp(C::hex(0x8e877c), 0.34));
+        self.rounded_fill(knob, knob_rad, knob_face);
+        if light {
+            self.rounded_outline(knob, knob_rad, 1, C::hex(0xd4cdc1));
+        }
+    }
+
+    /// tactile 3D square accent swatch chip:
+    /// - Unselected: crisp square 3D tile (rad=4) with soft drop shadow, darker extruded bottom wall,
+    ///   subtle dark perimeter lip, and soft top inner highlight.
+    /// - Selected (`white_outline = true`): raised thick pure-white (#ffffff) 3D ceramic outer frame
+    ///   around the inlaid color square with soft cast shadow.
+    pub fn swatch_chip(&mut self, r: R, col: C, white_outline: bool, light: bool) {
+        if r.empty() {
+            return;
+        }
+        let rad = 4;
+        if white_outline {
+            let outer = R::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4);
+            let orad = 5;
+            // Soft cast shadow under the raised white frame
+            self.rounded_fill(R::new(outer.x - 1, outer.y + 4, outer.w + 2, outer.h), orad + 1, C(if light { 0x10000000 } else { 0x26000000 }));
+            self.rounded_fill(R::new(outer.x, outer.y + 2, outer.w, outer.h), orad, C(if light { 0x1d000000 } else { 0x3a000000 }));
+            // Extruded bottom thickness of the white ceramic bezel
+            let wall = if light { C::hex(0xd6d0c5) } else { C::hex(0xb0aca4) };
+            self.rounded_fill(R::new(outer.x, outer.y + 1, outer.w, outer.h), orad, wall);
+            // Bright pure-white outer frame
+            self.rounded_fill(outer, orad, C::hex(0xffffff));
+            if light {
+                self.rounded_outline(outer, orad, 1, C::hex(0xe2ddd4));
+            }
+            // Inlaid color square inside the 4px white border
+            let inner = outer.inset(4);
+            let irad = 3;
+            self.rounded_fill(inner, irad, col);
+            let rim = col.lerp(C::hex(0x000000), 0.24);
+            self.rounded_outline(inner, irad, 1, rim);
+            if inner.w > 8 {
+                self.fill(R::new(inner.x + 3, inner.y + 1, inner.w - 6, 1), col.lerp(C::hex(0xffffff), 0.22));
+            }
+            return;
+        }
+        // Regular sculpted 3D square swatch chip
+        self.rounded_fill(R::new(r.x - 1, r.y + 3, r.w + 2, r.h), rad + 1, C(if light { 0x0e000000 } else { 0x22000000 }));
+        self.rounded_fill(R::new(r.x, r.y + 2, r.w, r.h), rad, C(if light { 0x1c000000 } else { 0x36000000 }));
+        let wall = col.lerp(C::hex(0x000000), 0.34);
+        self.rounded_fill(R::new(r.x, r.y + 1, r.w, r.h), rad, wall);
+        self.rounded_fill(r, rad, col);
+        let light_col = crate::theme::lightness(col) > 0.78;
+        let edge = if light_col {
+            col.lerp(C::hex(0x8e877c), 0.32)
+        } else {
+            col.lerp(C::hex(0x000000), 0.22)
+        };
+        self.rounded_outline(r, rad, 1, edge);
+        if r.w > 8 {
+            self.fill(R::new(r.x + 3, r.y + 1, r.w - 6, 1), col.lerp(C::hex(0xffffff), if light_col { 0.35 } else { 0.18 }));
+        }
+    }
+
+    /// subtle recessed top-left inner shadow so a wallpaper cutout reads as physically inset
+    pub fn recessed_cutout_shadow(&mut self, inner: R) {
+        if inner.empty() {
+            return;
+        }
+        for (i, a) in [(0, 0x56000000u32), (1, 0x38000000), (2, 0x20000000), (3, 0x10000000), (4, 0x07000000)] {
+            if i < inner.h {
+                self.fill(R::new(inner.x, inner.y + i, inner.w, 1), C(a));
+            }
+            if i < inner.w && i < 4 {
+                self.fill(R::new(inner.x + i, inner.y, 1, inner.h), C(a));
+            }
+        }
+        self.fill(R::new(inner.x, inner.bottom() - 1, inner.w, 1), C(0x1cffffff));
+        self.fill(R::new(inner.right() - 1, inner.y, 1, inner.h), C(0x14ffffff));
     }
 
     /// непрозрачная картинка 1:1 — построчным копированием (замороженный экран)

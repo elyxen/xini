@@ -150,6 +150,7 @@ impl App {
         if self.st.modal == Some(Modal::Settings) {
             self.sets_free();
             self.welcome_park();
+            self.st.sfind.clear();
         }
         if self.st.modal == Some(Modal::Launcher) {
             self.st.launcher.thumbs_free();

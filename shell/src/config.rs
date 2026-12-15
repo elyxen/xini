@@ -576,8 +576,8 @@ impl Default for Settings {
             icon_tint: false,
             modern_icons: false,
             settings_modern: true,
-            settings_paper: false,
-            settings_paper_mode: "eink".into(),
+            settings_paper: true,
+            settings_paper_mode: "black".into(),
             settings_paper_accent: false,
             wallpaper: String::new(),
             wall_dir: String::new(),
@@ -746,6 +746,9 @@ impl Settings {
                 }
                 // виджета агента больше нет
                 s.widgets.retain(|w| w.kind != "agent");
+                if !s.settings_paper && s.settings_paper_mode == "eink" && !s.light {
+                    s.settings_paper_mode = "black".into();
+                }
                 s.sanitize();
                 s
             }
@@ -829,8 +832,8 @@ impl Settings {
         if !MEDIA_VIEWS.iter().any(|(k, _)| *k == self.media_view) {
             self.media_view = "cover".into();
         }
-        if !matches!(self.settings_paper_mode.as_str(), "eink" | "black") {
-            self.settings_paper_mode = "eink".into();
+        if !matches!(self.settings_paper_mode.as_str(), "eink" | "black" | "glass") {
+            self.settings_paper_mode = if self.light { "eink" } else { "black" }.into();
         }
         if self.launcher_layout == "grid" {
             self.launcher_layout = "float".into();

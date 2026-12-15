@@ -250,6 +250,8 @@ pub struct State {
     pub stab_h: std::cell::Cell<i32>,
     pub sfind: Field,
     pub stab_anim: Option<(Instant, i8)>,
+    /// last visited sub-tab id per Settings category group (0..4)
+    pub sgroup_last: [Option<&'static str>; 4],
     pub hex: Field,
     pub field_focus: Option<&'static str>,
     pub prof: crate::profile::Prof,
@@ -490,6 +492,7 @@ impl State {
             stab_h: Default::default(),
             sfind: Field::default(),
             stab_anim: None,
+            sgroup_last: [None; 4],
             hex: Field::default(),
             field_focus: None,
             prof: Default::default(),

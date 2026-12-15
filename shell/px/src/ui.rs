@@ -211,6 +211,67 @@ impl<'a, 'b, A: Action> Ui<'a, 'b, A> {
         let t = self.t;
         let hov = enabled && self.hover(r);
         let down = hov && self.down;
+        if self.cv.slab_buttons {
+            let h = if hov { 1.0 } else { 0.0 };
+            let solid = tone != Tone::Ghost || selected;
+            let mut base = match tone {
+                Tone::Primary => t.red,
+                Tone::Danger => t.blood,
+                Tone::Ghost => CLEAR,
+                Tone::Plain => if t.light { C::hex(0xffffff) } else { t.surface_hi },
+            };
+            if selected {
+                base = if tone == Tone::Ghost {
+                    if t.light { C::hex(0xffffff) } else { t.surface_hi }
+                } else {
+                    t.red
+                };
+            }
+            if !enabled && solid {
+                base = t.surface.lerp(t.bg, 0.35);
+            }
+            let fill = if !solid {
+                t.selection.alpha(0.55 * h)
+            } else if hov && !down {
+                let lift_to = if t.light { C::hex(0xffffff) } else { t.ember.lerp(C::hex(0xffffff), 0.55) };
+                base.lerp(lift_to, if t.light && crate::theme::lightness(base) > 0.90 { 0.0 } else { 0.10 })
+            } else {
+                base
+            };
+            let fg = if !enabled {
+                t.text_faint
+            } else if !solid {
+                t.text_dim.lerp(t.text_hi, h)
+            } else if crate::theme::lightness(fill) > 0.52 {
+                C::hex(0x1f1c18)
+            } else {
+                C::hex(0xf5f2eb)
+            };
+            let (dx, dy) = if solid && down { (-1, 2) } else { (0, 0) };
+            if solid {
+                self.cv.slab_3d(r, 4, fill, down);
+            } else if hov {
+                self.cv.rounded_fill(r, 4, fill);
+            }
+            let face = font::PX;
+            let tw = if text.is_empty() { 0 } else { self.w(face, text) };
+            let iw = if icon.is_empty() || (tw > 0 && tw + 21 + 8 > r.w) { 0 } else { 14 };
+            let gap = if tw > 0 && iw > 0 { 7 } else { 0 };
+            let total = tw + iw + gap;
+            let mut x = (r.x + (r.w - total) / 2).max(r.x + 4) + dx;
+            if iw > 0 {
+                self.cv.icon(icon, x, r.y + (r.h - 14) / 2 + dy, 2, fg);
+                x += iw + gap;
+            }
+            if tw > 0 {
+                let avail = r.right() - x - 4;
+                self.text_in(face, R::new(x, r.y + dy, avail.max(0), r.h), text, fg);
+            }
+            if enabled {
+                self.zone(r, act, Cur::Pointer);
+            }
+            return hov;
+        }
         let h = if hov { 1.0 } else { 0.0 };
         let mut base = match tone {
             Tone::Primary => t.red,
@@ -282,6 +343,24 @@ impl<'a, 'b, A: Action> Ui<'a, 'b, A> {
     pub fn toggle(&mut self, r: R, text: &str, hint: &str, on: bool, act: A) {
         let t = self.t;
         let hov = self.hover(r);
+        if self.cv.slab_buttons {
+            if hov {
+                self.cv.rounded_fill(r, 4, t.surface.alpha(0.55));
+            }
+            let sw_w = 40;
+            let sw_h = 22;
+            let sw = R::new(r.right() - sw_w - 4, r.y + (r.h - sw_h) / 2, sw_w, sw_h);
+            self.cv.pill_switch(sw, on, t.red, t.light);
+            let tx_w = (sw.x - r.x - 10).max(20);
+            if hint.is_empty() {
+                self.text_in(font::PX, R::new(r.x + 4, r.y, tx_w, r.h), text, if hov || on { t.text_hi } else { t.text });
+            } else {
+                self.text_in(font::PX, R::new(r.x + 4, r.y + 2, tx_w, 20), text, if hov || on { t.text_hi } else { t.text });
+                self.text_in(font::PX, R::new(r.x + 4, r.y + 21, tx_w, 16), hint, t.text_faint);
+            }
+            self.zone(r, act, Cur::Pointer);
+            return;
+        }
         let b = R::new(r.x, r.y + 4, 16, 16);
         self.cv.pxbox(b, &BoxStyle::new(t.code_bg, if hov { t.red } else { t.border }));
         if on {
@@ -298,6 +377,60 @@ impl<'a, 'b, A: Action> Ui<'a, 'b, A> {
     #[allow(clippy::too_many_arguments)]
     pub fn slider(&mut self, r: R, text: &str, v: f32, vtext: &str, segments: i32, act: A) {
         let t = self.t;
+        if self.cv.slab_buttons {
+            let v = v.clamp(0.0, 1.0);
+            self.text_in(font::PX, R::new(r.x, r.y, r.w - 80, 18), text, t.text_hi);
+            self.text_right(font::PX, R::new(r.x, r.y, r.w, 18), vtext, t.text_dim);
+            let tr = R::new(r.x, r.y + 23, r.w, 12);
+            let hit = R::new(r.x, r.y + 15, r.w, 28);
+            let hov = self.hover(hit);
+            let down = hov && self.down;
+
+            // Recessed groove channel with subtle vertical tick dividers (palette-tinted in dark/glass modes)
+            let well_bg = if t.light { C::hex(0xdfd9ce) } else { t.code_bg };
+            let well_bd = if t.light { C::hex(0xcbc4b7) } else { t.border };
+            self.cv.tactile_well(tr, 3, well_bg, well_bd, t.light);
+            let segs = segments.clamp(4, 16);
+            let tick_c = if t.light { C::hex(0xc1b9ab) } else { t.surface };
+            for i in 1..segs {
+                let tx = tr.x + (tr.w * i) / segs;
+                self.cv.fill(R::new(tx, tr.y + 3, 1, tr.h - 6), tick_c);
+            }
+
+            // Unified 22x24 sculpted vertical tactile adjuster across Alabaster White, Matte Black, and Classic Glass
+            let thumb_w = 22;
+            let thumb_h = 24;
+            let travel = (tr.w - thumb_w).max(1);
+            let kx = tr.x + ((travel as f32) * v).round() as i32;
+            let fill_w = (kx + thumb_w / 2 - tr.x - 4).max(0);
+            if fill_w > 3 {
+                let rail_c = if t.light {
+                    C::hex(0x59524a).lerp(t.red, 0.16)
+                } else {
+                    t.red.lerp(t.ember, 0.22)
+                };
+                self.cv.rounded_fill(R::new(tr.x + 4, tr.y + 4, fill_w, 4), 2, rail_c);
+            }
+            let thumb_r = R::new(kx, tr.cy() - thumb_h / 2, thumb_w, thumb_h);
+            let (dx, dy) = if down { (-1, 2) } else { (0, 0) };
+            if t.light {
+                let thumb_face = if hov { C::hex(0xffffff) } else { C::hex(0xfcfbf9) };
+                self.cv.slab_3d(thumb_r, 4, thumb_face, down);
+                if hov {
+                    self.cv.fill(R::new(thumb_r.x + thumb_r.w / 2 - 1 + dx, thumb_r.y + 7 + dy, 2, thumb_r.h - 14), C::hex(0xd4cdc1));
+                }
+            } else {
+                let thumb_face = t.surface_hi.lerp(C::hex(0xffffff), if hov { 0.18 } else { 0.10 });
+                self.cv.slab_3d(thumb_r, 4, thumb_face, down);
+                let top_r = R::new(thumb_r.x + dx, thumb_r.y + dy, thumb_r.w, thumb_r.h);
+                let rim = t.border.lerp(C::hex(0xffffff), if hov { 0.28 } else { 0.14 });
+                self.cv.rounded_outline(top_r, 4, 1, rim);
+                let grip_c = if hov { t.ember } else { t.red.lerp(t.text_dim, 0.35) };
+                self.cv.fill(R::new(top_r.x + top_r.w / 2 - 1, top_r.y + 7, 2, top_r.h - 14), grip_c);
+            }
+            self.zone(hit, act, Cur::Pointer);
+            return;
+        }
         self.text_in(font::PX, R::new(r.x, r.y, r.w - 80, 20), text, t.text);
         self.text_right(font::PX, R::new(r.x, r.y, r.w, 20), vtext, t.red);
         let g = R::new(r.x, r.y + 24, r.w, 12);
@@ -309,7 +442,13 @@ impl<'a, 'b, A: Action> Ui<'a, 'b, A> {
     /// поле ввода: тёмное, рамка, при фокусе — акцент, курсор-уголь
     pub fn field(&mut self, r: R, f: &Field, placeholder: &str, focused: bool, masked: bool, act: A) {
         let t = self.t;
-        self.cv.pxbox(r, &BoxStyle::new(t.code_bg, if focused { t.red } else { t.border }));
+        if self.cv.slab_buttons {
+            let fill = if t.light { C::hex(0xffffff) } else { t.code_bg };
+            let bd = if focused { t.red } else { t.border };
+            self.cv.tactile_well(r, 4, fill, bd, t.light);
+        } else {
+            self.cv.pxbox(r, &BoxStyle::new(t.code_bg, if focused { t.red } else { t.border }));
+        }
         let inner = R::new(r.x + 10, r.y, r.w - 20, r.h);
         let face = font::PX;
         let shown: String = if masked { "■".repeat(f.text.chars().count()) } else { f.text.clone() };

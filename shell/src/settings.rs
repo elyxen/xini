@@ -14,15 +14,13 @@ use crate::settabs::{tab_about, tab_color, tab_dock, tab_look, tab_notif, tab_sh
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
 
 pub const SIZE: (i32, i32) = (800, 600);
-pub const MODERN_SIZE: (i32, i32) = (1312, 1010);
+pub const MODERN_SIZE: (i32, i32) = (1360, 1010);
 const SIDE_W: i32 = 168;
 const ROW_H: i32 = 26;
 const HEAD_H: i32 = 22;
-const MODERN_HEAD_H: i32 = 38;
-const BOOK_SPINE_W: i32 = 10;
-const BOOK_FOOT_H: i32 = 34;
-const BOOK_HERO_H: i32 = 46;
-const BOOK_STATUS_H: i32 = 96;
+const RAIL_W: i32 = 48;
+const MODERN_HEAD_H: i32 = 46;
+const SUBTAB_BAR_H: i32 = 46;
 
 pub fn size_for(set: &crate::config::Settings) -> (i32, i32) {
     if set.settings_modern {
@@ -32,8 +30,7 @@ pub fn size_for(set: &crate::config::Settings) -> (i32, i32) {
     }
 }
 
-/// Screen-aware centered open-book size (68% width x 93% height):
-/// leaves the left/right desktop widgets clear while giving tall two-column book space.
+/// Screen-aware centered Settings window (68% x 93%) plus 48px exterior left-edge binder tab gutter.
 pub fn size_for_output(set: &crate::config::Settings, ow: i32, oh: i32) -> (i32, i32) {
     if !set.settings_modern {
         return SIZE;
@@ -41,9 +38,9 @@ pub fn size_for_output(set: &crate::config::Settings, ow: i32, oh: i32) -> (i32,
     if ow <= 0 || oh <= 0 {
         return MODERN_SIZE;
     }
-    let frame_w = (ow * 68 / 100).clamp(860, 1520).min((ow - 64).max(800));
+    let frame_w = (ow * 68 / 100).clamp(860, 1520).min((ow - 64 - RAIL_W).max(800));
     let frame_h = (oh * 93 / 100).clamp(680, 1240).min((oh - 36).max(600));
-    (frame_w + 6, frame_h + 6)
+    (frame_w + RAIL_W + 6, frame_h + 6)
 }
 /// шаг колеса, пикселей
 const WHEEL: i32 = 48;
@@ -125,16 +122,114 @@ fn group_of(id: &str) -> &'static str {
         .unwrap_or("")
 }
 
-fn book_left_w(fr_w: i32) -> i32 {
-    (fr_w * 27 / 100).clamp(248, 316)
+pub fn group_idx_of(id: &str) -> usize {
+    GROUPS
+        .iter()
+        .position(|(_, ts)| ts.iter().any(|t| t.id == id))
+        .unwrap_or(0)
 }
 
-fn book_index_rect(w: i32, h: i32) -> R {
-    let fr = R::new(0, 0, w - 6, h - 6);
-    let lw = book_left_w(fr.w);
-    let top = 1 + MODERN_HEAD_H + 54;
-    let bot = fr.bottom() - BOOK_STATUS_H - 12;
-    R::new(fr.x + 1, top, lw - 2, (bot - top).max(120))
+fn group_icon(gi: usize) -> &'static str {
+    match gi {
+        0 => "drop",
+        1 => "grid",
+        2 => "keys",
+        _ => "gear",
+    }
+}
+
+fn group_cycle_act(gi: usize) -> &'static str {
+    match gi {
+        0 => "sgrp_0",
+        1 => "sgrp_1",
+        2 => "sgrp_2",
+        _ => "sgrp_3",
+    }
+}
+
+fn group_tabs(st: &State, gi: usize) -> Vec<&'static Tab> {
+    GROUPS
+        .get(gi)
+        .map(|(_, ts)| ts.iter().filter(|tb| st.mods_here.shows(tb.id)).collect())
+        .unwrap_or_default()
+}
+
+/// Tactile Studio theme scoped to modern Settings:
+/// - "eink": Warm Alabaster White Ceramic Studio (auto-selected with Light theme)
+/// - "black": Velvety Palette-Infused Matte Dark Studio (auto-selected with Dark theme)
+/// - "glass": Pass-through to classic translucent shell theme
+fn studio_theme(st: &State, base: crate::theme::Theme) -> crate::theme::Theme {
+    use crate::gfx::C;
+    if st.set.settings_paper_mode == "glass" {
+        return base;
+    }
+    let live_acc = if st.set.wall_skwd && st.set.wall_skwd_colors {
+        st.skwd.colors.map(|(a, _)| C(0xff000000 | a)).unwrap_or(base.red)
+    } else {
+        base.red
+    };
+    if st.set.settings_paper_mode == "black" {
+        let acc = live_acc;
+        let on = if crate::theme::lightness(acc) > 0.54 { C::hex(0x161412) } else { C::hex(0xf7f5f0) };
+        let tint_k = (0.55 + st.set.tint.clamp(0.0, 2.0) * 0.35).clamp(0.45, 1.25);
+        let code_bg = C::hex(0x0f0f13).lerp(acc, (0.045 * tint_k).min(0.14));
+        let bg = C::hex(0x15151a).lerp(acc, (0.068 * tint_k).min(0.18));
+        let panel = C::hex(0x1f1f27).lerp(acc, (0.100 * tint_k).min(0.24));
+        let surface = C::hex(0x282832).lerp(acc, (0.125 * tint_k).min(0.28));
+        let surface_hi = C::hex(0x343442).lerp(acc, (0.155 * tint_k).min(0.32));
+        let border = C::hex(0x454556).lerp(acc, (0.220 * tint_k).min(0.38));
+        crate::theme::Theme {
+            bg,
+            panel,
+            surface,
+            surface_hi,
+            code_bg,
+            border,
+            dim: C::hex(0x8a8796).lerp(acc, 0.15),
+            red: acc,
+            blood: acc.lerp(bg, 0.28),
+            glow: acc.lerp(C::hex(0xffffff), 0.20),
+            ember: acc.lerp(C::hex(0xffffff), 0.26),
+            selection: panel.lerp(acc, 0.25),
+            text: C::hex(0xf0ede8),
+            text_dim: C::hex(0xb4b0bc).lerp(acc, 0.08),
+            text_faint: C::hex(0x7e7b88).lerp(acc, 0.08),
+            on_accent: on,
+            text_hi: C::hex(0xfcfaf6),
+            shade: C(0xc8000000),
+            ok: C::hex(0x52c47c),
+            warn: C::hex(0xe5a94c),
+            glass: 0.99,
+            light: false,
+        }
+    } else {
+        let acc = live_acc;
+        let on = if crate::theme::lightness(acc) > 0.54 { C::hex(0x1f1c18) } else { C::hex(0xfaf8f4) };
+        crate::theme::Theme {
+            bg: C::hex(0xf0eee8),
+            panel: C::hex(0xf4f2ec),
+            surface: C::hex(0xeae6de),
+            surface_hi: C::hex(0xe0dbd0),
+            code_bg: C::hex(0xfcfbf8),
+            border: C::hex(0xded9cf),
+            dim: C::hex(0x888175),
+            red: acc,
+            blood: acc.lerp(C::hex(0x26211c), 0.22),
+            glow: acc.lerp(C::hex(0xffffff), 0.18),
+            ember: acc.lerp(C::hex(0x26211c), 0.14),
+            selection: C::hex(0xebe6dc).lerp(acc, 0.18),
+            text: C::hex(0x34302a),
+            text_dim: C::hex(0x6e685e),
+            text_faint: C::hex(0x9a9387),
+            on_accent: on,
+            text_hi: C::hex(0x1d1a16),
+            shade: C(0x3a000000),
+            ok: C::hex(0x2d7a47),
+            warn: C::hex(0xb36414),
+            glass: 0.99,
+            light: true,
+        }
+    }
 }
 
 fn tab_matches(tb: &Tab, q: &str) -> bool {
@@ -149,6 +244,7 @@ fn tab_matches(tb: &Tab, q: &str) -> bool {
 
 /// High-contrast Paper & Ink reading theme scoped strictly to the Settings window.
 /// Supports Crisp E-Ink ("eink") and Black Paper Ink ("black"), with optional skwd-wall / palette accent sync.
+#[allow(dead_code)]
 fn paper_theme(st: &State, base: crate::theme::Theme) -> crate::theme::Theme {
     use crate::gfx::C;
     let luma = |c: C| -> f32 {
@@ -272,15 +368,12 @@ fn paper_theme(st: &State, base: crate::theme::Theme) -> crate::theme::Theme {
 
 /// где рисовать содержимое (видимая часть) — общее для рисования и колеса
 fn body_rect(w: i32, h: i32, sw: i32, modern: bool) -> R {
-    let fr = R::new(0, 0, w - 6, h - 6);
     if modern {
-        let lw = book_left_w(fr.w);
-        let rx = fr.x + 1 + lw + BOOK_SPINE_W;
-        let rw = fr.right() - rx - 1;
-        let top = 1 + MODERN_HEAD_H + BOOK_HERO_H + 8;
-        let bot = fr.bottom() - BOOK_FOOT_H - 10;
-        R::new(rx + 22, top, (rw - 48).max(200), (bot - top).max(160))
+        let fr = R::new(RAIL_W, 0, (w - RAIL_W - 6).max(320), (h - 6).max(320));
+        let top = fr.y + MODERN_HEAD_H + SUBTAB_BAR_H + 14;
+        R::new(fr.x + 24, top, (fr.w - 52).max(200), (fr.bottom() - top - 16).max(160))
     } else {
+        let fr = R::new(0, 0, w - 6, h - 6);
         R::new(1 + sw + 20, 48, fr.right() - sw - 1 - 48, fr.h - 64)
     }
 }
@@ -377,180 +470,223 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
 fn draw_modern(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let saved_t = ui.t;
     let saved_shade = ui.cv.shade;
-    if st.set.settings_paper {
-        let pt = paper_theme(st, saved_t);
-        ui.t = pt;
-        ui.cv.shade = pt.shade;
-    }
+    let saved_slab = ui.cv.slab_buttons;
+    let is_glass = st.set.settings_paper_mode == "glass";
+    let pt = studio_theme(st, saved_t);
+    ui.t = pt;
+    ui.cv.shade = pt.shade;
+    ui.cv.slab_buttons = true;
     let t = ui.t;
-    let fr = R::new(0, 0, w - 6, h - 6);
-    ui.frame(fr, false);
+    let s = &st.set;
 
-    // ── Top Book Header (38px, draggable) ───────────────────────────────────
-    let head = R::new(1, 1, fr.w - 2, MODERN_HEAD_H);
-    if !st.set.settings_paper {
-        ui.cv.blur_rect(head, 0);
+    // Transparent left outer gutter — clicking empty gutter space closes Settings
+    ui.zone(R::new(0, 0, RAIL_W, h), Act::CloseModal, Cur::Default);
+
+    // Main Settings window frame offset right by RAIL_W so binder buttons protrude cleanly outside
+    let fr = R::new(RAIL_W, 0, (w - RAIL_W - 6).max(320), (h - 6).max(320));
+    if is_glass {
+        ui.frame(fr, false);
+    } else {
+        ui.cv.rounded_fill(R::new(fr.x + 2, fr.y + 5, fr.w, fr.h), 6, crate::gfx::C(if t.light { 0x18000000 } else { 0x42000000 }));
+        ui.cv.rounded_fill(R::new(fr.x + 1, fr.y + 3, fr.w, fr.h), 6, crate::gfx::C(if t.light { 0x12000000 } else { 0x30000000 }));
+        ui.cv.rounded_fill(fr, 6, t.bg);
+        ui.cv.rounded_outline(fr, 6, 1, t.border);
+        ui.zone(fr, Act::Block, Cur::Default);
     }
-    ui.cv.fill(head, if st.set.settings_paper { t.panel } else { t.glass_panel() });
-    ui.cv.fill(R::new(head.x, head.bottom() - 1, head.w, 1), t.border);
+
+    // ── Exterior Protruding Left-Edge Binder Buttons (01..04, Direct 1-Click) ─
+    let active_gi = group_idx_of(st.stab);
+    let tab_h = 84;
+    let tab_gap = 8;
+    let tab_y0 = fr.y + 38;
+    for gi in 0..GROUPS.len() {
+        let ty = tab_y0 + gi as i32 * (tab_h + tab_gap);
+        let is_cur = active_gi == gi;
+        let hit = R::new(0, ty, RAIL_W + 2, tab_h);
+        let hov = ui.hover(hit);
+        let x_left = if is_cur { 4 } else if hov { 6 } else { 8 };
+        let tw = (fr.x - x_left) + 6;
+        let tr = R::new(x_left, ty, tw, tab_h);
+        let fill = if is_cur {
+            if t.light { crate::gfx::C::hex(0xfcfbf8) } else { t.surface_hi }
+        } else if hov {
+            t.panel
+        } else if t.light {
+            crate::gfx::C::hex(0xeae6de)
+        } else {
+            t.bg.lerp(t.panel, 0.65)
+        };
+        let bd = if is_cur { t.red } else if hov { t.border } else { t.border.alpha(0.8) };
+        ui.cv.rounded_fill(R::new(tr.x - 1, tr.y + 3, tr.w - 4, tr.h), 4, crate::gfx::C(if t.light { 0x1a000000 } else { 0x38000000 }));
+        ui.cv.rounded_fill(tr, 4, fill);
+        ui.cv.rounded_outline(tr, 4, 1, bd);
+        ui.cv.fill(R::new(fr.x, tr.y + 1, 6, tr.h - 2), t.bg);
+        if is_cur {
+            ui.cv.fill(R::new(fr.x - 1, tr.y + 1, 3, tr.h - 2), fill);
+            ui.cv.rounded_fill(R::new(tr.x + 2, tr.y + 12, 3, tr.h - 24), 1, t.red);
+        }
+        let ic_col = if is_cur { t.red } else if hov { t.text_hi } else { t.text_dim };
+        ui.cv.icon(group_icon(gi), tr.x + (fr.x - tr.x - 14) / 2 + 1, tr.y + 22, 2, ic_col);
+        let num = format!("{:02}", gi + 1);
+        ui.cv.text_center(ui.f, PX, R::new(tr.x + 2, tr.y + 46, fr.x - tr.x - 2, 18), &num, if is_cur { t.text_hi } else { t.text_faint });
+        ui.zone(hit, Act::SCycle(group_cycle_act(gi)), Cur::Pointer);
+    }
+
+    // ── Studio Header (46px, draggable) ─────────────────────────────────────
+    let head = R::new(fr.x + 1, fr.y + 1, fr.w - 2, MODERN_HEAD_H);
+    if is_glass {
+        ui.cv.blur_rect(head, 0);
+        ui.cv.fill(head, t.glass_panel());
+    } else {
+        ui.cv.rounded_fill(R::new(head.x, head.y, head.w, head.h + 10), 5, t.panel);
+        ui.cv.fill(R::new(head.x, head.bottom(), head.w, 12), t.bg);
+    }
+    ui.cv.fill(R::new(head.x + 12, head.bottom() - 1, head.w - 24, 1), t.border.alpha(0.75));
     ui.zone(head, Act::MDrag, Cur::Default);
 
-    let badge = R::new(head.x + 12, head.y + 7, 24, 24);
-    ui.cv.pxbox(badge, &BoxStyle::new(t.surface_hi, t.red));
-    ui.cv.icon_in("gear", badge, 2, t.ember);
-    let title_x = badge.right() + 10;
-    let tw = ui.text_in(PX, R::new(title_x, head.y, 160, head.h - 1), "настройки", t.text_hi);
+    let tb = find(st.stab).unwrap_or(&GROUPS[0].1[0]);
+    let grp_name = group_of(tb.id);
+    ui.cv.icon(group_icon(active_gi), head.x + 20, head.cy() - 7, 2, t.text_dim);
+    let gw = ui.text_in(PX, R::new(head.x + 40, head.y, 170, head.h - 1), grp_name, t.text_dim);
+    let sep_x = head.x + 40 + gw + 8;
+    ui.cv.icon("right", sep_x, head.cy() - 7, 2, t.text_faint);
+    ui.cv.icon(tb.icon, sep_x + 20, head.cy() - 7, 2, t.red);
+    let tw = ui.text_in(PX, R::new(sep_x + 40, head.y, 190, head.h - 1), tb.name, t.text_hi);
     let sub = crate::tf!("yami {} · {:.0} МБ", "yami {} · {:.0} MB", "yami {} · {:.0} MB", env!("CARGO_PKG_VERSION"), st.rss);
-    ui.text_in(PX, R::new(title_x + tw + 12, head.y, 180, head.h - 1), &sub, t.text_faint);
-    ui.button(R::new(head.right() - 32, head.y + 7, 24, 24), "", "close", Tone::Danger, false, true, Act::CloseModal);
+    ui.cv.text_in(ui.f, PX, R::new(sep_x + 52 + tw, head.y, 175, head.h - 1), &sub, t.text_faint);
 
-    // ── Open-Book Geometry: Left Page | Center Spine | Right Page ───────────
-    let lw = book_left_w(fr.w);
-    let left_page = R::new(fr.x + 1, head.bottom(), lw, fr.bottom() - head.bottom() - 1);
-    let spine = R::new(left_page.right(), head.bottom(), BOOK_SPINE_W, left_page.h);
-    let right_page = R::new(spine.right(), head.bottom(), fr.right() - spine.right() - 1, left_page.h);
+    // Right: inline Search (Ctrl+F / '/') + clean tactile Close button
+    let close_r = R::new(head.right() - 38, head.y + 10, 26, 26);
+    ui.button(close_r, "", "close", Tone::Plain, false, true, Act::CloseModal);
 
-    // Left page background (slightly warmer/deeper page tone)
-    ui.cv.fill(left_page, if st.set.settings_paper { t.panel.alpha(0.95) } else { t.panel.alpha(0.52) });
-    // Center book spine crease (subtle shaded gutter)
-    ui.cv.fill(spine, if st.set.settings_paper { t.surface.alpha(0.9) } else { t.bg.alpha(0.35) });
-    ui.cv.fill(R::new(spine.x, spine.y, 1, spine.h), t.border.alpha(0.85));
-    ui.cv.fill(R::new(spine.x + spine.w / 2, spine.y, 1, spine.h), t.border.alpha(0.55));
-    ui.cv.fill(R::new(spine.right() - 1, spine.y, 1, spine.h), t.border.alpha(0.85));
-    // Right page background (clean main reading page)
-    ui.cv.fill(right_page, if st.set.settings_paper { t.bg } else { t.bg.alpha(0.18) });
-
-    // ── LEFT PAGE: Live In-Window Search + Grouped Index + Live Status ──────
-    let s_pad = 12;
-    let has_q = !st.sfind.text.trim().is_empty();
-    let clear_w = if has_q { 26 } else { 0 };
-    let sf_r = R::new(left_page.x + s_pad, left_page.y + 12, left_page.w - s_pad * 2 - clear_w - if has_q { 4 } else { 0 }, 30);
+    let q_trim = st.sfind.text.trim();
+    let has_q = !q_trim.is_empty();
+    let clear_w = if has_q { 24 } else { 0 };
+    let search_w = (fr.w * 22 / 100).clamp(190, 260);
+    let sf_x = close_r.x - 10 - clear_w - if has_q { 4 } else { 0 } - search_w;
+    let sf_r = R::new(sf_x, head.y + 9, search_w, 28);
     let sf_foc = st.field_focus == Some("sfind");
-    ui.field(sf_r, &st.sfind, "Search settings…", sf_foc, false, Act::SField("sfind"));
+    ui.field(sf_r, &st.sfind, "Search… (Ctrl+F)", sf_foc, false, Act::SField("sfind"));
     if has_q {
-        ui.button(R::new(sf_r.right() + 4, sf_r.y + 2, 24, 26), "", "close", Tone::Ghost, false, true, Act::SCycle("sfind_clear"));
+        ui.button(R::new(sf_r.right() + 4, sf_r.y + 2, 22, 24), "", "close", Tone::Ghost, false, true, Act::SCycle("sfind_clear"));
     }
 
-    let idx_r = book_index_rect(w, h);
-    ui.zone(idx_r, Act::SSideScroll, Cur::Default);
-    ui.cv.push_clip(idx_r);
-    let q = st.sfind.text.trim().to_lowercase();
-    let mut y = idx_r.y + 4 - st.stab_scroll;
-    let mut any_hit = false;
-    for (gname, tabs_in_g) in GROUPS {
-        let matched: Vec<&Tab> = tabs_in_g
-            .iter()
-            .filter(|tb| st.mods_here.shows(tb.id) && tab_matches(tb, &q))
-            .collect();
-        if matched.is_empty() {
-            continue;
-        }
-        any_hit = true;
-        ui.cv.fill(R::new(idx_r.x + 12, y + 6, 3, 10), t.red.alpha(0.85));
-        ui.text_in(PX, R::new(idx_r.x + 21, y, idx_r.w - 30, 22), gname, t.text_faint);
-        y += 23;
-        for tb in matched {
-            let r = R::new(idx_r.x + 10, y, idx_r.w - 22, 28);
-            let active = st.stab == tb.id;
-            let hov = ui.hover(r);
-            if active {
-                ui.cv.pxbox(r, &BoxStyle::new(t.selection, t.red));
-                ui.cv.fill(R::new(r.x, r.y + 4, 3, r.h - 8), t.ember);
-            } else if hov {
-                ui.cv.pxbox(r, &BoxStyle::new(t.surface_hi.alpha(0.75), t.border));
-            }
-            let ic = if active { t.ember } else if hov { t.red } else { t.text_dim };
-            let tc = if active || hov { t.text_hi } else { t.text };
-            ui.cv.icon(tb.icon, r.x + 10, r.cy() - 7, 2, ic);
-            ui.text_in(PX, R::new(r.x + 30, r.y, r.w - 36, r.h), tb.name, tc);
-            ui.zone(r, Act::STab(tb.id), Cur::Pointer);
-            y += 30;
-        }
-        y += 7;
+    // ── Inline Recessed Sub-Tab Tray (Inside Settings, Zero Popups) ─────────
+    let sheet = R::new(fr.x + 1, head.bottom(), fr.w - 2, fr.bottom() - head.bottom() - 1);
+    if is_glass {
+        ui.cv.fill(sheet, t.bg.alpha(0.16));
     }
-    if !any_hit {
-        ui.text_center(PX, R::new(idx_r.x + 10, idx_r.y + 24, idx_r.w - 20, 22), "no matching settings", t.text_faint);
-    }
-    let idx_full = y + st.stab_scroll - idx_r.y + 4;
-    st.stab_h.set(idx_full);
-    ui.cv.pop_clip();
-    scrollbar(ui, R::new(idx_r.right() - 6, idx_r.y + 4, 4, idx_r.h - 8), idx_r.h, idx_full, st.stab_scroll);
-
-    // Pinned Live Rice Status Card at bottom of Left Page
-    let st_card = R::new(left_page.x + 10, left_page.bottom() - BOOK_STATUS_H - 6, left_page.w - 20, BOOK_STATUS_H);
-    ui.cv.pxbox(st_card, &BoxStyle::new(t.surface.alpha(0.75), t.border));
-    let mut sy = st_card.y + 8;
-    let sx = st_card.x + 10;
-    let sw_in = st_card.w - 20;
-    let icons_val = if st.set.modern_icons { "Modern" } else { "Pixel" };
-    let sfx_val = if st.set.trash_sfx { "On" } else { "Off" };
-    let lyr_val = if st.set.lyrics_accent { "Accent" } else { "Pink" };
-    let paper_val = if st.set.settings_paper {
-        match (st.set.settings_paper_mode.as_str(), st.set.settings_paper_accent) {
-            ("black", true) => "Black+Sync",
-            ("black", false) => "Black Ink",
-            (_, true) => "E-Ink+Sync",
-            (_, false) => "E-Ink",
-        }
+    let body = body_rect(w, h, 0, true);
+    let sub_tabs: Vec<&Tab> = if has_q {
+        let ql = q_trim.to_lowercase();
+        tabs().filter(|item| st.mods_here.shows(item.id) && tab_matches(item, &ql)).collect()
     } else {
-        "Theme"
+        group_tabs(st, active_gi)
     };
-    for (lbl, val, hi) in [
-        ("UI icons", icons_val, st.set.modern_icons),
-        ("Trash SFX", sfx_val, st.set.trash_sfx),
-        ("Lyrics", lyr_val, st.set.lyrics_accent),
-        ("Book page", paper_val, st.set.settings_paper),
-    ] {
-        ui.cv.text_in(ui.f, PX, R::new(sx, sy, sw_in / 2, 18), lbl, t.text_faint);
-        ui.cv.text_right(ui.f, PX, R::new(sx, sy, sw_in, 18), val, if hi { t.ember } else { t.text_dim });
-        sy += 20;
+    let well_bg = if is_glass {
+        t.code_bg.alpha((t.glass + 0.08).min(0.95))
+    } else if t.light {
+        crate::gfx::C::hex(0xebe7df)
+    } else {
+        t.code_bg
+    };
+    let well_bd = if is_glass {
+        t.border
+    } else if t.light {
+        crate::gfx::C::hex(0xdad4c9)
+    } else {
+        t.border
+    };
+    let tray_y = head.bottom() + 10;
+    let tray_h = 34;
+
+    if sub_tabs.is_empty() {
+        let empty_r = R::new(body.x, tray_y, body.w, tray_h);
+        ui.cv.tactile_well(empty_r, 4, well_bg, well_bd, t.light);
+        ui.cv.text_center(ui.f, PX, empty_r, "No matching settings", t.text_faint);
+    } else {
+        let gap = 4;
+        let pad_x = 4;
+        let raw_ws: Vec<i32> = sub_tabs.iter().map(|item| (ui.w(PX, item.name) + 36).clamp(72, 180)).collect();
+        let raw_sum: i32 = raw_ws.iter().sum::<i32>() + gap * (sub_tabs.len().saturating_sub(1) as i32) + pad_x * 2;
+        let tray_w = raw_sum.min(body.w);
+        let tray = R::new(body.x, tray_y, tray_w, tray_h);
+        ui.cv.tactile_well(tray, 4, well_bg, well_bd, t.light);
+
+        let avail = (tray.w - pad_x * 2 - gap * (sub_tabs.len().saturating_sub(1) as i32)).max(40);
+        let raw_inner: i32 = raw_ws.iter().sum::<i32>().max(1);
+        let mut px = tray.x + pad_x;
+        for (i, (item, rw)) in sub_tabs.iter().zip(raw_ws.iter()).enumerate() {
+            let pw = if raw_sum <= body.w {
+                *rw
+            } else if i + 1 == sub_tabs.len() {
+                (tray.right() - pad_x - px).max(36)
+            } else {
+                ((*rw as i64 * avail as i64) / raw_inner as i64).max(36) as i32
+            };
+            let sr = R::new(px, tray.y + 3, pw, tray.h - 6);
+            let sel = st.stab == item.id;
+            let hov = ui.hover(sr);
+            let down = hov && ui.down;
+            if sel {
+                let sbg = if t.light { crate::gfx::C::hex(0xffffff) } else { t.surface_hi };
+                ui.cv.slab_3d(sr, 4, sbg, down);
+            } else if hov {
+                ui.cv.rounded_fill(sr, 4, t.panel.alpha(0.65));
+            }
+            let fg = if sel || hov { t.text_hi } else { t.text_dim };
+            let (dx, dy) = if sel && down { (-1, 2) } else { (0, 0) };
+            let tw_i = ui.w(PX, item.name);
+            let show_icon = tw_i + 26 <= sr.w;
+            if show_icon {
+                let total = 14 + 6 + tw_i;
+                let ix = sr.x + (sr.w - total) / 2 + dx;
+                ui.cv.icon(item.icon, ix, sr.cy() - 7 + dy, 2, if sel { t.red } else { fg });
+                ui.text_in(PX, R::new(ix + 20, sr.y + dy, (sr.right() - (ix + 20) - 4).max(0), sr.h), item.name, fg);
+            } else {
+                ui.text_center(PX, R::new(sr.x + 4 + dx, sr.y + dy, (sr.w - 8).max(0), sr.h), item.name, fg);
+            }
+            ui.zone(sr, Act::STab(item.id), Cur::Pointer);
+            px += pw + gap;
+        }
+
+        // Right-aligned subtle category/search indicator when there is open space beside the tray
+        let rem_x = tray.right() + 14;
+        let rem_w = body.right() - rem_x;
+        if rem_w >= 86 {
+            let badge_txt = if has_q {
+                format!("{} matches", sub_tabs.len())
+            } else {
+                let idx_in_g = sub_tabs.iter().position(|item| item.id == st.stab).map(|i| i + 1).unwrap_or(1);
+                format!("{:02} / {:02}", idx_in_g, sub_tabs.len())
+            };
+            ui.cv.text_right(ui.f, PX, R::new(rem_x, tray.y, rem_w, tray.h), &badge_txt, t.text_faint);
+        }
     }
 
-    // ── RIGHT PAGE: Hero Header + Eased Page-Flip Content + Page-Turn Footer ─
-    let all_vis: Vec<&Tab> = tabs().filter(|tb| st.mods_here.shows(tb.id)).collect();
-    let cur_idx = all_vis.iter().position(|tb| tb.id == st.stab).unwrap_or(0);
-    let tb = all_vis.get(cur_idx).copied().unwrap_or(&GROUPS[0].1[0]);
-    let page_total = all_vis.len().max(1);
+    // ── Full-Width Settings Content Sheet ───────────────────────────────────
+    ui.zone(R::new(sheet.x, tray_y + tray_h + 4, sheet.w, (sheet.bottom() - (tray_y + tray_h + 4)).max(40)), Act::SScroll, Cur::Default);
 
-    // Right page hero header
-    let hero = R::new(right_page.x + 22, right_page.y + 10, right_page.w - 44, BOOK_HERO_H - 10);
-    let h_ic = R::new(hero.x, hero.y + 3, 28, 28);
-    ui.cv.pxbox(h_ic, &BoxStyle::new(t.surface, t.red));
-    ui.cv.icon_in(tb.icon, h_ic, 2, t.ember);
-    let grp = group_of(tb.id);
-    if !grp.is_empty() {
-        ui.text_in(PX, R::new(h_ic.right() + 12, hero.y, hero.w - 130, 15), grp, t.text_faint);
-    }
-    ui.text_in(PX, R::new(h_ic.right() + 12, hero.y + 16, hero.w - 130, 18), tb.name, t.text_hi);
-    let pg_txt = format!("{:02} / {:02}", cur_idx + 1, page_total);
-    ui.cv.text_right(ui.f, PX, R::new(hero.x, hero.y + 8, hero.w, 20), &pg_txt, t.text_faint);
-    ui.cv.fill(R::new(hero.x, hero.bottom() + 4, hero.w, 1), t.border.alpha(0.75));
-
-    // Compute cubic ease-out directional page-flip animation (0% CPU once settled)
-    let (slide_x, flip_alpha, sweep_k) = if st.set.anim() {
+    let (slide_x, flip_alpha) = if s.anim() {
         if let Some((at, dir)) = st.stab_anim {
-            let dur = 190.0 * st.set.anim_speed.max(0.1);
+            let dur = 180.0 * s.anim_speed.max(0.1);
             let p = (at.elapsed().as_secs_f32() * 1000.0 / dur).clamp(0.0, 1.0);
             if p < 1.0 {
                 ui.anim = true;
                 let e = 1.0 - (1.0 - p).powi(3);
-                let sx = (dir as f32 * (1.0 - e) * 34.0).round() as i32;
-                (sx, 0.28 + 0.72 * e, 1.0 - e)
+                ((dir as f32 * (1.0 - e) * 32.0).round() as i32, 0.30 + 0.70 * e)
             } else {
-                (0, 1.0, 0.0)
+                (0, 1.0)
             }
         } else {
-            (0, 1.0, 0.0)
+            (0, 1.0)
         }
     } else {
-        (0, 1.0, 0.0)
+        (0, 1.0)
     };
 
-    // Scrollable content area
-    ui.zone(R::new(right_page.x, right_page.y + BOOK_HERO_H, right_page.w, right_page.h - BOOK_HERO_H - BOOK_FOOT_H), Act::SScroll, Cur::Default);
-    let body = body_rect(w, h, 0, true);
     let off = if tb.own_scroll { 0 } else { scroll_of(st) };
-    ui.cv.push_clip(R::new(body.x - 4, body.y - 4, body.w + 8, body.h + 8));
+    ui.cv.push_clip(R::new(body.x - 6, body.y - 6, body.w + 12, body.h + 12));
     let prev_ox = ui.cv.ox;
     let prev_op = ui.cv.opacity;
     ui.cv.ox += slide_x;
@@ -561,36 +697,12 @@ fn draw_modern(ui: &mut Ui, st: &State, w: i32, h: i32) {
     ui.cv.ox = prev_ox;
     ui.cv.opacity = prev_op;
     st.sscroll_h.set(full);
-    // Subtle moving page-turn shadow sweep near the spine during flip
-    if sweep_k > 0.01 {
-        let sw_band = (28.0 * sweep_k).round().max(4.0) as i32;
-        ui.cv.fill(R::new(right_page.x, right_page.y, sw_band, right_page.h), t.shade.fade(0.28 * sweep_k));
-    }
     ui.cv.pop_clip();
-    scrollbar(ui, R::new(right_page.right() - 10, body.y, 4, body.h), body.h, full, off);
-
-    // Bottom page-turn footer (< Prev | Page progress | Next >)
-    let foot = R::new(right_page.x + 22, right_page.bottom() - BOOK_FOOT_H, right_page.w - 44, BOOK_FOOT_H);
-    ui.cv.fill(R::new(foot.x, foot.y, foot.w, 1), t.border.alpha(0.65));
-    let prev_tb = all_vis[(cur_idx + page_total - 1) % page_total];
-    let next_tb = all_vis[(cur_idx + 1) % page_total];
-    let prev_lbl = crate::i18n::tr(prev_tb.name);
-    let next_lbl = crate::i18n::tr(next_tb.name);
-    let prev_w = (ui.f.width(PX, prev_lbl) + 34).clamp(96, 170);
-    let next_w = (ui.f.width(PX, next_lbl) + 34).clamp(96, 170);
-    ui.button(R::new(foot.x, foot.y + 6, prev_w, 24), prev_lbl, "left", Tone::Ghost, false, true, Act::SCycle("stab_prev"));
-    ui.button(R::new(foot.right() - next_w, foot.y + 6, next_w, 24), next_lbl, "right", Tone::Ghost, false, true, Act::SCycle("stab_next"));
-
-    // Center page progress bar
-    let bar_w = (foot.w - prev_w - next_w - 40).clamp(80, 260);
-    let bar_x = foot.x + (foot.w - bar_w) / 2;
-    let bar_y = foot.y + 16;
-    ui.cv.fill(R::new(bar_x, bar_y, bar_w, 3), t.border.alpha(0.6));
-    let fill_w = ((bar_w as f32 * (cur_idx + 1) as f32 / page_total as f32).round() as i32).clamp(8, bar_w);
-    ui.cv.fill(R::new(bar_x, bar_y, fill_w, 3), t.red);
+    scrollbar(ui, R::new(fr.right() - 10, body.y, 4, body.h), body.h, full, off);
 
     ui.t = saved_t;
     ui.cv.shade = saved_shade;
+    ui.cv.slab_buttons = saved_slab;
 }
 
 impl App {
@@ -617,20 +729,43 @@ impl App {
         true
     }
 
+    /// Jump directly to a category group from the exterior left binder tabs (0..4).
+    /// Restores the last visited sub-tab in that group, or falls back to its first visible tab.
+    pub fn settings_open_group(&mut self, gi: usize) {
+        let items = group_tabs(&self.st, gi);
+        if items.is_empty() {
+            return;
+        }
+        let target = self
+            .st
+            .sgroup_last
+            .get(gi)
+            .copied()
+            .flatten()
+            .filter(|id| items.iter().any(|tb| tb.id == *id))
+            .unwrap_or(items[0].id);
+        self.st.sfind.clear();
+        self.settings_click(&Act::STab(target));
+    }
+
+    /// Cycle sub-tabs inside the active group with Left / Right arrows.
+    pub fn settings_step_in_group(&mut self, delta: i32) {
+        let gi = group_idx_of(self.st.stab);
+        let items = group_tabs(&self.st, gi);
+        if items.len() <= 1 || delta == 0 {
+            return;
+        }
+        let cur = items.iter().position(|tb| tb.id == self.st.stab).unwrap_or(0);
+        let next = ((cur as i32 + delta).rem_euclid(items.len() as i32)) as usize;
+        self.settings_click(&Act::STab(items[next].id));
+    }
+
     /// колесо над списком вкладок
     pub fn settings_side_scroll(&mut self, d: i32) {
-        let view_h = if self.st.set.settings_modern {
-            let (w, h) = self
-                .surfs
-                .values()
-                .find(|s| s.kind == SKind::Modal && !s.closing && s.w > 0 && s.h > 12)
-                .map(|s| (s.w, s.h - 12))
-                .unwrap_or_else(|| size_for(&self.st.set));
-            book_index_rect(w, h).h
-        } else {
-            side_rect(SIZE.1, SIDE_W).h
-        };
-        let max = (self.st.stab_h.get() - view_h).max(0);
+        if self.st.set.settings_modern {
+            return;
+        }
+        let max = (self.st.stab_h.get() - side_rect(SIZE.1, SIDE_W).h).max(0);
         self.st.stab_scroll = (self.st.stab_scroll + d * WHEEL).clamp(0, max);
         self.dirty(&SKind::Modal);
     }
@@ -638,6 +773,13 @@ impl App {
 
 pub fn title(ui: &mut Ui, x: i32, y: i32, w: i32, s: &str) -> i32 {
     let t = ui.t;
+    if ui.cv.slab_buttons {
+        let up = (ui.tr)(s).to_uppercase();
+        ui.cv.rounded_fill(R::new(x, y + 7, 6, 6), 3, t.red);
+        ui.cv.text_in(ui.f, PX, R::new(x + 14, y, w - 14, 20), &up, t.text_dim);
+        ui.cv.fill(R::new(x, y + 24, w, 1), t.border.alpha(0.75));
+        return y + 34;
+    }
     ui.cv.fill(R::new(x, y + 7, 6, 6), t.red);
     ui.text_in(PX, R::new(x + 14, y, w - 14, 20), s, t.text);
     ui.cv.fill(R::new(x, y + 24, w, 1), t.border);
@@ -648,32 +790,45 @@ pub fn title(ui: &mut Ui, x: i32, y: i32, w: i32, s: &str) -> i32 {
 pub fn num_btn(ui: &mut Ui, r: R, label: &str, v: i32, key: &'static str) {
     let t = ui.t;
     let hov = ui.hover(r);
-    ui.cv.pxbox(r, &BoxStyle::new(if hov { t.surface_hi } else { t.surface }, if hov { t.red } else { t.border }).bevel(true));
-    ui.text_in(PX, R::new(r.x + 8, r.y, r.w - 84, r.h), label, t.text_dim);
+    let down = hov && ui.down;
+    let (dx, dy) = if ui.cv.slab_buttons && down { (-1, 2) } else { (0, 0) };
+    if ui.cv.slab_buttons {
+        let base = if t.light { crate::gfx::C::hex(0xffffff) } else { t.surface_hi };
+        ui.cv.slab_3d(r, 4, base, down);
+    } else {
+        ui.cv.pxbox(r, &BoxStyle::new(if hov { t.surface_hi } else { t.surface }, if hov { t.red } else { t.border }).bevel(true));
+    }
+    ui.text_in(PX, R::new(r.x + 10 + dx, r.y + dy, r.w - 86, r.h), label, t.text_dim);
     ui.zone(r, Act::SNum(key, 1), Cur::Pointer);
     let (l, rr) = (R::new(r.right() - 72, r.y + 2, 16, r.h - 4), R::new(r.right() - 18, r.y + 2, 16, r.h - 4));
     for (b, icon) in [(l, "left"), (rr, "right")] {
-        ui.cv.icon(icon, b.x + 1, b.cy() - 7, 2, if ui.hover(b) { t.ember } else { t.red });
+        ui.cv.icon(icon, b.x + 1 + dx, b.cy() - 7 + dy, 2, if ui.hover(b) { t.ember } else { t.red });
     }
     ui.zone(l, Act::SNum(key, -1), Cur::Pointer);
     ui.zone(rr, Act::SNum(key, 1), Cur::Pointer);
-    ui.cv.text_center(ui.f, PX, R::new(l.right(), r.y, rr.x - l.right(), r.h), &format!("{v}"), t.text);
+    ui.cv.text_center(ui.f, PX, R::new(l.right() + dx, r.y + dy, rr.x - l.right(), r.h), &format!("{v}"), t.text_hi);
 }
 
 /// кнопка выбора: подпись слева, значение справа; подписи — всё место, что значение не заняло
 pub fn opt_btn(ui: &mut Ui, r: R, label: &str, val: &str, act: Act) {
     let t = ui.t;
     let hov = ui.hover(r);
-    ui.cv.pxbox(r, &BoxStyle::new(if hov { t.surface_hi } else { t.surface }, if hov { t.red } else { t.border }).bevel(true));
-    // значение не наезжает на подпись: длинное — с многоточием, подписи — не меньше трети
+    let down = hov && ui.down;
+    let (dx, dy) = if ui.cv.slab_buttons && down { (-1, 2) } else { (0, 0) };
+    if ui.cv.slab_buttons {
+        let base = if t.light { crate::gfx::C::hex(0xffffff) } else { t.surface_hi };
+        ui.cv.slab_3d(r, 4, base, down);
+    } else {
+        ui.cv.pxbox(r, &BoxStyle::new(if hov { t.surface_hi } else { t.surface }, if hov { t.red } else { t.border }).bevel(true));
+    }
     let lw = ui.f.width(PX, (ui.tr)(label)).min(r.w / 3);
     let room = r.w - 32 - lw - 12;
     let tv = (ui.tr)(val).to_string();
     let v = if ui.f.width(PX, &tv) > room { ui.f.elide(PX, &tv, room) } else { tv };
     let vw = ui.f.width(PX, &v);
-    ui.text_in(PX, R::new(r.x + 8, r.y, r.w - 32 - vw - 12, r.h), label, t.text_dim);
-    ui.cv.text_right(ui.f, PX, R::new(r.x, r.y, r.w - 24, r.h), &v, t.text);
-    ui.cv.icon("right", r.right() - 18, r.cy() - 7, 2, t.red);
+    ui.text_in(PX, R::new(r.x + 10 + dx, r.y + dy, r.w - 34 - vw - 12, r.h), label, t.text_dim);
+    ui.cv.text_right(ui.f, PX, R::new(r.x + dx, r.y + dy, r.w - 24, r.h), &v, t.text_hi);
+    ui.cv.icon("right", r.right() - 18 + dx, r.cy() - 7 + dy, 2, t.red);
     ui.zone(r, act, Cur::Pointer);
 }
 
@@ -793,6 +948,42 @@ impl App {
                     return;
                 }
                 _ => {}
+            }
+        }
+        if self.st.set.settings_modern
+            && ((self.mods.ctrl && crate::keys::latin_letter(e) == Some('F'))
+                || (!self.mods.ctrl && !self.mods.alt && e.utf8.as_deref() == Some("/")))
+        {
+            self.st.field_focus = Some("sfind");
+            self.st.sfind.select_all();
+            self.dirty(&SKind::Modal);
+            return;
+        }
+        if self.st.set.settings_modern {
+            if e.keysym == Keysym::Escape && !self.st.sfind.text.is_empty() {
+                self.st.sfind.clear();
+                self.dirty(&SKind::Modal);
+                return;
+            }
+            if !self.mods.ctrl && !self.mods.alt {
+                match e.keysym {
+                    Keysym::Left => {
+                        self.settings_step_in_group(-1);
+                        return;
+                    }
+                    Keysym::Right => {
+                        self.settings_step_in_group(1);
+                        return;
+                    }
+                    _ => {}
+                }
+                match e.utf8.as_deref() {
+                    Some("1") => { self.settings_open_group(0); return; }
+                    Some("2") => { self.settings_open_group(1); return; }
+                    Some("3") => { self.settings_open_group(2); return; }
+                    Some("4") => { self.settings_open_group(3); return; }
+                    _ => {}
+                }
             }
         }
         match e.keysym {

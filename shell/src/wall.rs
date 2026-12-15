@@ -332,14 +332,22 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
 /// превью в пропорциях экрана: то, что сейчас на рабочем столе
 pub(crate) fn preview(ui: &mut Ui, st: &State, pv: R) {
     let t = ui.t;
-    ui.cv.pxbox(pv, &BoxStyle::new(t.code_bg, t.border));
-    let inner = pv.inset(3);
+    let inner = if ui.cv.slab_buttons {
+        ui.cv.rounded_fill(pv, 6, t.code_bg);
+        pv.inset(1)
+    } else {
+        ui.cv.pxbox(pv, &BoxStyle::new(t.code_bg, t.border));
+        pv.inset(3)
+    };
     ui.cv.push_clip(inner);
     ui.cv.fill(inner, t.bg);
     if let Some(img) = &st.wall {
         let k = (inner.w as f32 / img.w as f32).max(inner.h as f32 / img.h as f32);
         let (dw, dh) = ((img.w as f32 * k).ceil() as i32, (img.h as f32 * k).ceil() as i32);
         ui.cv.image_scaled(img, R::new(inner.x + (inner.w - dw) / 2, inner.y + (inner.h - dh) / 2, dw, dh), 1.0);
+    }
+    if ui.cv.slab_buttons {
+        ui.cv.recessed_cutout_shadow(inner);
     }
     ui.cv.pop_clip();
 }
@@ -354,15 +362,9 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
     let (rx, rw) = (pv.right() + 16, b.right() - pv.right() - 16);
     let mut ry = y + 2;
     let skwd = s.wall_skwd.then_some(st.skwd.pick.as_ref()).flatten();
-    match source(st) {
+    let (fname_slab, what_lbl, what_ok) = match source(st) {
         Some(p) => {
-            // имя файла — как есть, без перевода
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let f = &mut *ui.f;
-            ui.cv.push_clip(R::new(rx, ry, rw, 20));
-            ui.cv.text(f, PX, rx, ry, &name, t.text);
-            ui.cv.pop_clip();
-            ry += 20;
             let what = match skwd.map(|k| k.1.as_str()) {
                 Some("video") => "skwd-wall: видео, здесь — кадр",
                 Some("we") => "skwd-wall: сцена, здесь — кадр",
@@ -370,19 +372,31 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
                 None if p.is_file() => "своя картинка",
                 None => "файл не найден",
             };
-            ui.text_in(PX, R::new(rx, ry, rw, 18), what, if p.is_file() { t.text_faint } else { t.warn });
+            (name, what, p.is_file())
         }
-        None => {
-            ui.text_in(PX, R::new(rx, ry, rw, 20), "пиксельные из палитры", t.text);
-            ry += 20;
-            ui.text_in(PX, R::new(rx, ry, rw, 18), "рисуются заново при смене цвета", t.text_faint);
-        }
+        None => ("Pixel Art from Palette".to_string(), "рисуются заново при смене цвета", true),
+    };
+    if ui.cv.slab_buttons {
+        let strip = R::new(pv.x + 8, pv.bottom() - 18, pv.w - 16, 22);
+        let strip_bg = if t.light { C::hex(0xffffff) } else { t.surface_hi };
+        let strip_fg = if crate::theme::lightness(strip_bg) > 0.50 { C::hex(0x1f1c18) } else { C::hex(0xf5f2eb) };
+        ui.cv.slab_3d(strip, 5, strip_bg, false);
+        ui.cv.text_center(ui.f, PX, strip.inset(4), &fname_slab, strip_fg);
+        ui.text_in(PX, R::new(rx, ry + 4, rw, 18), what_lbl, if what_ok { t.text_faint } else { t.warn });
+        ry += 28;
+    } else {
+        let f = &mut *ui.f;
+        ui.cv.push_clip(R::new(rx, ry, rw, 20));
+        ui.cv.text(f, PX, rx, ry, &fname_slab, t.text);
+        ui.cv.pop_clip();
+        ry += 20;
+        ui.text_in(PX, R::new(rx, ry, rw, 18), what_lbl, if what_ok { t.text_faint } else { t.warn });
+        ry += 30;
     }
-    ry += 30;
     ui.button(R::new(rx, ry, rw, 28), "выбрать картинку…", "folder", Tone::Primary, false, true, Act::SWall("pick"));
-    ry += 34;
+    ry += 36;
     ui.button(R::new(rx, ry, rw, 28), "пиксельные из палитры", "image", Tone::Plain, false, own(s).is_some(), Act::SWall("reset"));
-    y = pv.bottom() + 10;
+    y = pv.bottom() + if ui.cv.slab_buttons { 14 } else { 10 };
     let focused = st.field_focus == Some("wall");
     ui.field(R::new(b.x, y, b.w - 130, 30), &st.wall_field, "или путь к файлу или папке", focused, false, Act::SField("wall"));
     ui.button(R::new(b.right() - 120, y + 2, 120, 26), "применить", "check", Tone::Primary, false, true, Act::SCycle("wall_apply"));
