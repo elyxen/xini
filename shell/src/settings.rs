@@ -14,12 +14,15 @@ use crate::settabs::{tab_about, tab_color, tab_dock, tab_look, tab_notif, tab_sh
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
 
 pub const SIZE: (i32, i32) = (800, 600);
-pub const MODERN_SIZE: (i32, i32) = (1586, 900);
+pub const MODERN_SIZE: (i32, i32) = (1312, 1010);
 const SIDE_W: i32 = 168;
 const ROW_H: i32 = 26;
 const HEAD_H: i32 = 22;
-const MODERN_HEAD_H: i32 = 42;
-const MODERN_SUB_H: i32 = 42;
+const MODERN_HEAD_H: i32 = 38;
+const BOOK_SPINE_W: i32 = 10;
+const BOOK_FOOT_H: i32 = 34;
+const BOOK_HERO_H: i32 = 46;
+const BOOK_STATUS_H: i32 = 96;
 
 pub fn size_for(set: &crate::config::Settings) -> (i32, i32) {
     if set.settings_modern {
@@ -29,8 +32,8 @@ pub fn size_for(set: &crate::config::Settings) -> (i32, i32) {
     }
 }
 
-/// Screen-aware centered window size: tall, spacious layout with slightly wider frame
-/// while keeping clean clearance for the top bar and bottom dock.
+/// Screen-aware centered open-book size (68% width x 93% height):
+/// leaves the left/right desktop widgets clear while giving tall two-column book space.
 pub fn size_for_output(set: &crate::config::Settings, ow: i32, oh: i32) -> (i32, i32) {
     if !set.settings_modern {
         return SIZE;
@@ -38,10 +41,9 @@ pub fn size_for_output(set: &crate::config::Settings, ow: i32, oh: i32) -> (i32,
     if ow <= 0 || oh <= 0 {
         return MODERN_SIZE;
     }
-    let frame_w = (ow * 88 / 100).clamp(820, 1580).min(ow - 48);
-    let w = frame_w + 6;
-    let h = (oh * 84 / 100).clamp(760, 960).min((oh - 100).max(640));
-    (w, h)
+    let frame_w = (ow * 68 / 100).clamp(860, 1520).min((ow - 64).max(800));
+    let frame_h = (oh * 93 / 100).clamp(680, 1240).min((oh - 36).max(600));
+    (frame_w + 6, frame_h + 6)
 }
 /// шаг колеса, пикселей
 const WHEEL: i32 = 48;
@@ -68,7 +70,7 @@ pub const GROUPS: &[(&str, &[Tab])] = &[
         &[
             tab("color", "цвет", "drop", "палитра акцент цвет тема темы шаблон светлая тёмная стекло прозрачность плотность palette accent colour color theme themes template light dark glass opacity lyrics pink paleta destaque cor cores tema temas modelo claro escuro vidro transparência", tab_color), // i18n-ok
             tab("wall", "обои", "image", "обои картинка фон папка миниатюры skwd skwd-wall видео wallpaper background image folder thumbnails picker video papel parede imagem fundo pasta miniaturas seletor vídeo", crate::wall::tab), // i18n-ok
-            tab("look", "вид", "eye", "пиксельность пиксели лёгкий режим слабый тормозит виртуалка эффекты развёртка размытие значки иконки курсор pixel pixelation lite slow lag vm animation effects reveal scanlines blur icons modern wifi cursor visual aparência pixels pixelização leve lento animação efeitos desfoque ícones cursor", tab_look), // i18n-ok
+            tab("look", "вид", "eye", "пиксельность пиксели лёгкий режим слабый тормозит виртуалка эффекты развёртка размытие значки иконки курсор pixel pixelation lite slow lag vm animation effects reveal scanlines blur icons modern wifi cursor paper ink book visual aparência pixels pixelização leve lento animação efeitos desfoque ícones cursor", tab_look), // i18n-ok
             tab("anim", "анимации", "slides", "анимации появление закрытие скорость длительность узор дизеринг развёртка шум диагональ блоки плавно сразу движение animations reveal open close speed duration pattern dither fade motion animações abrir fechar velocidade duração padrão movimento", crate::animtab::tab), // i18n-ok
             tab("fonts", "шрифты", "text", "шрифт размер терминал fastfetch браузер fonts size terminal browser fonte fontes tamanho terminal navegador", crate::fonttab::tab), // i18n-ok
         ],
@@ -123,14 +125,161 @@ fn group_of(id: &str) -> &'static str {
         .unwrap_or("")
 }
 
+fn book_left_w(fr_w: i32) -> i32 {
+    (fr_w * 27 / 100).clamp(248, 316)
+}
+
+fn book_index_rect(w: i32, h: i32) -> R {
+    let fr = R::new(0, 0, w - 6, h - 6);
+    let lw = book_left_w(fr.w);
+    let top = 1 + MODERN_HEAD_H + 54;
+    let bot = fr.bottom() - BOOK_STATUS_H - 12;
+    R::new(fr.x + 1, top, lw - 2, (bot - top).max(120))
+}
+
+fn tab_matches(tb: &Tab, q: &str) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    let name_l = tb.name.to_lowercase();
+    let tr_l = crate::i18n::tr(tb.name).to_lowercase();
+    let find_l = tb.find.to_lowercase();
+    q.split_whitespace().all(|tok| name_l.contains(tok) || tr_l.contains(tok) || find_l.contains(tok))
+}
+
+/// High-contrast Paper & Ink reading theme scoped strictly to the Settings window.
+/// Supports Crisp E-Ink ("eink") and Black Paper Ink ("black"), with optional skwd-wall / palette accent sync.
+fn paper_theme(st: &State, base: crate::theme::Theme) -> crate::theme::Theme {
+    use crate::gfx::C;
+    let luma = |c: C| -> f32 {
+        let (r, g, b) = c.rgbf();
+        0.299 * r + 0.587 * g + 0.114 * b
+    };
+    let synced_raw = if st.set.wall_skwd {
+        st.skwd.colors.map(|(a, _)| C(0xff000000 | a)).unwrap_or(base.red)
+    } else {
+        base.red
+    };
+    let sync = st.set.settings_paper_accent;
+
+    if st.set.settings_paper_mode == "black" {
+        let (red, blood, glow, ember, selection, on_accent) = if sync {
+            let l = luma(synced_raw);
+            let acc = if l < 0.34 {
+                synced_raw.lerp(C::hex(0xf5f3ee), ((0.42 - l) * 1.1).clamp(0.18, 0.55))
+            } else {
+                synced_raw
+            };
+            let on = if luma(acc) > 0.58 { C::hex(0x0b0b0d) } else { C::hex(0xfafaf8) };
+            (
+                acc,
+                acc.lerp(C::hex(0x09090b), 0.30),
+                acc.lerp(C::hex(0xffffff), 0.14),
+                acc.lerp(C::hex(0xffffff), 0.22),
+                C::hex(0x141418).lerp(acc, 0.22),
+                on,
+            )
+        } else {
+            // Refined default warm copper-amber ink on matte black paper
+            (
+                C::hex(0xd4956a),
+                C::hex(0x9e6742),
+                C::hex(0xe2a67d),
+                C::hex(0xeab892),
+                C::hex(0x211b17),
+                C::hex(0x0e0c0a),
+            )
+        };
+        crate::theme::Theme {
+            bg: C::hex(0x09090b),
+            panel: C::hex(0x101014),
+            surface: C::hex(0x18181e),
+            surface_hi: C::hex(0x22222b),
+            code_bg: C::hex(0x050507),
+            border: C::hex(0x2d2d37),
+            dim: C::hex(0x6c6c78),
+            red,
+            blood,
+            glow,
+            ember,
+            selection,
+            text: C::hex(0xebe9e3),
+            text_dim: C::hex(0xa2a09a),
+            text_faint: C::hex(0x6b6964),
+            on_accent,
+            text_hi: C::hex(0xfcfbf7),
+            shade: C(0xc8000000),
+            ok: C::hex(0x52c47c),
+            warn: C::hex(0xe5a94c),
+            glass: 0.98,
+            light: false,
+        }
+    } else {
+        // Crisp E-Ink paper
+        let (red, blood, glow, ember, selection, on_accent) = if sync {
+            let l = luma(synced_raw);
+            let acc = if l > 0.56 {
+                synced_raw.lerp(C::hex(0x1a1a18), ((l - 0.44) * 0.95).clamp(0.18, 0.55))
+            } else {
+                synced_raw
+            };
+            let on = if luma(acc) > 0.60 { C::hex(0x141412) } else { C::hex(0xfafaf8) };
+            (
+                acc,
+                acc.lerp(C::hex(0x141412), 0.25),
+                acc.lerp(C::hex(0x2e2e2b), 0.12),
+                acc.lerp(C::hex(0x111110), 0.15),
+                C::hex(0xebebea).lerp(acc, 0.20),
+                on,
+            )
+        } else {
+            // Pure monochrome ink
+            (
+                C::hex(0x1f1f1d),
+                C::hex(0x141412),
+                C::hex(0x2e2e2b),
+                C::hex(0x111110),
+                C::hex(0xd4d4ce),
+                C::hex(0xfafaf8),
+            )
+        };
+        crate::theme::Theme {
+            bg: C::hex(0xf5f5f3),
+            panel: C::hex(0xebebea),
+            surface: C::hex(0xe2e2df),
+            surface_hi: C::hex(0xd6d6d2),
+            code_bg: C::hex(0xfcfcfa),
+            border: C::hex(0x9a9a94),
+            dim: C::hex(0x5a5a56),
+            red,
+            blood,
+            glow,
+            ember,
+            selection,
+            text: C::hex(0x1a1a18),
+            text_dim: C::hex(0x474743),
+            text_faint: C::hex(0x70706a),
+            on_accent,
+            text_hi: C::hex(0x0c0c0b),
+            shade: C(0x55000000),
+            ok: C::hex(0x235c35),
+            warn: C::hex(0x8a4b08),
+            glass: 0.99,
+            light: true,
+        }
+    }
+}
+
 /// где рисовать содержимое (видимая часть) — общее для рисования и колеса
 fn body_rect(w: i32, h: i32, sw: i32, modern: bool) -> R {
     let fr = R::new(0, 0, w - 6, h - 6);
     if modern {
-        let top = 1 + MODERN_HEAD_H + MODERN_SUB_H + 14;
-        let card = R::new(fr.x + 18, top, fr.w - 36, (fr.bottom() - top - 16).max(200));
-        let inner_w = (card.w - 44).max(200);
-        R::new(card.x + 20, card.y + 16, inner_w, (card.h - 32).max(160))
+        let lw = book_left_w(fr.w);
+        let rx = fr.x + 1 + lw + BOOK_SPINE_W;
+        let rw = fr.right() - rx - 1;
+        let top = 1 + MODERN_HEAD_H + BOOK_HERO_H + 8;
+        let bot = fr.bottom() - BOOK_FOOT_H - 10;
+        R::new(rx + 22, top, (rw - 48).max(200), (bot - top).max(160))
     } else {
         R::new(1 + sw + 20, 48, fr.right() - sw - 1 - 48, fr.h - 64)
     }
@@ -226,108 +375,222 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
 }
 
 fn draw_modern(ui: &mut Ui, st: &State, w: i32, h: i32) {
+    let saved_t = ui.t;
+    let saved_shade = ui.cv.shade;
+    if st.set.settings_paper {
+        let pt = paper_theme(st, saved_t);
+        ui.t = pt;
+        ui.cv.shade = pt.shade;
+    }
     let t = ui.t;
     let fr = R::new(0, 0, w - 6, h - 6);
     ui.frame(fr, false);
 
-    // ── Row 1: Clean Window Titlebar (42px) with Centered Category Deck ────
+    // ── Top Book Header (38px, draggable) ───────────────────────────────────
     let head = R::new(1, 1, fr.w - 2, MODERN_HEAD_H);
-    ui.cv.blur_rect(head, 0);
-    ui.cv.fill(head, t.glass_panel());
+    if !st.set.settings_paper {
+        ui.cv.blur_rect(head, 0);
+    }
+    ui.cv.fill(head, if st.set.settings_paper { t.panel } else { t.glass_panel() });
     ui.cv.fill(R::new(head.x, head.bottom() - 1, head.w, 1), t.border);
     ui.zone(head, Act::MDrag, Cur::Default);
 
-    // Left: gear badge + title + subtle version/RAM info
-    let badge = R::new(head.x + 14, head.y + 8, 26, 26);
+    let badge = R::new(head.x + 12, head.y + 7, 24, 24);
     ui.cv.pxbox(badge, &BoxStyle::new(t.surface_hi, t.red));
     ui.cv.icon_in("gear", badge, 2, t.ember);
     let title_x = badge.right() + 10;
-    let tw = ui.text_in(PX, R::new(title_x, head.y, 140, head.h - 1), "настройки", t.text_hi);
-    let sub = crate::tf!("{} · {:.0} МБ", "{} · {:.0} MB", "{} · {:.0} MB", env!("CARGO_PKG_VERSION"), st.rss);
-    ui.text_in(PX, R::new(title_x + tw + 10, head.y, 130, head.h - 1), &sub, t.text_faint);
+    let tw = ui.text_in(PX, R::new(title_x, head.y, 160, head.h - 1), "настройки", t.text_hi);
+    let sub = crate::tf!("yami {} · {:.0} МБ", "yami {} · {:.0} MB", "yami {} · {:.0} MB", env!("CARGO_PKG_VERSION"), st.rss);
+    ui.text_in(PX, R::new(title_x + tw + 12, head.y, 180, head.h - 1), &sub, t.text_faint);
+    ui.button(R::new(head.right() - 32, head.y + 7, 24, 24), "", "close", Tone::Danger, false, true, Act::CloseModal);
 
-    // Center: 4 Category pills (Appearance, Desktop, Actions, System)
-    let active_grp = group_of(st.stab);
-    let mut cat_items: Vec<(&str, &str, &'static str)> = Vec::with_capacity(GROUPS.len());
-    for (gname, tabs) in GROUPS {
-        if let Some(first) = tabs.iter().find(|tb| st.mods_here.shows(tb.id)) {
-            cat_items.push((gname, first.icon, first.id));
+    // ── Open-Book Geometry: Left Page | Center Spine | Right Page ───────────
+    let lw = book_left_w(fr.w);
+    let left_page = R::new(fr.x + 1, head.bottom(), lw, fr.bottom() - head.bottom() - 1);
+    let spine = R::new(left_page.right(), head.bottom(), BOOK_SPINE_W, left_page.h);
+    let right_page = R::new(spine.right(), head.bottom(), fr.right() - spine.right() - 1, left_page.h);
+
+    // Left page background (slightly warmer/deeper page tone)
+    ui.cv.fill(left_page, if st.set.settings_paper { t.panel.alpha(0.95) } else { t.panel.alpha(0.52) });
+    // Center book spine crease (subtle shaded gutter)
+    ui.cv.fill(spine, if st.set.settings_paper { t.surface.alpha(0.9) } else { t.bg.alpha(0.35) });
+    ui.cv.fill(R::new(spine.x, spine.y, 1, spine.h), t.border.alpha(0.85));
+    ui.cv.fill(R::new(spine.x + spine.w / 2, spine.y, 1, spine.h), t.border.alpha(0.55));
+    ui.cv.fill(R::new(spine.right() - 1, spine.y, 1, spine.h), t.border.alpha(0.85));
+    // Right page background (clean main reading page)
+    ui.cv.fill(right_page, if st.set.settings_paper { t.bg } else { t.bg.alpha(0.18) });
+
+    // ── LEFT PAGE: Live In-Window Search + Grouped Index + Live Status ──────
+    let s_pad = 12;
+    let has_q = !st.sfind.text.trim().is_empty();
+    let clear_w = if has_q { 26 } else { 0 };
+    let sf_r = R::new(left_page.x + s_pad, left_page.y + 12, left_page.w - s_pad * 2 - clear_w - if has_q { 4 } else { 0 }, 30);
+    let sf_foc = st.field_focus == Some("sfind");
+    ui.field(sf_r, &st.sfind, "Search settings…", sf_foc, false, Act::SField("sfind"));
+    if has_q {
+        ui.button(R::new(sf_r.right() + 4, sf_r.y + 2, 24, 26), "", "close", Tone::Ghost, false, true, Act::SCycle("sfind_clear"));
+    }
+
+    let idx_r = book_index_rect(w, h);
+    ui.zone(idx_r, Act::SSideScroll, Cur::Default);
+    ui.cv.push_clip(idx_r);
+    let q = st.sfind.text.trim().to_lowercase();
+    let mut y = idx_r.y + 4 - st.stab_scroll;
+    let mut any_hit = false;
+    for (gname, tabs_in_g) in GROUPS {
+        let matched: Vec<&Tab> = tabs_in_g
+            .iter()
+            .filter(|tb| st.mods_here.shows(tb.id) && tab_matches(tb, &q))
+            .collect();
+        if matched.is_empty() {
+            continue;
         }
-    }
-    let cat_ws: Vec<i32> = cat_items.iter().map(|(g, _, _)| (ui.w(PX, g) + 34).max(96)).collect();
-    let cat_gap = 6;
-    let total_cw: i32 = cat_ws.iter().sum::<i32>() + cat_gap * (cat_ws.len().saturating_sub(1) as i32);
-    let mut cx = head.x + (head.w - total_cw) / 2;
-    let min_cx = title_x + tw + 140;
-    if cx < min_cx {
-        cx = min_cx;
-    }
-    for ((gname, _, first_id), cw) in cat_items.iter().zip(cat_ws.iter()) {
-        let r = R::new(cx, head.y + 8, *cw, 26);
-        let sel = *gname == active_grp;
-        let hov = ui.hover(r);
-        if sel {
-            ui.cv.pxbox(r, &BoxStyle::new(t.selection, t.red));
-            ui.cv.fill(R::new(r.x + 6, r.bottom() - 2, r.w - 12, 2), t.ember);
-        } else if hov {
-            ui.cv.pxbox(r, &BoxStyle::new(t.surface_hi.alpha(0.75), t.border));
+        any_hit = true;
+        ui.cv.fill(R::new(idx_r.x + 12, y + 6, 3, 10), t.red.alpha(0.85));
+        ui.text_in(PX, R::new(idx_r.x + 21, y, idx_r.w - 30, 22), gname, t.text_faint);
+        y += 23;
+        for tb in matched {
+            let r = R::new(idx_r.x + 10, y, idx_r.w - 22, 28);
+            let active = st.stab == tb.id;
+            let hov = ui.hover(r);
+            if active {
+                ui.cv.pxbox(r, &BoxStyle::new(t.selection, t.red));
+                ui.cv.fill(R::new(r.x, r.y + 4, 3, r.h - 8), t.ember);
+            } else if hov {
+                ui.cv.pxbox(r, &BoxStyle::new(t.surface_hi.alpha(0.75), t.border));
+            }
+            let ic = if active { t.ember } else if hov { t.red } else { t.text_dim };
+            let tc = if active || hov { t.text_hi } else { t.text };
+            ui.cv.icon(tb.icon, r.x + 10, r.cy() - 7, 2, ic);
+            ui.text_in(PX, R::new(r.x + 30, r.y, r.w - 36, r.h), tb.name, tc);
+            ui.zone(r, Act::STab(tb.id), Cur::Pointer);
+            y += 30;
         }
-        ui.text_center(PX, r, gname, if sel || hov { t.text_hi } else { t.text_dim });
-        ui.zone(r, Act::STab(first_id), Cur::Pointer);
-        cx += *cw + cat_gap;
+        y += 7;
     }
+    if !any_hit {
+        ui.text_center(PX, R::new(idx_r.x + 10, idx_r.y + 24, idx_r.w - 20, 22), "no matching settings", t.text_faint);
+    }
+    let idx_full = y + st.stab_scroll - idx_r.y + 4;
+    st.stab_h.set(idx_full);
+    ui.cv.pop_clip();
+    scrollbar(ui, R::new(idx_r.right() - 6, idx_r.y + 4, 4, idx_r.h - 8), idx_r.h, idx_full, st.stab_scroll);
 
-    // Right: Close button only (clean native window)
-    ui.button(R::new(head.right() - 34, head.y + 9, 24, 24), "", "close", Tone::Danger, false, true, Act::CloseModal);
-
-    // ── Row 2: Horizontal Sub-Tab Bar (42px) for Active Category ───────────
-    let subbar = R::new(1, head.bottom(), fr.w - 2, MODERN_SUB_H);
-    ui.cv.fill(subbar, t.panel.alpha(0.55));
-    ui.cv.fill(R::new(subbar.x, subbar.bottom() - 1, subbar.w, 1), t.border);
-
-    let active_tabs: Vec<&Tab> = GROUPS
-        .iter()
-        .find(|(g, _)| *g == active_grp)
-        .map(|(_, ts)| ts.iter().filter(|tb| st.mods_here.shows(tb.id)).collect())
-        .unwrap_or_default();
-    let tab_ws: Vec<i32> = active_tabs.iter().map(|tb| (ui.w(PX, tb.name) + 42).max(94)).collect();
-    let tab_gap = 8;
-    let total_tw: i32 = tab_ws.iter().sum::<i32>() + tab_gap * (tab_ws.len().saturating_sub(1) as i32);
-    let mut tx = subbar.x + ((subbar.w - total_tw) / 2).max(16);
-    for (tb, tw) in active_tabs.iter().zip(tab_ws.iter()) {
-        let r = R::new(tx, subbar.y + 7, *tw, 28);
-        let active = st.stab == tb.id;
-        let hov = ui.hover(r);
-        if active {
-            ui.cv.pxbox(r, &BoxStyle::new(t.surface_hi, t.red));
-            ui.cv.fill(R::new(r.x + 4, r.bottom() - 2, r.w - 8, 2), t.ember);
-        } else if hov {
-            ui.cv.pxbox(r, &BoxStyle::new(t.surface.alpha(0.8), t.border));
+    // Pinned Live Rice Status Card at bottom of Left Page
+    let st_card = R::new(left_page.x + 10, left_page.bottom() - BOOK_STATUS_H - 6, left_page.w - 20, BOOK_STATUS_H);
+    ui.cv.pxbox(st_card, &BoxStyle::new(t.surface.alpha(0.75), t.border));
+    let mut sy = st_card.y + 8;
+    let sx = st_card.x + 10;
+    let sw_in = st_card.w - 20;
+    let icons_val = if st.set.modern_icons { "Modern" } else { "Pixel" };
+    let sfx_val = if st.set.trash_sfx { "On" } else { "Off" };
+    let lyr_val = if st.set.lyrics_accent { "Accent" } else { "Pink" };
+    let paper_val = if st.set.settings_paper {
+        match (st.set.settings_paper_mode.as_str(), st.set.settings_paper_accent) {
+            ("black", true) => "Black+Sync",
+            ("black", false) => "Black Ink",
+            (_, true) => "E-Ink+Sync",
+            (_, false) => "E-Ink",
         }
-        let ic = if active { t.ember } else if hov { t.red } else { t.text_dim };
-        let tc = if active || hov { t.text_hi } else { t.text };
-        ui.cv.icon(tb.icon, r.x + 11, r.cy() - 7, 2, ic);
-        ui.text_in(PX, R::new(r.x + 31, r.y, r.w - 37, r.h), tb.name, tc);
-        ui.zone(r, Act::STab(tb.id), Cur::Pointer);
-        tx += *tw + tab_gap;
+    } else {
+        "Theme"
+    };
+    for (lbl, val, hi) in [
+        ("UI icons", icons_val, st.set.modern_icons),
+        ("Trash SFX", sfx_val, st.set.trash_sfx),
+        ("Lyrics", lyr_val, st.set.lyrics_accent),
+        ("Book page", paper_val, st.set.settings_paper),
+    ] {
+        ui.cv.text_in(ui.f, PX, R::new(sx, sy, sw_in / 2, 18), lbl, t.text_faint);
+        ui.cv.text_right(ui.f, PX, R::new(sx, sy, sw_in, 18), val, if hi { t.ember } else { t.text_dim });
+        sy += 20;
     }
 
-    // ── Row 3: Spacious Framed Content Card ─────────────────────────────────
-    let tb = find(st.stab).unwrap_or(&GROUPS[0].1[0]);
-    let top = subbar.bottom() + 14;
-    let card = R::new(fr.x + 18, top, fr.w - 36, (fr.bottom() - top - 16).max(200));
-    ui.zone(R::new(fr.x + 1, subbar.bottom(), fr.w - 2, fr.bottom() - subbar.bottom() - 1), Act::SScroll, Cur::Default);
-    ui.cv.pxbox(card, &BoxStyle::new(t.panel.alpha(0.36), t.border.alpha(0.75)));
+    // ── RIGHT PAGE: Hero Header + Eased Page-Flip Content + Page-Turn Footer ─
+    let all_vis: Vec<&Tab> = tabs().filter(|tb| st.mods_here.shows(tb.id)).collect();
+    let cur_idx = all_vis.iter().position(|tb| tb.id == st.stab).unwrap_or(0);
+    let tb = all_vis.get(cur_idx).copied().unwrap_or(&GROUPS[0].1[0]);
+    let page_total = all_vis.len().max(1);
 
+    // Right page hero header
+    let hero = R::new(right_page.x + 22, right_page.y + 10, right_page.w - 44, BOOK_HERO_H - 10);
+    let h_ic = R::new(hero.x, hero.y + 3, 28, 28);
+    ui.cv.pxbox(h_ic, &BoxStyle::new(t.surface, t.red));
+    ui.cv.icon_in(tb.icon, h_ic, 2, t.ember);
+    let grp = group_of(tb.id);
+    if !grp.is_empty() {
+        ui.text_in(PX, R::new(h_ic.right() + 12, hero.y, hero.w - 130, 15), grp, t.text_faint);
+    }
+    ui.text_in(PX, R::new(h_ic.right() + 12, hero.y + 16, hero.w - 130, 18), tb.name, t.text_hi);
+    let pg_txt = format!("{:02} / {:02}", cur_idx + 1, page_total);
+    ui.cv.text_right(ui.f, PX, R::new(hero.x, hero.y + 8, hero.w, 20), &pg_txt, t.text_faint);
+    ui.cv.fill(R::new(hero.x, hero.bottom() + 4, hero.w, 1), t.border.alpha(0.75));
+
+    // Compute cubic ease-out directional page-flip animation (0% CPU once settled)
+    let (slide_x, flip_alpha, sweep_k) = if st.set.anim() {
+        if let Some((at, dir)) = st.stab_anim {
+            let dur = 190.0 * st.set.anim_speed.max(0.1);
+            let p = (at.elapsed().as_secs_f32() * 1000.0 / dur).clamp(0.0, 1.0);
+            if p < 1.0 {
+                ui.anim = true;
+                let e = 1.0 - (1.0 - p).powi(3);
+                let sx = (dir as f32 * (1.0 - e) * 34.0).round() as i32;
+                (sx, 0.28 + 0.72 * e, 1.0 - e)
+            } else {
+                (0, 1.0, 0.0)
+            }
+        } else {
+            (0, 1.0, 0.0)
+        }
+    } else {
+        (0, 1.0, 0.0)
+    };
+
+    // Scrollable content area
+    ui.zone(R::new(right_page.x, right_page.y + BOOK_HERO_H, right_page.w, right_page.h - BOOK_HERO_H - BOOK_FOOT_H), Act::SScroll, Cur::Default);
     let body = body_rect(w, h, 0, true);
     let off = if tb.own_scroll { 0 } else { scroll_of(st) };
     ui.cv.push_clip(R::new(body.x - 4, body.y - 4, body.w + 8, body.h + 8));
+    let prev_ox = ui.cv.ox;
+    let prev_op = ui.cv.opacity;
+    ui.cv.ox += slide_x;
+    ui.cv.opacity *= flip_alpha;
     ui.cv.reach = i32::MIN;
     (tb.draw)(ui, st, R::new(body.x, body.y - off, body.w, body.h));
     let full = if tb.own_scroll { body.h } else { ui.cv.reach.saturating_add(off + 18 - body.y).max(body.h) };
+    ui.cv.ox = prev_ox;
+    ui.cv.opacity = prev_op;
     st.sscroll_h.set(full);
+    // Subtle moving page-turn shadow sweep near the spine during flip
+    if sweep_k > 0.01 {
+        let sw_band = (28.0 * sweep_k).round().max(4.0) as i32;
+        ui.cv.fill(R::new(right_page.x, right_page.y, sw_band, right_page.h), t.shade.fade(0.28 * sweep_k));
+    }
     ui.cv.pop_clip();
-    scrollbar(ui, R::new(card.right() - 10, card.y + 12, 4, card.h - 24), body.h, full, off);
+    scrollbar(ui, R::new(right_page.right() - 10, body.y, 4, body.h), body.h, full, off);
+
+    // Bottom page-turn footer (< Prev | Page progress | Next >)
+    let foot = R::new(right_page.x + 22, right_page.bottom() - BOOK_FOOT_H, right_page.w - 44, BOOK_FOOT_H);
+    ui.cv.fill(R::new(foot.x, foot.y, foot.w, 1), t.border.alpha(0.65));
+    let prev_tb = all_vis[(cur_idx + page_total - 1) % page_total];
+    let next_tb = all_vis[(cur_idx + 1) % page_total];
+    let prev_lbl = crate::i18n::tr(prev_tb.name);
+    let next_lbl = crate::i18n::tr(next_tb.name);
+    let prev_w = (ui.f.width(PX, prev_lbl) + 34).clamp(96, 170);
+    let next_w = (ui.f.width(PX, next_lbl) + 34).clamp(96, 170);
+    ui.button(R::new(foot.x, foot.y + 6, prev_w, 24), prev_lbl, "left", Tone::Ghost, false, true, Act::SCycle("stab_prev"));
+    ui.button(R::new(foot.right() - next_w, foot.y + 6, next_w, 24), next_lbl, "right", Tone::Ghost, false, true, Act::SCycle("stab_next"));
+
+    // Center page progress bar
+    let bar_w = (foot.w - prev_w - next_w - 40).clamp(80, 260);
+    let bar_x = foot.x + (foot.w - bar_w) / 2;
+    let bar_y = foot.y + 16;
+    ui.cv.fill(R::new(bar_x, bar_y, bar_w, 3), t.border.alpha(0.6));
+    let fill_w = ((bar_w as f32 * (cur_idx + 1) as f32 / page_total as f32).round() as i32).clamp(8, bar_w);
+    ui.cv.fill(R::new(bar_x, bar_y, fill_w, 3), t.red);
+
+    ui.t = saved_t;
+    ui.cv.shade = saved_shade;
 }
 
 impl App {
@@ -356,11 +619,18 @@ impl App {
 
     /// колесо над списком вкладок
     pub fn settings_side_scroll(&mut self, d: i32) {
-        if self.st.set.settings_modern {
-            return;
-        }
-        let h = SIZE.1;
-        let max = (self.st.stab_h.get() - side_rect(h, SIDE_W).h).max(0);
+        let view_h = if self.st.set.settings_modern {
+            let (w, h) = self
+                .surfs
+                .values()
+                .find(|s| s.kind == SKind::Modal && !s.closing && s.w > 0 && s.h > 12)
+                .map(|s| (s.w, s.h - 12))
+                .unwrap_or_else(|| size_for(&self.st.set));
+            book_index_rect(w, h).h
+        } else {
+            side_rect(SIZE.1, SIDE_W).h
+        };
+        let max = (self.st.stab_h.get() - view_h).max(0);
         self.st.stab_scroll = (self.st.stab_scroll + d * WHEEL).clamp(0, max);
         self.dirty(&SKind::Modal);
     }
@@ -437,9 +707,21 @@ impl App {
         }
         if let Some(f) = self.st.field_focus {
             match e.keysym {
-                Keysym::Escape => self.st.field_focus = None,
+                Keysym::Escape => {
+                    if f == "sfind" && !self.st.sfind.text.is_empty() {
+                        self.st.sfind.clear();
+                        self.st.stab_scroll = 0;
+                    }
+                    self.st.field_focus = None;
+                }
                 Keysym::Return | Keysym::KP_Enter => {
-                    if f == "hex" {
+                    if f == "sfind" {
+                        let q = self.st.sfind.text.trim().to_lowercase();
+                        if let Some(hit) = tabs().find(|tb| self.st.mods_here.shows(tb.id) && tab_matches(tb, &q)) {
+                            self.settings_click(&Act::STab(hit.id));
+                        }
+                        self.st.field_focus = None;
+                    } else if f == "hex" {
                         self.apply_hex();
                     } else if f == "float_apps" {
                         self.settings_click(&Act::SCycle("float_apply"));
@@ -466,6 +748,7 @@ impl App {
                 _ => {
                     let mods = self.mods;
                     let field = match f {
+                        "sfind" => &mut self.st.sfind,
                         "hex" => &mut self.st.hex,
                         "shot_dir" => &mut self.st.shot_field,
                         "float_apps" => &mut self.st.float_field,
@@ -482,6 +765,9 @@ impl App {
                         _ => &mut self.st.wall_field,
                     };
                     App::edit_field(field, e, &mods);
+                    if f == "sfind" {
+                        self.st.stab_scroll = 0;
+                    }
                 }
             }
             self.dirty(&SKind::Modal);
@@ -517,6 +803,7 @@ impl App {
                 let n = ids.len();
                 let i = ids.iter().position(|x| *x == self.st.stab).unwrap_or(0);
                 self.st.stab = ids[if back { (i + n - 1) % n } else { (i + 1) % n }];
+                self.st.stab_anim = Some((std::time::Instant::now(), if back { -1 } else { 1 }));
                 self.tab_probe();
             }
             // листать вкладку: страница, начало, конец

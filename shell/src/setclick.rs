@@ -17,6 +17,12 @@ impl App {
         let s = &mut self.st.set;
         match a {
             Act::STab(id) => {
+                if self.st.stab != *id {
+                    let old_i = crate::settings::tabs().position(|t| t.id == self.st.stab).unwrap_or(0);
+                    let new_i = crate::settings::tabs().position(|t| t.id == *id).unwrap_or(0);
+                    let dir = if new_i >= old_i { 1 } else { -1 };
+                    self.st.stab_anim = Some((std::time::Instant::now(), dir));
+                }
                 self.st.stab = id;
                 self.st.field_focus = None;
                 self.keys_capture(None);
@@ -129,6 +135,8 @@ impl App {
                         self.resize_settings();
                         return true;
                     }
+                    "settings_paper" => s.settings_paper = !s.settings_paper,
+                    "settings_paper_accent" => s.settings_paper_accent = !s.settings_paper_accent,
                     "stacking" => {
                         s.stacking = !s.stacking;
                         let on = s.stacking;
@@ -546,6 +554,34 @@ impl App {
                     self.lock_now();
                 }
                 "reload" => self.ipc("reload"),
+                "settings_paper_mode" => {
+                    s.settings_paper_mode = if s.settings_paper_mode == "black" { "eink" } else { "black" }.into();
+                    self.settings_changed();
+                }
+                "stab_prev" | "stab_next" => {
+                    let ids: Vec<&'static str> = crate::settings::tabs()
+                        .filter(|t| self.st.mods_here.shows(t.id))
+                        .map(|t| t.id)
+                        .collect();
+                    if !ids.is_empty() {
+                        let back = *k == "stab_prev";
+                        let i = ids.iter().position(|x| *x == self.st.stab).unwrap_or(0);
+                        let next = ids[if back { (i + ids.len() - 1) % ids.len() } else { (i + 1) % ids.len() }];
+                        self.st.stab = next;
+                        self.st.stab_anim = Some((std::time::Instant::now(), if back { -1 } else { 1 }));
+                        self.st.field_focus = None;
+                        self.keys_capture(None);
+                        if next == "screens" {
+                            self.disp_open();
+                        }
+                        self.tab_probe();
+                    }
+                }
+                "sfind_clear" => {
+                    self.st.sfind.clear();
+                    self.st.stab_scroll = 0;
+                    self.st.field_focus = None;
+                }
                 k if self.update_cycle(k) || self.agents_cycle(k) || self.login_cycle(k) => {}
                 "niri_connect" | "niri_disconnect" => {
                     // niri validate — отдельный процесс: не на нити Wayland

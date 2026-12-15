@@ -167,8 +167,14 @@ pub struct Settings {
     pub icon_tint: bool,
     /// modern anti-aliased vector UI icons (wifi, battery, volume, power, weather…)
     pub modern_icons: bool,
-    /// new 900x680 modern card layout for Settings window (false = classic 800x600)
+    /// open-book layout for Settings window (false = classic 800x600)
     pub settings_modern: bool,
+    /// paper & ink reading theme inside Settings window
+    pub settings_paper: bool,
+    /// eink | black
+    pub settings_paper_mode: String,
+    /// sync Paper & Ink accent color with skwd-wall / shell palette
+    pub settings_paper_accent: bool,
     /// свои обои (путь); пусто — пиксельные обои из палитры
     pub wallpaper: String,
     /// папка выбора обоев (walls.rs); пусто — ~/Pictures/Wallpapers, папка текущих обоев или ~/Pictures
@@ -570,6 +576,9 @@ impl Default for Settings {
             icon_tint: false,
             modern_icons: false,
             settings_modern: true,
+            settings_paper: false,
+            settings_paper_mode: "eink".into(),
+            settings_paper_accent: false,
             wallpaper: String::new(),
             wall_dir: String::new(),
             wall_pixel: 1,
@@ -819,6 +828,9 @@ impl Settings {
         }
         if !MEDIA_VIEWS.iter().any(|(k, _)| *k == self.media_view) {
             self.media_view = "cover".into();
+        }
+        if !matches!(self.settings_paper_mode.as_str(), "eink" | "black") {
+            self.settings_paper_mode = "eink".into();
         }
         if self.launcher_layout == "grid" {
             self.launcher_layout = "float".into();

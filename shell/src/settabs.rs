@@ -323,8 +323,25 @@ pub(crate) fn tab_look(ui: &mut Ui, st: &State, b: R) {
     y += 38;
     ui.toggle(R::new(b.x, y, b.w, 40), "Modern UI icons", "Clean vector wifi, battery, volume & bar icons (off = pixel)", s.modern_icons, Act::SBool("modern_icons"));
     y += 46;
-    ui.toggle(R::new(b.x, y, b.w, 40), "New Settings UI", "Wide centered top-nav window (off = classic 800x600)", s.settings_modern, Act::SBool("settings_modern"));
+    ui.toggle(R::new(b.x, y, half, 40), "New Settings UI", "Open-book layout (off = classic 800x600)", s.settings_modern, Act::SBool("settings_modern"));
+    ui.toggle(R::new(b.x + half + 20, y, half, 40), "Paper & Ink mode", "High-contrast paper & dark ink inside Settings", s.settings_paper, Act::SBool("settings_paper"));
     y += 46;
+    if s.settings_paper {
+        let pm = if s.settings_paper_mode == "black" {
+            "Black Paper Ink"
+        } else {
+            "Crisp E-Ink"
+        };
+        opt_btn(ui, R::new(b.x, y + 7, half, 26), "Paper & Ink style", pm, Act::SCycle("settings_paper_mode"));
+        ui.toggle(
+            R::new(b.x + half + 20, y, half, 40),
+            "Paper accent sync",
+            "Sync accent with skwd-wall / palette",
+            s.settings_paper_accent,
+            Act::SBool("settings_paper_accent"),
+        );
+        y += 46;
+    }
     y = title(ui, b.x, y, b.w, "значки программ");
     y = crate::iconsets::draw_icons(ui, st, b, y);
     y = title(ui, b.x, y, b.w, "курсор");
