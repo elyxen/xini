@@ -238,6 +238,9 @@ pub struct State {
     pub modal: Option<Modal>,
     pub popup: Option<Popup>,
     pub menu: Option<menu::MenuState>,
+    pub closing_modal: Option<Modal>,
+    pub closing_popup: Option<Popup>,
+    pub closing_menu: Option<menu::MenuState>,
     pub bar_hidden: bool,
     pub launcher: launcher::LState,
     pub power_cur: usize,
@@ -511,6 +514,9 @@ impl State {
             modal: None,
             popup: None,
             menu: None,
+            closing_modal: None,
+            closing_popup: None,
+            closing_menu: None,
             bar_hidden: false,
             launcher: launcher::LState::default(),
             power_cur: 0,
@@ -972,7 +978,7 @@ impl App {
         let anim = self.st.set.anim() && self.st.set.anim_close;
         if let Some(s) = self.surfs.get_mut(&id) {
             // у группы закрытие «сразу» (настройки → анимации)
-            let instant = self.st.set.reveal_for(crate::render::anim_group(&s.kind), true) == "none";
+            let instant = !self.st.set.smooth_anim() && self.st.set.reveal_for(crate::render::anim_group(&s.kind), true) == "none";
             if !anim || instant || !s.configured {
                 self.destroy(id);
                 return;

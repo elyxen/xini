@@ -146,6 +146,7 @@ impl App {
                     "animations" => s.animations = !s.animations,
                     "lite" => s.lite = !s.lite,
                     "anim_close" => s.anim_close = !s.anim_close,
+                    "anim_smooth" => s.anim_smooth = !s.anim_smooth,
                     "scanlines" => s.scanlines = !s.scanlines,
                     "lock_sleep" => s.lock_sleep = !s.lock_sleep,
                     "osd_bright" => s.osd_bright = !s.osd_bright,
@@ -394,6 +395,38 @@ impl App {
                 "bar_sep_color" => {
                     s.bar_sep_color = cycle(&[("border", ""), ("accent", ""), ("dim", "")], &s.bar_sep_color).into();
                     self.settings_changed();
+                }
+                "anim_mode_legacy" => {
+                    if s.anim_smooth {
+                        s.anim_smooth = false;
+                        self.st.anim_demo = None;
+                        self.settings_changed();
+                        self.resize_settings();
+                    }
+                }
+                "anim_mode_new" => {
+                    if !s.anim_smooth {
+                        s.anim_smooth = true;
+                        self.st.anim_demo = None;
+                        self.settings_changed();
+                        self.resize_settings();
+                    }
+                }
+                "anim_style_default" => {
+                    if s.anim_style != "default" {
+                        s.anim_style = "default".into();
+                        self.st.anim_demo = None;
+                        self.settings_changed();
+                        self.resize_settings();
+                    }
+                }
+                "anim_style_jelly" => {
+                    if s.anim_style != "jelly" {
+                        s.anim_style = "jelly".into();
+                        self.st.anim_demo = None;
+                        self.settings_changed();
+                        self.resize_settings();
+                    }
                 }
                 "reveal" => {
                     s.reveal = cycle(&[("dither", ""), ("scan", ""), ("noise", ""), ("wipe", ""), ("blocks", ""), ("fade", ""), ("none", "")], &s.reveal).into();

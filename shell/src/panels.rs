@@ -90,7 +90,8 @@ impl App {
         let (layer, anchor, size, excl) = if full_grid {
             (Layer::Top, Anchor::all(), (0, 0), 0)
         } else {
-            (Layer::Overlay, Anchor::empty(), (w, h + 12), -1)
+            let r = crate::render::rise_of(&SKind::Modal, &self.st.set);
+            (Layer::Overlay, Anchor::empty(), (w, h + r), -1)
         };
         let (dim_layer, dim_excl) = if full_grid { (Layer::Top, 0) } else { (Layer::Overlay, -1) };
         self.mk(SKind::Dim, &out, dim_layer, "yami-dim", Anchor::all(), (0, 0), (0, 0, 0, 0), dim_excl, KeyboardInteractivity::None);
@@ -140,51 +141,72 @@ impl App {
         }
     }
 
-    pub fn close_modal(&mut self) {
-        if self.st.modal.is_none() {
+    pub fn finish_closing_modal(&mut self, m: Modal) {
+        if self.st.modal == Some(m) {
             return;
+        }
+        match m {
+            Modal::Walls => self.walls_free(),
+            Modal::Settings => {
+                self.sets_free();
+                self.welcome_park();
+                self.st.sfind.clear();
+                self.st.sfind_idx.clear();
+                self.st.srail_open = None;
+                self.st.srail_scroll = 0;
+                self.st.skbd_on = false;
+                self.st.skbd_rect.set(None);
+                self.st.skbd_anim = None;
+                self.st.snav_open = None;
+                self.st.snav_rect.set(None);
+                self.st.snav_anim = None;
+                self.st.snav_ci_anim = None;
+                self.st.snav_bar_at.set(None);
+                self.st.snav_hov.set((None, false));
+                self.settings_home_free();
+                if self.st.set.settings_modern {
+                    self.st.stab = "home";
+                }
+            }
+            Modal::Launcher => {
+                self.st.launcher.thumbs_free();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn close_modal(&mut self) {
+        let Some(closed) = self.st.modal.take() else {
+            return;
+        };
+        if let Some(prev) = self.st.closing_modal.take() {
+            self.finish_closing_modal(prev);
         }
         // следующее окно снова откроется по центру
         self.modal_at = None;
         self.keys_capture(None);
-        if self.st.modal == Some(Modal::Walls) {
-            self.walls_free();
-        }
-        if self.st.modal == Some(Modal::Settings) {
-            self.sets_free();
-            self.welcome_park();
-            self.st.sfind.clear();
-            self.st.sfind_idx.clear();
-            self.st.srail_open = None;
-            self.st.srail_scroll = 0;
-            self.st.skbd_on = false;
-            self.st.skbd_rect.set(None);
-            self.st.skbd_anim = None;
-            self.st.snav_open = None;
-            self.st.snav_rect.set(None);
-            self.st.snav_anim = None;
-            self.st.snav_ci_anim = None;
-            self.st.snav_bar_at.set(None);
-            self.st.snav_hov.set((None, false));
-            self.settings_home_free();
-            if self.st.set.settings_modern {
-                self.st.stab = "home";
-            }
-        }
-        if self.st.modal == Some(Modal::Launcher) {
-            self.st.launcher.thumbs_free();
+        self.st.field_focus = None;
+        if closed == Modal::Launcher {
             crate::launcher::stop_yt_preview();
         }
-        // код настроек и выбора обоев велик, а нужен изредка: через полминуты — из памяти. После
-        // лаунчера и прочих частых окон — нет: выгрузка задевает и горячий код (бар, тик), а он
-        // тут же читается с диска обратно
-        if matches!(self.st.modal, Some(Modal::Settings | Modal::Walls)) {
+        // код настроек и выбора обоев велик, а нужен изредка: через полминуты — из памяти
+        if matches!(closed, Modal::Settings | Modal::Walls) {
             self.shed_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
         }
-        self.st.modal = None;
-        self.st.field_focus = None;
+        let smooth_close = self.st.set.smooth_anim() && self.st.set.anim_close;
+        if smooth_close {
+            self.st.closing_modal = Some(closed);
+        } else {
+            self.finish_closing_modal(closed);
+        }
         self.close_kind(&SKind::Modal);
         self.close_kind(&SKind::Dim);
+        // если поверхность уже удалена (не анимируется), подчистить сразу
+        if smooth_close && !self.surfs.values().any(|s| s.kind == SKind::Modal && s.closing) {
+            if let Some(m) = self.st.closing_modal.take() {
+                self.finish_closing_modal(m);
+            }
+        }
     }
 
     // ── всплывашки бара ─────────────────────────────────────────────────────
@@ -213,7 +235,8 @@ impl App {
         let (w, h) = popups::size(kind, &self.st);
         self.mk_catcher(out);
         let (x, top) = self.popup_place(out, at, w, h);
-        let id = self.mk(SKind::Popup, out, Layer::Top, "yami-popup", Anchor::TOP | Anchor::LEFT, (w, h + 12), (top, 0, 0, x), -1, KeyboardInteractivity::OnDemand);
+        let rise = crate::render::rise_of(&SKind::Popup, &self.st.set);
+        let id = self.mk(SKind::Popup, out, Layer::Top, "yami-popup", Anchor::TOP | Anchor::LEFT, (w, h + rise), (top, 0, 0, x), -1, KeyboardInteractivity::OnDemand);
         if let Some(s) = self.surfs.get_mut(&id) {
             s.margin = (x, top);
             s.applied = s.margin;
@@ -236,7 +259,18 @@ impl App {
         } else {
             ((at.0 - w / 2).clamp(6, (ow - w - 6).max(6)), bt + 6)
         };
-        (x, (y - 12).max(0))
+        let rise = crate::render::rise_of(&SKind::Popup, &self.st.set);
+        if self.st.set.jelly_anim() {
+            if self.st.set.bar_pos == "bottom" {
+                (x, (y - rise).max(0))
+            } else {
+                (x, y.min((oh - h - rise).max(0)))
+            }
+        } else if self.st.set.smooth_anim() && self.st.set.bar_pos == "bottom" {
+            (x, y.min((oh - h - rise).max(0)))
+        } else {
+            (x, (y - rise).max(0))
+        }
     }
 
     pub fn resize_settings(&mut self) {
@@ -259,7 +293,8 @@ impl App {
             if s.kind == SKind::Modal && !s.closing {
                 s.layer.set_anchor(Anchor::empty());
                 s.layer.set_margin(0, 0, 0, 0);
-                s.layer.set_size(w as u32, (h + 12) as u32);
+                let rise = crate::render::rise_of(&SKind::Modal, &self.st.set);
+                s.layer.set_size(w as u32, (h + rise) as u32);
                 s.layer.commit();
                 s.dirty = true;
             }
@@ -272,8 +307,9 @@ impl App {
         let (out, ax, ay) = p.at.clone();
         let (x, top) = self.popup_place(&out, (ax, ay), w, h);
         for s in self.surfs.values_mut() {
-            if s.kind == SKind::Popup && !s.closing && (s.w != w || s.h != h + 12 || s.margin != (x, top)) {
-                s.layer.set_size(w as u32, (h + 12) as u32);
+            let rise = crate::render::rise_of(&SKind::Popup, &self.st.set);
+            if s.kind == SKind::Popup && !s.closing && (s.w != w || s.h != h + rise || s.margin != (x, top)) {
+                s.layer.set_size(w as u32, (h + rise) as u32);
                 s.layer.set_margin(top, 0, 0, x);
                 s.layer.commit();
                 s.margin = (x, top);
@@ -283,7 +319,8 @@ impl App {
     }
 
     pub fn close_popup(&mut self) {
-        if self.st.popup.take().is_some() {
+        if let Some(p) = self.st.popup.take() {
+            self.st.closing_popup = self.st.set.smooth_anim().then_some(p);
             self.dirty(&SKind::Bar);
             self.st.field_focus = None;
             self.close_kind(&SKind::Popup);
@@ -323,10 +360,13 @@ impl App {
         let y = m.y.clamp(4.max(bt - 4), (oh - h - 8 - bb).max(4));
         self.st.menu = Some(m);
         self.mk_catcher(&out);
-        self.mk(SKind::Menu, &out, Layer::Overlay, "yami-menu", Anchor::TOP | Anchor::LEFT, (w, h + 4), (y, 0, 0, x), -1, KeyboardInteractivity::OnDemand);
+        let rise = crate::render::rise_of(&SKind::Menu, &self.st.set);
+        let my = (y - rise + 4).max(0);
+        self.mk(SKind::Menu, &out, Layer::Overlay, "yami-menu", Anchor::TOP | Anchor::LEFT, (w, h + rise), (my, 0, 0, x), -1, KeyboardInteractivity::OnDemand);
     }
     pub fn close_menu(&mut self) {
-        if self.st.menu.take().is_some() {
+        if let Some(m) = self.st.menu.take() {
+            self.st.closing_menu = self.st.set.smooth_anim().then_some(m);
             self.close_kind(&SKind::Menu);
             if self.st.popup.is_none() {
                 self.close_kind(&SKind::Catcher);

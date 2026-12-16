@@ -143,6 +143,10 @@ pub struct Settings {
     pub reveal_grain: i32,
     /// закрывать панели с анимацией (иначе — сразу)
     pub anim_close: bool,
+    /// плавные анимации (quintic + непрерывная прозрачность); выкл — классический лёгкий режим
+    pub anim_smooth: bool,
+    /// тип новой плавной анимации: default | jelly
+    pub anim_style: String,
     /// свои анимации групп панелей (ANIM_GROUPS); нет ключа — как везде
     pub anims: std::collections::BTreeMap<String, Anim>,
     /// строки развёртки поверх панелей шелла
@@ -564,6 +568,8 @@ impl Default for Settings {
             shadow: String::new(),
             colors: Default::default(),
             anim_close: true,
+            anim_smooth: true,
+            anim_style: "default".into(),
             anims: Default::default(),
             scanlines: false,
             lite: false,
@@ -864,6 +870,9 @@ impl Settings {
             self.wall_scheme = "tonal".into();
         }
         // анимации: только известные группы и узоры, длительность в разумных пределах
+        if !matches!(self.anim_style.as_str(), "default" | "jelly") {
+            self.anim_style = "default".into();
+        }
         self.anims.retain(|k, _| ANIM_GROUPS.iter().any(|g| g.0 == k));
         for a in self.anims.values_mut() {
             for v in [&mut a.open, &mut a.close] {
@@ -1107,6 +1116,9 @@ impl Settings {
                 o.insert(k.to_string(), v.clone());
             }
         }
+        if self.smooth_anim() {
+            o.insert("reveal".into(), "fade".into());
+        }
         if !self.corners.is_empty() {
             o.insert("corners".into(), self.corners.clone().into());
         }
@@ -1237,6 +1249,14 @@ impl Settings {
     /// анимации на деле: выключены и сами, и в лёгком режиме
     pub fn anim(&self) -> bool {
         self.animations && !self.lite
+    }
+    /// плавные анимации на деле (выкл или лёгкий режим оставляют классический движок)
+    pub fn smooth_anim(&self) -> bool {
+        self.anim() && self.anim_smooth
+    }
+    /// упругий стиль Jelly (активен только в новом плавном режиме)
+    pub fn jelly_anim(&self) -> bool {
+        self.smooth_anim() && self.anim_style == "jelly"
     }
     /// размытие под панелями шелла и под терминалами на деле (лёгкий режим их снимает)
     pub fn blur_on(&self) -> bool {

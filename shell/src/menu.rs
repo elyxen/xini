@@ -91,8 +91,18 @@ pub fn size(m: &MenuState, f: &mut Fonts) -> (i32, i32) {
 }
 
 pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
+    draw_opt(ui, st, st.menu.as_ref(), w, h);
+}
+
+pub fn draw_closing(ui: &mut Ui, st: &State, w: i32, h: i32) {
+    draw_opt(ui, st, st.closing_menu.as_ref(), w, h);
+    ui.zones.clear();
+}
+
+#[allow(unused_variables)]
+fn draw_opt(ui: &mut Ui, st: &State, menu_opt: Option<&MenuState>, w: i32, h: i32) {
     let t = ui.t;
-    let Some(m) = &st.menu else { return };
+    let Some(m) = menu_opt else { return };
     let fr = R::new(0, 0, w - 4, h - 8);
     ui.cv.pxbox(fr, &BoxStyle::new(t.panel, t.red).shadow(4));
     ui.zone(fr, Act::Block, Cur::Default);

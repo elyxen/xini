@@ -3251,14 +3251,22 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
 
     let (raw_t, anim_closing) = DRAWER_ANIM.with(|c| c.get());
     let animating = raw_t < 0.999 || anim_closing;
+    let jelly = st.set.jelly_anim();
 
-    // 0.0 (hidden) -> 1.0 (open)
+    // 0.0 (hidden) -> 1.0 (open); Jelly adds damped harmonic bounce + squash-and-stretch
     let p_open = if !animating {
         1.0_f32
     } else if anim_closing {
-        1.0 - ease_in_cubic(raw_t)
+        if jelly { crate::render::jelly_close(raw_t) } else { 1.0 - ease_in_cubic(raw_t) }
+    } else if jelly {
+        crate::render::jelly_spring(raw_t)
     } else {
         ease_out_quint(raw_t)
+    };
+    let wob = if jelly && animating && !anim_closing {
+        crate::render::jelly_wobble(raw_t)
+    } else {
+        0.0_f32
     };
 
     let rows = drawer_rows(st);
@@ -3270,28 +3278,50 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
         3 => 348,
         _ => 436,
     };
-    let drawer_h = target_h.min(h - dock_clear - 56).max(200);
+    let base_h = target_h.min(h - dock_clear - 56).max(200);
 
-    // Smooth vertical glide (110px open / 88px close) + subtle 96% -> 100% horizontal bloom
-    let slide_dist = if anim_closing { 88.0_f32 } else { 110.0_f32 };
+    // Smooth glide in Default mode; bouncy spring + squash-and-stretch in Jelly mode
+    let slide_dist = if jelly {
+        if anim_closing { 96.0_f32 } else { 126.0_f32 }
+    } else if anim_closing {
+        88.0_f32
+    } else {
+        110.0_f32
+    };
     let slide_y = ((1.0 - p_open) * slide_dist).round() as i32;
-    let width_p = 0.96 + 0.04 * p_open;
+    let width_p = if jelly {
+        (0.92 + 0.08 * p_open.clamp(0.0, 1.12) - wob * 0.055).clamp(0.84, 1.06)
+    } else {
+        0.96 + 0.04 * p_open
+    };
+    let height_p = if jelly {
+        (1.0 + wob * 0.075).clamp(0.92, 1.08)
+    } else {
+        1.0_f32
+    };
 
-    let drawer_w = ((base_w as f32 * width_p).round() as i32).max(320);
+    let drawer_w = ((base_w as f32 * width_p).round() as i32).clamp(320, w - 24);
+    let drawer_h = ((base_h as f32 * height_p).round() as i32).clamp(180, h - dock_clear - 32);
     let dx = (w - drawer_w) / 2;
-    let dy = ((h - dock_clear - drawer_h).max(48)) + slide_y;
+    let dy = ((h - dock_clear - drawer_h).max(32)) + slide_y;
     let drawer = R::new(dx, dy, drawer_w, drawer_h);
 
-    // Floating search pill lifts cleanly into its top-edge slot
+    // Floating search pill lifts (or bounces with phase lag in Jelly) into its top-edge slot
     let search_p = if !animating {
         1.0_f32
     } else if anim_closing {
-        (1.0 - ease_in_cubic((raw_t * 1.2).min(1.0))).clamp(0.0, 1.0)
+        if jelly {
+            crate::render::jelly_close((raw_t * 1.15).min(1.0))
+        } else {
+            (1.0 - ease_in_cubic((raw_t * 1.2).min(1.0))).clamp(0.0, 1.0)
+        }
+    } else if jelly {
+        crate::render::jelly_spring(((raw_t - 0.05) / 0.92).clamp(0.0, 1.0))
     } else {
         ease_out_quart(((raw_t - 0.06) / 0.72).clamp(0.0, 1.0))
     };
-    let search_lift = ((1.0 - search_p) * 16.0).round() as i32;
-    let search_w = ((drawer_w * 38 / 100).clamp(320, 500) as f32 * (0.92 + 0.08 * search_p)).round() as i32;
+    let search_lift = ((1.0 - search_p) * if jelly { 22.0 } else { 16.0 }).round() as i32;
+    let search_w = ((drawer_w * 38 / 100).clamp(320, 500) as f32 * (0.92 + 0.08 * search_p.clamp(0.0, 1.14))).round() as i32;
     let search_h = 34;
     let field = R::new((w - search_w) / 2, dy - 18 + search_lift, search_w, search_h);
 
@@ -3305,7 +3335,7 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
     } else if anim_closing {
         (1.0 - raw_t * raw_t).clamp(0.0, 1.0)
     } else {
-        ease_out_quart((raw_t * 1.45).min(1.0))
+        0.30 + 0.70 * ease_out_quart((raw_t * 1.45).min(1.0))
     };
     ui.cv.opacity = frame_alpha;
     ui.frame(drawer, true);
@@ -3392,13 +3422,18 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
         } else {
             let delay = 0.06 + (row as f32) * 0.045 + (col as f32 - mid_col).abs() * 0.022;
             let span = (1.0 - delay).max(0.28);
-            ease_out_quart(((raw_t - delay) / span).clamp(0.0, 1.0))
+            let u = ((raw_t - delay) / span).clamp(0.0, 1.0);
+            if jelly {
+                crate::render::jelly_spring(u)
+            } else {
+                ease_out_quart(u)
+            }
         };
         if cell_p <= 0.01 {
             continue;
         }
-        let cell_lift = ((1.0 - cell_p) * 20.0).round() as i32;
-        ui.cv.opacity = (frame_alpha * cell_p).clamp(0.0, 1.0);
+        let cell_lift = ((1.0 - cell_p) * if jelly { 26.0 } else { 20.0 }).round() as i32;
+        ui.cv.opacity = (frame_alpha * cell_p.clamp(0.0, 1.0)).clamp(0.0, 1.0);
 
         let r = R::new(ox + col * (cell_w + gap_x), oy + row * (cell_h + gap_y) + cell_lift, cell_w, cell_h);
 

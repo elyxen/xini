@@ -1063,4 +1063,11 @@ const PAIRS: &[(&str, &str)] = &[
     ("включи его в Настройки → Рабочий стол → Плагины", "enable it in Settings → Desktop → Plugins"),
     ("файл плагина не найден", "plugin executable not found"),
     ("студия", "Studio"),
+    ("плавные анимации", "smooth animations"),
+    ("выкл — классический лёгкий режим (для старых ПК)", "off — classic low-end mode"),
+    ("legacy (лёгкий)", "legacy (low-end)"),
+    ("новые (плавные)", "new (smooth)"),
+    ("узоры и клетки доступны только в legacy-режиме", "patterns & cells are legacy-only"),
+    ("default (плавный)", "default (smooth)"),
+    ("jelly (упругий)", "jelly (bouncy)"),
 ];

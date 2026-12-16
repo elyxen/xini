@@ -101,12 +101,34 @@ impl App {
             };
             ui.cv.clear(CLEAR);
             let st = &self.st;
-            // появление: проявление узором группы (настройки → анимации) + всплытие
+            // появление: два раздельных движка — Новые плавные (Default / Jelly) или Legacy (узоры)
+            let smooth = st.set.smooth_anim();
+            let jelly = st.set.jelly_anim();
             let group = anim_group(&s.kind);
             let style = yami_px::gfx::Reveal::from_id(st.set.reveal_for(group, s.closing));
-            let (k, finished) = match s.kind {
-                SKind::Modal | SKind::Popup | SKind::Menu | SKind::Dim | SKind::Catcher | SKind::Osd | SKind::EditBar | SKind::Widget(_) | SKind::Dock | SKind::CurtainBadge => reveal_of(st, &s, group),
-                _ => (1.0, true),
+            let rise = rise_of(&s.kind, &st.set);
+            let moves = st.set.anims.get(group).map_or(true, |a| a.motion);
+            if s.kind == SKind::Modal && !s.closing {
+                crate::launcher::set_was_drawer(st.modal == Some(Modal::Launcher) && crate::launcher::is_drawer(st));
+            }
+            let is_drawer_modal = smooth
+                && s.kind == SKind::Modal
+                && ((st.modal == Some(Modal::Launcher) && crate::launcher::is_drawer(st))
+                    || (s.closing && st.modal.is_none() && crate::launcher::was_drawer()));
+
+            let (k, raw_t, finished) = if smooth {
+                match s.kind {
+                    SKind::Modal | SKind::Popup | SKind::Menu | SKind::Dim | SKind::Catcher | SKind::Osd | SKind::EditBar | SKind::Widget(_) | SKind::Dock | SKind::CurtainBadge => reveal_smooth(st, &s, group),
+                    _ => (1.0, 1.0, true),
+                }
+            } else {
+                match s.kind {
+                    SKind::Modal | SKind::Popup | SKind::Menu | SKind::Dim | SKind::Catcher | SKind::Osd | SKind::EditBar | SKind::Widget(_) | SKind::Dock | SKind::CurtainBadge => {
+                        let (k, fin) = reveal_of(st, &s, group);
+                        (k, if fin { 1.0 } else { k }, fin)
+                    }
+                    _ => (1.0, 1.0, true),
+                }
             };
             if !finished {
                 ui.anim = true;
@@ -114,41 +136,134 @@ impl App {
             if s.closing && finished {
                 done_closing = true;
             }
-            let rise = match s.kind {
-                SKind::Modal | SKind::Popup => 12,
-                SKind::Widget(_) => crate::widgets::RISE,
-                SKind::Osd | SKind::EditBar | SKind::Dock | SKind::CurtainBadge => 8,
-                SKind::Menu => 4,
-                _ => 0,
-            };
-            ui.cv.opacity = (0.35 + 0.65 * k).min(1.0);
-            // без движения — сразу на своём месте, только проявление
-            let moves = st.set.anims.get(group).map_or(true, |a| a.motion);
-            if s.kind == SKind::Modal && !s.closing {
-                crate::launcher::set_was_drawer(st.modal == Some(Modal::Launcher) && crate::launcher::is_drawer(st));
-            }
-            let is_drawer_modal = s.kind == SKind::Modal
-                && ((st.modal == Some(Modal::Launcher) && crate::launcher::is_drawer(st))
-                    || (s.closing && st.modal.is_none() && crate::launcher::was_drawer()));
+
+            let panel_alpha: f32;
             if is_drawer_modal {
-                let raw_t = if !st.set.anim() || !moves {
+                let d_t = if !moves {
                     1.0_f32
                 } else {
-                    let base_ms = if s.closing { 220.0_f32 } else { 340.0_f32 };
+                    let base_ms = if jelly {
+                        if s.closing { 240.0_f32 } else { 440.0_f32 }
+                    } else if s.closing {
+                        210.0_f32
+                    } else {
+                        320.0_f32
+                    };
                     let dur = (base_ms * st.set.anim_speed.max(0.1)).max(40.0);
                     (s.born.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0)
                 };
-                if raw_t < 1.0 {
+                if d_t < 1.0 {
                     ui.anim = true;
                     done_closing = false;
                 } else if s.closing {
                     done_closing = true;
                     crate::launcher::set_was_drawer(false);
                 }
-                crate::launcher::set_drawer_anim(raw_t, s.closing);
+                crate::launcher::set_drawer_anim(d_t, s.closing);
+                panel_alpha = if s.closing {
+                    (1.0 - d_t * d_t).clamp(0.0, 1.0)
+                } else {
+                    let a = (d_t * 1.45).min(1.0);
+                    0.30 + 0.70 * (1.0 - (1.0 - a).powi(4))
+                };
                 ui.cv.opacity = 1.0;
                 ui.cv.oy = 0;
+            } else if smooth && s.kind == SKind::Popup {
+                // Bar-edge curtain unfurl/retract at full glass tint (opacity = 1.0):
+                // in Jelly mode, bounces cleanly into the 18px overshoot headroom without clipping or bar overlap!
+                crate::launcher::set_drawer_anim(1.0, false);
+                panel_alpha = 1.0;
+                ui.cv.opacity = 1.0;
+                let ph = (s.h - rise).max(1);
+                if !moves {
+                    ui.cv.oy = if jelly && st.set.bar_pos == "bottom" { rise } else { 0 };
+                } else if jelly {
+                    match st.set.bar_pos.as_str() {
+                        "bottom" => {
+                            let d = ((1.0 - k) * ph as f32).round() as i32;
+                            ui.cv.oy = (rise + d).max(0);
+                        }
+                        "left" => {
+                            let d = ((1.0 - k) * s.w as f32).round() as i32;
+                            ui.cv.ox = (-d).min(0);
+                        }
+                        "right" => {
+                            let d = ((1.0 - k) * s.w as f32).round() as i32;
+                            ui.cv.ox = d.max(0);
+                        }
+                        _ => {
+                            let d = ((1.0 - k) * ph as f32).round() as i32;
+                            ui.cv.oy = (-d).min(rise);
+                        }
+                    }
+                } else {
+                    match st.set.bar_pos.as_str() {
+                        "bottom" => ui.cv.oy = ((1.0 - k) * s.h as f32).round() as i32,
+                        "left" => ui.cv.ox = -((1.0 - k) * s.w as f32).round() as i32,
+                        "right" => ui.cv.ox = ((1.0 - k) * s.w as f32).round() as i32,
+                        _ => ui.cv.oy = -((1.0 - k) * s.h as f32).round() as i32,
+                    }
+                }
+            } else if smooth && s.kind == SKind::Dock {
+                // Edge slide at full glass tint; in Jelly mode overshoots smoothly into dock SPARE headroom
+                crate::launcher::set_drawer_anim(1.0, false);
+                panel_alpha = 1.0;
+                ui.cv.opacity = 1.0;
+                if !moves {
+                    ui.cv.oy = rise;
+                } else {
+                    let travel = (st.set.dock_size + 36) as f32;
+                    let off = ((1.0 - k) * travel).round() as i32;
+                    let off = if jelly { off.max(-14) } else { off.max(0) };
+                    match s.anchor_side.as_str() {
+                        "top" => ui.cv.oy = (rise - off).max(0),
+                        "left" => {
+                            ui.cv.ox = -off;
+                            ui.cv.oy = rise;
+                        }
+                        "right" => {
+                            ui.cv.ox = off;
+                            ui.cv.oy = rise;
+                        }
+                        _ => ui.cv.oy = rise + off,
+                    }
+                }
+            } else if smooth {
+                crate::launcher::set_drawer_anim(1.0, false);
+                panel_alpha = if s.closing {
+                    (1.0 - raw_t * raw_t).clamp(0.0, 1.0)
+                } else {
+                    let a = (raw_t * 1.35).min(1.0);
+                    0.28 + 0.72 * (1.0 - (1.0 - a).powi(3))
+                };
+                ui.cv.opacity = panel_alpha;
+                if jelly {
+                    if !moves {
+                        ui.cv.oy = if s.kind == SKind::Modal { 14 } else { rise / 2 };
+                    } else if s.kind == SKind::Modal {
+                        // Rest at oy=14 so +14px upward jelly overshoot never clips the top edge
+                        let rest = 14;
+                        let travel = (rise - rest) as f32;
+                        ui.cv.oy = (rest + ((1.0 - k) * travel).round() as i32).clamp(0, rise);
+                    } else {
+                        // Menus & OSD rest centered in rise headroom so jelly bounce never clips
+                        let rest = rise / 2;
+                        ui.cv.oy = (rest - ((1.0 - k) * rest as f32).round() as i32).clamp(0, rise);
+                    }
+                } else if !moves {
+                    ui.cv.oy = if s.kind == SKind::Modal { 0 } else { rise };
+                } else if s.kind == SKind::Modal {
+                    // Centered modals glide smoothly UP on open, DOWN on close
+                    ui.cv.oy = ((1.0 - k) * rise as f32).round() as i32;
+                } else {
+                    // Menus & OSD glide cleanly
+                    ui.cv.oy = rise - ((1.0 - k) * rise as f32).round() as i32;
+                }
             } else {
+                // Pure Legacy engine: zero smooth curves, zero jelly, zero drawer choreography
+                crate::launcher::set_drawer_anim(1.0, false);
+                panel_alpha = (0.35 + 0.65 * k).min(1.0);
+                ui.cv.opacity = panel_alpha;
                 ui.cv.oy = if moves { rise - ((1.0 - k) * rise as f32).round() as i32 } else { rise };
             }
             let (w, h) = (s.w, s.h - rise);
@@ -157,9 +272,10 @@ impl App {
                 SKind::Bar => crate::bar::draw(&mut ui, st, &s.output, w, h),
                 SKind::Dim => {
                     // затемнение цветом фона темы, а не чёрным: стол остаётся виден
-                    let a = if st.modal == Some(crate::app::Modal::Launcher) {
+                    let dm = if smooth && s.closing { st.closing_modal } else { st.modal };
+                    let a = if dm == Some(crate::app::Modal::Launcher) {
                         st.set.launcher_dim
-                    } else if matches!(st.modal, Some(crate::app::Modal::Settings | crate::app::Modal::Walls)) {
+                    } else if matches!(dm, Some(crate::app::Modal::Settings | crate::app::Modal::Walls)) {
                         st.set.dim * 0.7
                     } else {
                         st.set.dim
@@ -169,17 +285,35 @@ impl App {
                     ui.cv.clear(st.t.bg.alpha(a * k));
                 }
                 SKind::Catcher => {}
-                SKind::Modal => match st.modal {
-                    Some(Modal::Launcher) => crate::launcher::draw(&mut ui, st, w, h),
-                    Some(Modal::Power) => crate::power::draw(&mut ui, st, w, h),
-                    Some(Modal::Settings) => crate::settings::draw(&mut ui, st, w, h),
-                    Some(Modal::Reply) => crate::reply::draw(&mut ui, st, w, h),
-                    Some(Modal::Walls) => crate::walls::draw(&mut ui, st, w, h),
-                    None if is_drawer_modal => crate::launcher::draw(&mut ui, st, w, h),
-                    None => {}
-                },
-                SKind::Popup => crate::popups::draw(&mut ui, st, w, h),
-                SKind::Menu => crate::menu::draw(&mut ui, st, w, h),
+                SKind::Modal => {
+                    let modal = if smooth && s.closing { st.closing_modal } else { st.modal };
+                    match modal {
+                        Some(Modal::Launcher) => crate::launcher::draw(&mut ui, st, w, h),
+                        Some(Modal::Power) => crate::power::draw(&mut ui, st, w, h),
+                        Some(Modal::Settings) => crate::settings::draw(&mut ui, st, w, h),
+                        Some(Modal::Reply) => crate::reply::draw(&mut ui, st, w, h),
+                        Some(Modal::Walls) => crate::walls::draw(&mut ui, st, w, h),
+                        None if is_drawer_modal => crate::launcher::draw(&mut ui, st, w, h),
+                        None => {}
+                    }
+                    if s.closing {
+                        ui.zones.clear();
+                    }
+                }
+                SKind::Popup => {
+                    if smooth && s.closing {
+                        crate::popups::draw_closing(&mut ui, st, w, h);
+                    } else {
+                        crate::popups::draw(&mut ui, st, w, h);
+                    }
+                }
+                SKind::Menu => {
+                    if smooth && s.closing {
+                        crate::menu::draw_closing(&mut ui, st, w, h);
+                    } else {
+                        crate::menu::draw(&mut ui, st, w, h);
+                    }
+                }
                 SKind::Notifs => crate::notif::draw(&mut ui, st, w, h),
                 SKind::Osd => crate::notif::draw_osd(&mut ui, st, w, h),
                 SKind::Widget(wid) => crate::widgets::draw(&mut ui, st, *wid, w, h),
@@ -192,22 +326,38 @@ impl App {
                 SKind::Curtain => crate::curtain::draw(&mut ui, st, &s.output, w, h),
                 SKind::CurtainBadge => crate::curtain::draw_badge(&mut ui, w, h),
             }
+            if smooth && s.kind == SKind::Popup && k < 0.999 && k > 0.02 {
+                let (ox0, oy0) = (ui.cv.ox, ui.cv.oy);
+                ui.cv.ox = 0;
+                ui.cv.oy = 0;
+                let edge = match st.set.bar_pos.as_str() {
+                    "bottom" => R::new(2, (s.h - 2).max(0), (s.w - 10).max(0), 2),
+                    "left" => R::new(0, 2, 2, (s.h - 10).max(0)),
+                    "right" => R::new((s.w - 8).max(0), 2, 2, (s.h - 10).max(0)),
+                    _ => R::new(2, 0, (s.w - 10).max(0), 2),
+                };
+                ui.cv.fill(edge, st.t.red);
+                ui.cv.ox = ox0;
+                ui.cv.oy = oy0;
+            }
             // развёртка — только панели: не обои, не оверлей скриншота, не шторка
             if st.set.scanlines && !matches!(s.kind, SKind::Dim | SKind::Catcher | SKind::Wall | SKind::EditGrid | SKind::Curtain | SKind::CurtainBadge | SKind::DockEdge | SKind::Title(_) | SKind::Grip(_)) {
                 ui.cv.scanlines(if st.t.light { 0.06 } else { 0.22 });
             }
-            if k < 1.0 && !matches!(s.kind, SKind::Dim | SKind::Catcher) && !is_drawer_modal {
+            // Узоры проявления (dither/scan/noise/wipe/blocks) — строго только в Legacy-режиме
+            if !smooth && k < 1.0 && !matches!(s.kind, SKind::Dim | SKind::Catcher) {
                 ui.cv.dissolve_as(k, 2, style, st.set.reveal_grain);
             }
-            // размытие — с первой трети проявления (#18: раньше ждало конца анимации и появлялось
-            // рывком): под почти пустыми клетками ещё не нужно, дальше идёт вместе с панелью
-            // (прямоугольники размытия сдвигаются с её всплытием); при закрытии гаснет так же
-            blur = if !st.set.blur_on() || k < 0.35 {
+            // В новом плавном режиме размытие движется вместе с панелью от 1-го кадра открытия
+            // и остаётся на ней во время закрытия, пока панель видима (panel_alpha >= 0.20),
+            // исчезая лишь в самом конце затухания — без рывка и без висячего пятна.
+            let blur_ok = if smooth { panel_alpha >= 0.20 } else { k >= 0.35 };
+            let mut raw_blur = if !st.set.blur_on() || !blur_ok {
                 vec![]
             } else if let SKind::Title(_) = s.kind {
                 s.input.clone().unwrap_or_else(|| vec![R::new(0, 0, s.w, s.h)])
             } else if s.kind == SKind::Dim
-                && st.modal == Some(Modal::Launcher)
+                && (if smooth && s.closing { st.closing_modal } else { st.modal }) == Some(Modal::Launcher)
                 && !st.launcher.clip
                 && st.set.launcher_layout == "float"
                 && st.set.launcher_dim > 0.005
@@ -216,6 +366,12 @@ impl App {
             } else {
                 std::mem::take(&mut ui.cv.blur)
             };
+            let bounds = R::new(0, 0, s.w, s.h);
+            for q in &mut raw_blur {
+                *q = q.inter(&bounds);
+            }
+            raw_blur.retain(|q| !q.empty());
+            blur = raw_blur;
             s.zones = std::mem::take(&mut ui.zones);
             s.anim = ui.anim;
         }
@@ -280,6 +436,16 @@ impl App {
             s.release_pool = true;
         }
         if done_closing {
+            match s.kind {
+                SKind::Modal => {
+                    if let Some(m) = self.st.closing_modal.take() {
+                        self.finish_closing_modal(m);
+                    }
+                }
+                SKind::Popup => self.st.closing_popup = None,
+                SKind::Menu => self.st.closing_menu = None,
+                _ => {}
+            }
             return;
         }
         let curtain = (s.kind == SKind::Curtain).then(|| s.output.clone());
@@ -330,4 +496,103 @@ pub fn reveal_of(st: &State, s: &Surf, group: &str) -> (f32, bool) {
     // открытие: быстро и мягко садится (ease-out cubic); закрытие: разгоняется (ease-in)
     let k = if s.closing { 1.0 - t * t } else { 1.0 - (1.0 - t).powi(3) };
     (k, t >= 1.0)
+}
+
+/// Damped spring for Jelly open: overshoots ~13% then settles cleanly to exact 1.0.
+pub fn jelly_spring(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let decay = (-5.8 * t).exp();
+    let raw = 1.0 - decay * (t * std::f32::consts::TAU * 1.45).cos();
+    let end_fade = ((t - 0.86) / 0.14).clamp(0.0, 1.0);
+    raw * (1.0 - end_fade) + end_fade
+}
+
+/// Playful anticipation bump then snappy tuck-away for Jelly close (1.0 -> ~1.06 -> 0.0).
+pub fn jelly_close(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let c1 = 1.45_f32;
+    let c3 = c1 + 1.0;
+    let back = c3 * t * t * t - c1 * t * t;
+    (1.0 - back).clamp(0.0, 1.14)
+}
+
+/// Damped sine oscillation for Jelly squash-and-stretch (0.0 at t=0 and t=1).
+pub fn jelly_wobble(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 || t >= 1.0 {
+        return 0.0;
+    }
+    let env = (-4.8 * t).exp() * (1.0 - t);
+    env * (t * std::f32::consts::TAU * 1.85).sin()
+}
+
+pub fn rise_of(k: &SKind, s: &crate::config::Settings) -> i32 {
+    if s.smooth_anim() {
+        let jelly = s.jelly_anim();
+        match k {
+            SKind::Modal => 40,
+            SKind::Popup => if jelly { 18 } else { 0 },
+            SKind::Widget(_) => crate::widgets::RISE,
+            SKind::Osd | SKind::EditBar | SKind::CurtainBadge => 24,
+            SKind::Dock => 8,
+            SKind::Menu => 20,
+            _ => 0,
+        }
+    } else {
+        match k {
+            SKind::Modal | SKind::Popup => 12,
+            SKind::Widget(_) => crate::widgets::RISE,
+            SKind::Osd | SKind::EditBar | SKind::Dock | SKind::CurtainBadge => 8,
+            SKind::Menu => 4,
+            _ => 0,
+        }
+    }
+}
+
+pub fn reveal_smooth(st: &State, s: &Surf, group: &str) -> (f32, f32, bool) {
+    if !st.set.anim() {
+        return (if s.closing { 0.0 } else { 1.0 }, 1.0, true);
+    }
+    let speed = st.set.anim_speed.max(0.1);
+    let jelly = st.set.jelly_anim();
+    if jelly {
+        let dur = if s.closing {
+            (st.set.anim_ms(group) * 1.05).max(210.0 * speed).max(40.0)
+        } else {
+            (st.set.anim_ms(group) * 1.75).max(360.0 * speed).max(40.0)
+        };
+        let raw = (s.born.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0);
+        let k = if s.closing { jelly_close(raw) } else { jelly_spring(raw) };
+        return (k, raw, raw >= 1.0);
+    }
+    let (dur, k_quint) = if s.kind == SKind::Popup {
+        let d = if s.closing {
+            (st.set.anim_ms(group) * 0.90).max(175.0 * speed).max(40.0)
+        } else {
+            (st.set.anim_ms(group) * 1.35).max(250.0 * speed).max(40.0)
+        };
+        (d, true)
+    } else {
+        let d = if s.closing {
+            (st.set.anim_ms(group) * 0.85).max(150.0 * speed).max(40.0)
+        } else {
+            (st.set.anim_ms(group) * 1.25).max(200.0 * speed).max(40.0)
+        };
+        (d, false)
+    };
+    let raw = (s.born.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0);
+    let k = if s.closing {
+        if k_quint { 1.0 - raw.powi(3) } else { 1.0 - raw * raw }
+    } else if k_quint {
+        1.0 - (1.0 - raw).powi(5)
+    } else {
+        1.0 - (1.0 - raw).powi(4)
+    };
+    (k, raw, raw >= 1.0)
 }

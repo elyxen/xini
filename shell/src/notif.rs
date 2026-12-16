@@ -85,8 +85,18 @@ impl Notifs {
 
 /// сколько уходит карточка, с (0 — сразу): закрытие группы «уведомления»
 pub fn leave_s(s: &crate::config::Settings) -> f32 {
-    let on = s.anim() && s.anim_close && s.reveal_for("notifs", true) != "none";
-    if on { s.anim_ms("notifs") * 0.7 / 1000.0 } else { 0.0 }
+    let smooth = s.smooth_anim();
+    let jelly = s.jelly_anim();
+    let on = s.anim() && s.anim_close && (smooth || s.reveal_for("notifs", true) != "none");
+    if !on {
+        return 0.0;
+    }
+    let ms = if jelly {
+        (s.anim_ms("notifs") * 1.15).max(210.0 * s.anim_speed.max(0.1))
+    } else {
+        s.anim_ms("notifs") * if smooth { 0.72 } else { 0.7 }
+    };
+    ms / 1000.0
 }
 
 /// высота карточки
@@ -121,26 +131,64 @@ pub fn draw(ui: &mut Ui, st: &State, _w: i32, _h: i32) {
     for id in &st.notifs.popups {
         let Some(n) = st.notifs.get(*id) else { continue };
         let ch = card_h(ui.f, n);
-        // въезд справа ступенями по 8 px и проявление узором группы «уведомления»; уход — наоборот
+        // строго раздельные движки: новый плавный (Default / Jelly, без узоров) или legacy (4 ступени + узор)
         let leaving = st.notifs.leaving_since(n.id);
-        let style = st.set.reveal_for("notifs", leaving.is_some());
-        let k = if !st.set.anim() || style == "none" {
-            if leaving.is_some() { 0.0 } else { 1.0 }
-        } else if let Some(at) = leaving {
-            let t = (at.elapsed().as_secs_f32() / st.notifs.leave_s.max(0.01)).min(1.0);
-            1.0 - t * t
-        } else {
-            (n.born.elapsed().as_secs_f32() * 1000.0 / st.set.anim_ms("notifs")).min(1.0)
-        };
-        let step = (k * 4.0).ceil() / 4.0;
-        if k < 1.0 {
-            ui.anim = true;
-        }
+        let smooth = st.set.smooth_anim();
+        let jelly = st.set.jelly_anim();
         let moves = st.set.anims.get("notifs").map_or(true, |a| a.motion);
-        let x0 = if moves { 48 - ((step * 48.0 / 8.0).round() as i32) * 8 + 4 } else { 4 };
-        let pixel = !matches!(style, "fade" | "none");
-        ui.cv.opacity = if pixel { (0.35 + 0.65 * k).min(1.0) } else { step };
+        let (x0, legacy_dissolve) = if smooth {
+            let (k, raw_t) = if let Some(at) = leaving {
+                let t = (at.elapsed().as_secs_f32() / st.notifs.leave_s.max(0.01)).min(1.0);
+                let k = if jelly { crate::render::jelly_close(t) } else { 1.0 - t.powi(3) };
+                (k, t)
+            } else {
+                let dur = if jelly {
+                    (st.set.anim_ms("notifs") * 1.85).max(340.0 * st.set.anim_speed.max(0.1)).max(40.0)
+                } else {
+                    (st.set.anim_ms("notifs") * 1.30).max(40.0)
+                };
+                let t = (n.born.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0);
+                let k = if jelly { crate::render::jelly_spring(t) } else { 1.0 - (1.0 - t).powi(5) };
+                (k, t)
+            };
+            if raw_t < 1.0 {
+                ui.anim = true;
+            }
+            // Slide cleanly off the screen edge at full glass tint (opacity = 1.0, zero bright yellow blur bleed)
+            let rest_x = if jelly { 14 } else { 4 };
+            let x0 = if !moves {
+                rest_x
+            } else if st.set.notif_pos.ends_with("left") {
+                let off = ((1.0 - k) * (W + 16) as f32).round() as i32;
+                (rest_x - off).min(52)
+            } else {
+                let off = ((1.0 - k) * (W + 42) as f32).round() as i32;
+                (rest_x + off).max(0)
+            };
+            ui.cv.opacity = 1.0;
+            (x0, None)
+        } else {
+            let style = st.set.reveal_for("notifs", leaving.is_some());
+            let k = if !st.set.anim() || style == "none" {
+                if leaving.is_some() { 0.0 } else { 1.0 }
+            } else if let Some(at) = leaving {
+                let t = (at.elapsed().as_secs_f32() / st.notifs.leave_s.max(0.01)).min(1.0);
+                1.0 - t * t
+            } else {
+                (n.born.elapsed().as_secs_f32() * 1000.0 / st.set.anim_ms("notifs")).min(1.0)
+            };
+            let step = (k * 4.0).ceil() / 4.0;
+            if k < 1.0 {
+                ui.anim = true;
+            }
+            let x0 = if moves { 48 - ((step * 48.0 / 8.0).round() as i32) * 8 + 4 } else { 4 };
+            let pixel = !matches!(style, "fade" | "none");
+            ui.cv.opacity = if pixel { (0.35 + 0.65 * k).min(1.0) } else { step };
+            let diss = (pixel && k < 1.0).then_some((k, style));
+            (x0, diss)
+        };
         let z0 = ui.zones.len();
+        let b0 = ui.cv.blur.len();
         let r = R::new(x0, y, W, ch);
         let hov = ui.hover(r);
         ui.cv.pxbox(r, &BoxStyle::new(t.glass_panel(), if n.critical { t.ember } else if hov { t.red } else { t.border }).shadow(4));
@@ -158,12 +206,15 @@ pub fn draw(ui: &mut Ui, st: &State, _w: i32, _h: i32) {
         }
         ui.zone(r, Act::NotifClick(n.id), Cur::Pointer);
         draw_card(ui, n, R::new(r.x + 14, r.y + 8, r.w - 24, r.h - 16), true);
-        if pixel && k < 1.0 {
+        if let Some((k, style)) = legacy_dissolve {
             ui.cv.dissolve_rect_as(R::new(r.x - 4, r.y - 4, r.w + 12, r.h + 12), k, 2, yami_px::gfx::Reveal::from_id(style), st.set.reveal_grain);
         }
         // уходящая карточка уже не ловит нажатий
         if leaving.is_some() {
             ui.zones.truncate(z0);
+            if smooth && ui.cv.opacity < 0.20 {
+                ui.cv.blur.truncate(b0);
+            }
         }
         y += ch + 8;
     }
@@ -469,7 +520,8 @@ impl App {
                 mr = br + 12;
             }
             let margin = (mt, mr, mb, ml);
-            let id = self.mk(SKind::Osd, &out, Layer::Overlay, "yami-osd", anchor, (308, 64 + 8), margin, -1, KeyboardInteractivity::None);
+            let rise = crate::render::rise_of(&SKind::Osd, &self.st.set);
+            let id = self.mk(SKind::Osd, &out, Layer::Overlay, "yami-osd", anchor, (308, 64 + rise), margin, -1, KeyboardInteractivity::None);
             if let Some(s) = self.surfs.get(&id) {
                 if let Ok(r) = smithay_client_toolkit::compositor::Region::new(&self.compositor) {
                     s.layer.wl_surface().set_input_region(Some(r.wl_region()));

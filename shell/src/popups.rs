@@ -77,13 +77,23 @@ pub fn size(kind: &str, st: &State) -> (i32, i32) {
 
 pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let Some(p) = &st.popup else { return };
+    draw_inner(ui, st, p.kind, w, h);
+}
+
+pub fn draw_closing(ui: &mut Ui, st: &State, w: i32, h: i32) {
+    let Some(p) = &st.closing_popup else { return };
+    draw_inner(ui, st, p.kind, w, h);
+    ui.zones.clear();
+}
+
+fn draw_inner(ui: &mut Ui, st: &State, kind: &'static str, w: i32, h: i32) {
     let fr = R::new(0, 0, w - 6, h - 6);
     ui.frame(fr, true);
     // «язычок» к модулю бара
     let t = ui.t;
     ui.cv.fill(R::new(2, 0, fr.w - 4, 2), t.red);
     let body = R::new(16, 12, fr.w - 32, fr.h - 24);
-    match p.kind {
+    match kind {
         "cal" => cal(ui, st, body),
         "sound" => crate::xini_sound::draw(ui, st, body),
         "media" => crate::xini_sound::draw(ui, st, body),

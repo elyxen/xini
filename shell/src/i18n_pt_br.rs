@@ -1202,4 +1202,11 @@ const PT_BR: &[(&str, &str)] = &[
     ("enable it in Settings → Desktop → Plugins", "ative em Configurações → Área de trabalho → Plugins"),
     ("plugin executable not found", "executável do plugin não encontrado"),
     ("Studio", "Estúdio"),
+    ("smooth animations", "animações suaves"),
+    ("off — classic low-end mode", "desligado — modo clássico leve"),
+    ("legacy (low-end)", "legado (leve)"),
+    ("new (smooth)", "novo (suave)"),
+    ("patterns & cells are legacy-only", "padrões e células só no modo legado"),
+    ("default (smooth)", "padrão (suave)"),
+    ("jelly (bouncy)", "gelatina (elástico)"),
 ];
