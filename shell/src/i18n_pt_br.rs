@@ -1224,4 +1224,6 @@ const PT_BR: &[(&str, &str)] = &[
     ("unlock", "desbloq."),
     ("default", "padrão"),
     ("empty + Enter restores default", "vazio + Enter restaura o padrão"),
+    ("workspace animation", "animação de espaços"),
+    ("taskbar animation", "animação da barra de tarefas"),
 ];

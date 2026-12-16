@@ -1086,4 +1086,6 @@ const PAIRS: &[(&str, &str)] = &[
     ("разблок.", "unlock"),
     ("сброс", "default"),
     ("пусто + Enter — вернуть по умолчанию", "empty + Enter restores default"),
+    ("анимация столов", "workspace animation"),
+    ("анимация задач", "taskbar animation"),
 ];

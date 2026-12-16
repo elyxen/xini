@@ -154,6 +154,8 @@ impl App {
                         return true;
                     }
                     "anim_smooth" => s.anim_smooth = !s.anim_smooth,
+                    "bar_ws_anim" => s.bar_ws_anim = !s.bar_ws_anim,
+                    "bar_task_anim" => s.bar_task_anim = !s.bar_task_anim,
                     "scanlines" => s.scanlines = !s.scanlines,
                     "lock_sleep" => s.lock_sleep = !s.lock_sleep,
                     "osd_bright" => s.osd_bright = !s.osd_bright,

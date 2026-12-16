@@ -147,6 +147,10 @@ pub struct Settings {
     pub anim_smooth: bool,
     /// тип новой плавной анимации: default | jelly
     pub anim_style: String,
+    /// плавная анимация переключения рабочих столов на баре
+    pub bar_ws_anim: bool,
+    /// плавная анимация панели задач на баре (фокус, появление, сдвиг)
+    pub bar_task_anim: bool,
     /// свои анимации групп панелей (ANIM_GROUPS); нет ключа — как везде
     pub anims: std::collections::BTreeMap<String, Anim>,
     /// строки развёртки поверх панелей шелла
@@ -574,6 +578,8 @@ impl Default for Settings {
             anim_close: true,
             anim_smooth: true,
             anim_style: "default".into(),
+            bar_ws_anim: true,
+            bar_task_anim: true,
             anims: Default::default(),
             scanlines: false,
             lite: false,

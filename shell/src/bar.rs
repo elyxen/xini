@@ -11,6 +11,68 @@ use crate::icons;
 use crate::theme::CLEAR;
 use crate::ui::{Act, Cur, Tone, Ui};
 
+// ── плавные анимации панели: рабочие столы и панель задач ────────────────────
+#[derive(Clone, Default)]
+struct WsAnimState {
+    active_id: Option<u64>,
+    from_pos: f32,
+    to_pos: f32,
+    started: Option<std::time::Instant>,
+    last_pos: std::collections::HashMap<u64, f32>,
+}
+
+#[derive(Clone)]
+struct TaskItemAnim {
+    from_pos: f32,
+    to_pos: f32,
+    from_len: f32,
+    to_len: f32,
+    move_at: Option<std::time::Instant>,
+    born: std::time::Instant,
+    delay_ms: f32,
+}
+
+#[derive(Clone, Default)]
+struct TaskBarAnimState {
+    active_ws: Option<u64>,
+    focused_id: Option<u64>,
+    focus_from: (f32, f32),
+    focus_to: (f32, f32),
+    focus_at: Option<std::time::Instant>,
+    items: std::collections::HashMap<u64, TaskItemAnim>,
+}
+
+thread_local! {
+    static WS_BAR_ANIM: std::cell::RefCell<std::collections::HashMap<String, WsAnimState>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static TASK_BAR_ANIM: std::cell::RefCell<std::collections::HashMap<String, TaskBarAnimState>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[inline]
+fn bar_ease(st: &State, t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if st.set.jelly_anim() {
+        crate::render::jelly_spring(t)
+    } else if st.set.smooth_anim() {
+        1.0 - (1.0 - t).powi(5)
+    } else {
+        1.0 - (1.0 - t).powi(3)
+    }
+}
+
+#[inline]
+fn bar_anim_dur(st: &State, base_ms: f32) -> f32 {
+    let mult = if st.set.jelly_anim() {
+        1.35
+    } else if st.set.smooth_anim() {
+        1.0
+    } else {
+        0.72
+    };
+    (base_ms * mult * st.set.anim_speed.max(0.1)).max(40.0)
+}
+
 const H: i32 = BAR_H;
 
 /// тень плашки бара (плавает или уже экрана), px
@@ -258,26 +320,124 @@ fn module(ui: &mut Ui, st: &State, out: &str, m: &str, x: i32, measure: bool) ->
             if measure {
                 return w.max(0);
             }
-            let mut wx = x;
-            for ws in list {
-                let r = R::new(wx, cy - 11, 22, 22);
+            let anim_on = st.set.anim() && st.set.bar_ws_anim;
+            if !anim_on {
+                let mut wx = x;
+                for ws in list {
+                    let r = R::new(wx, cy - 11, 22, 22);
+                    let busy = st.niri.has_windows(ws.id);
+                    let hov = ui.hover(r);
+                    let fill = if ws.active { t.red } else if hov { t.surface_hi } else if busy { t.surface } else { CLEAR };
+                    let outline = if ws.urgent || ws.active { t.ember } else if busy { t.border } else { t.border.fade(0.5) };
+                    // срочный стол мигает
+                    let blink = ws.urgent && !ws.active && (st.started.elapsed().as_millis() / 400) % 2 == 1;
+                    if !blink {
+                        ui.cv.pxbox(r, &BoxStyle::new(fill, outline).bevel(ws.active || busy).shadow(if ws.active { 2 } else { 0 }));
+                        let label = ws.name.as_ref().and_then(|n| n.chars().next()).map(|c| c.to_string()).unwrap_or_else(|| ws.idx.to_string());
+                        let c = if ws.active { t.on_accent } else if busy { t.text } else { t.text_faint };
+                        ui.text_center(PX, r, &label, c);
+                    }
+                    if ws.urgent && !ws.active {
+                        ui.anim = true;
+                    }
+                    ui.zone(r, Act::Ws(ws.id), Cur::Pointer);
+                    wx += 26;
+                }
+                return w;
+            }
+
+            let dur = bar_anim_dur(st, 210.0);
+            let active_slot = list.iter().enumerate().find(|(_, ws)| ws.active).map(|(i, ws)| (ws.id, (x + i as i32 * 26) as f32));
+            let pill_rect: Option<R> = WS_BAR_ANIM.with(|cell| {
+                let mut map = cell.borrow_mut();
+                let state = map.entry(format!("h:{out}")).or_default();
+                let mut cur_pos = active_slot.map(|(_, p)| p);
+                if let Some((aid, target_x)) = active_slot {
+                    if state.active_id != Some(aid) {
+                        if let Some(prev_id) = state.active_id {
+                            let prev_x = if let Some(at) = state.started {
+                                let raw = (at.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0);
+                                let k = bar_ease(st, raw);
+                                state.from_pos + (state.to_pos - state.from_pos) * k
+                            } else {
+                                state.last_pos.get(&prev_id).copied().unwrap_or(state.to_pos)
+                            };
+                            state.from_pos = prev_x;
+                            state.to_pos = target_x;
+                            state.started = Some(std::time::Instant::now());
+                        } else {
+                            state.from_pos = target_x;
+                            state.to_pos = target_x;
+                            state.started = None;
+                        }
+                        state.active_id = Some(aid);
+                    } else if (state.to_pos - target_x).abs() > 0.5 {
+                        state.from_pos = target_x;
+                        state.to_pos = target_x;
+                        state.started = None;
+                    }
+                }
+                state.last_pos.clear();
+                for (i, ws) in list.iter().enumerate() {
+                    state.last_pos.insert(ws.id, (x + i as i32 * 26) as f32);
+                }
+                if let Some(at) = state.started {
+                    let raw = (at.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0);
+                    let k = bar_ease(st, raw);
+                    let px = state.from_pos + (state.to_pos - state.from_pos) * k;
+                    let dist = (state.to_pos - state.from_pos).abs();
+                    let stretch_mul = if st.set.jelly_anim() { 0.34 } else { 0.24 };
+                    let stretch = ((raw * std::f32::consts::PI).sin() * dist * stretch_mul).min(18.0);
+                    let pw = (22.0 + stretch).round() as i32;
+                    let left = (px - stretch * 0.5).round() as i32;
+                    let clamped_x = left.clamp(x - 2, (x + w - pw + 2).max(x - 2));
+                    if raw < 1.0 {
+                        ui.anim = true;
+                    } else {
+                        state.started = None;
+                        state.from_pos = state.to_pos;
+                    }
+                    Some(R::new(clamped_x, cy - 11, pw, 22))
+                } else {
+                    cur_pos.take().map(|px| R::new(px.round() as i32, cy - 11, 22, 22))
+                }
+            });
+
+            // Pass 1: inactive/busy/hover slot frames + click zones
+            for (i, ws) in list.iter().enumerate() {
+                let r = R::new(x + i as i32 * 26, cy - 11, 22, 22);
                 let busy = st.niri.has_windows(ws.id);
                 let hov = ui.hover(r);
-                let fill = if ws.active { t.red } else if hov { t.surface_hi } else if busy { t.surface } else { CLEAR };
-                let outline = if ws.urgent || ws.active { t.ember } else if busy { t.border } else { t.border.fade(0.5) };
-                // срочный стол мигает
                 let blink = ws.urgent && !ws.active && (st.started.elapsed().as_millis() / 400) % 2 == 1;
                 if !blink {
-                    ui.cv.pxbox(r, &BoxStyle::new(fill, outline).bevel(ws.active || busy).shadow(if ws.active { 2 } else { 0 }));
-                    let label = ws.name.as_ref().and_then(|n| n.chars().next()).map(|c| c.to_string()).unwrap_or_else(|| ws.idx.to_string());
-                    let c = if ws.active { t.on_accent } else if busy { t.text } else { t.text_faint };
-                    ui.text_center(PX, r, &label, c);
+                    let fill = if hov { t.surface_hi } else if busy { t.surface } else { CLEAR };
+                    let outline = if ws.urgent { t.ember } else if busy { t.border } else { t.border.fade(0.5) };
+                    ui.cv.pxbox(r, &BoxStyle::new(fill, outline).bevel(busy));
                 }
                 if ws.urgent && !ws.active {
                     ui.anim = true;
                 }
                 ui.zone(r, Act::Ws(ws.id), Cur::Pointer);
-                wx += 26;
+            }
+            // Pass 2: sliding/stretching active workspace pill
+            if let Some(pr) = pill_rect {
+                ui.cv.pxbox(pr, &BoxStyle::new(t.red, t.ember).bevel(true).shadow(2));
+            }
+            // Pass 3: labels on top with smooth accent contrast blend as pill passes over
+            for (i, ws) in list.iter().enumerate() {
+                let r = R::new(x + i as i32 * 26, cy - 11, 22, 22);
+                let busy = st.niri.has_windows(ws.id);
+                let blink = ws.urgent && !ws.active && (st.started.elapsed().as_millis() / 400) % 2 == 1;
+                if !blink {
+                    let label = ws.name.as_ref().and_then(|n| n.chars().next()).map(|c| c.to_string()).unwrap_or_else(|| ws.idx.to_string());
+                    let base_c = if busy { t.text } else { t.text_faint };
+                    let overlap = pill_rect.map(|pr| {
+                        let ov = (r.right().min(pr.right()) - r.x.max(pr.x)).max(0);
+                        (ov as f32 / r.w.max(1) as f32).clamp(0.0, 1.0)
+                    }).unwrap_or(if ws.active { 1.0 } else { 0.0 });
+                    let c = base_c.lerp(t.on_accent, overlap);
+                    ui.text_center(PX, r, &label, c);
+                }
             }
             w
         }
@@ -818,23 +978,118 @@ fn vmodule(ui: &mut Ui, st: &State, out: &str, m: &str, y: i32, measure: bool) -
             if measure {
                 return h;
             }
-            for (i, ws) in list.into_iter().enumerate() {
+            let anim_on = st.set.anim() && st.set.bar_ws_anim;
+            if !anim_on {
+                for (i, ws) in list.into_iter().enumerate() {
+                    let r = R::new(cx - 11, y + i as i32 * 26, 22, 22);
+                    let busy = st.niri.has_windows(ws.id);
+                    let hov = ui.hover(r);
+                    let fill = if ws.active { t.red } else if hov { t.surface_hi } else if busy { t.surface } else { CLEAR };
+                    let outline = if ws.urgent || ws.active { t.ember } else if busy { t.border } else { t.border.fade(0.5) };
+                    let blink = ws.urgent && !ws.active && (st.started.elapsed().as_millis() / 400) % 2 == 1;
+                    if !blink {
+                        ui.cv.pxbox(r, &BoxStyle::new(fill, outline).bevel(ws.active || busy).shadow(if ws.active { 2 } else { 0 }));
+                        let label = ws.name.as_ref().and_then(|n| n.chars().next()).map(|c| c.to_string()).unwrap_or_else(|| ws.idx.to_string());
+                        let c = if ws.active { t.on_accent } else if busy { t.text } else { t.text_faint };
+                        ui.text_center(PX, r, &label, c);
+                    }
+                    if ws.urgent && !ws.active {
+                        ui.anim = true;
+                    }
+                    ui.zone(r, Act::Ws(ws.id), Cur::Pointer);
+                }
+                return h;
+            }
+
+            let dur = bar_anim_dur(st, 210.0);
+            let active_slot = list.iter().enumerate().find(|(_, ws)| ws.active).map(|(i, ws)| (ws.id, (y + i as i32 * 26) as f32));
+            let pill_rect: Option<R> = WS_BAR_ANIM.with(|cell| {
+                let mut map = cell.borrow_mut();
+                let state = map.entry(format!("v:{out}")).or_default();
+                let mut cur_pos = active_slot.map(|(_, p)| p);
+                if let Some((aid, target_y)) = active_slot {
+                    if state.active_id != Some(aid) {
+                        if let Some(prev_id) = state.active_id {
+                            let prev_y = if let Some(at) = state.started {
+                                let raw = (at.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0);
+                                let k = bar_ease(st, raw);
+                                state.from_pos + (state.to_pos - state.from_pos) * k
+                            } else {
+                                state.last_pos.get(&prev_id).copied().unwrap_or(state.to_pos)
+                            };
+                            state.from_pos = prev_y;
+                            state.to_pos = target_y;
+                            state.started = Some(std::time::Instant::now());
+                        } else {
+                            state.from_pos = target_y;
+                            state.to_pos = target_y;
+                            state.started = None;
+                        }
+                        state.active_id = Some(aid);
+                    } else if (state.to_pos - target_y).abs() > 0.5 {
+                        state.from_pos = target_y;
+                        state.to_pos = target_y;
+                        state.started = None;
+                    }
+                }
+                state.last_pos.clear();
+                for (i, ws) in list.iter().enumerate() {
+                    state.last_pos.insert(ws.id, (y + i as i32 * 26) as f32);
+                }
+                if let Some(at) = state.started {
+                    let raw = (at.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0);
+                    let k = bar_ease(st, raw);
+                    let py = state.from_pos + (state.to_pos - state.from_pos) * k;
+                    let dist = (state.to_pos - state.from_pos).abs();
+                    let stretch_mul = if st.set.jelly_anim() { 0.34 } else { 0.24 };
+                    let stretch = ((raw * std::f32::consts::PI).sin() * dist * stretch_mul).min(18.0);
+                    let ph = (22.0 + stretch).round() as i32;
+                    let top = (py - stretch * 0.5).round() as i32;
+                    let clamped_y = top.clamp(y - 2, (y + h - ph + 2).max(y - 2));
+                    if raw < 1.0 {
+                        ui.anim = true;
+                    } else {
+                        state.started = None;
+                        state.from_pos = state.to_pos;
+                    }
+                    Some(R::new(cx - 11, clamped_y, 22, ph))
+                } else {
+                    cur_pos.take().map(|py| R::new(cx - 11, py.round() as i32, 22, 22))
+                }
+            });
+
+            for (i, ws) in list.iter().enumerate() {
                 let r = R::new(cx - 11, y + i as i32 * 26, 22, 22);
                 let busy = st.niri.has_windows(ws.id);
                 let hov = ui.hover(r);
-                let fill = if ws.active { t.red } else if hov { t.surface_hi } else if busy { t.surface } else { CLEAR };
-                let outline = if ws.urgent || ws.active { t.ember } else if busy { t.border } else { t.border.fade(0.5) };
                 let blink = ws.urgent && !ws.active && (st.started.elapsed().as_millis() / 400) % 2 == 1;
                 if !blink {
-                    ui.cv.pxbox(r, &BoxStyle::new(fill, outline).bevel(ws.active || busy).shadow(if ws.active { 2 } else { 0 }));
-                    let label = ws.name.as_ref().and_then(|n| n.chars().next()).map(|c| c.to_string()).unwrap_or_else(|| ws.idx.to_string());
-                    let c = if ws.active { t.on_accent } else if busy { t.text } else { t.text_faint };
-                    ui.text_center(PX, r, &label, c);
+                    let fill = if hov { t.surface_hi } else if busy { t.surface } else { CLEAR };
+                    let outline = if ws.urgent { t.ember } else if busy { t.border } else { t.border.fade(0.5) };
+                    ui.cv.pxbox(r, &BoxStyle::new(fill, outline).bevel(busy));
                 }
                 if ws.urgent && !ws.active {
                     ui.anim = true;
                 }
                 ui.zone(r, Act::Ws(ws.id), Cur::Pointer);
+            }
+            if let Some(pr) = pill_rect {
+                ui.cv.pxbox(pr, &BoxStyle::new(t.red, t.ember).bevel(true).shadow(2));
+            }
+            for (i, ws) in list.iter().enumerate() {
+                let r = R::new(cx - 11, y + i as i32 * 26, 22, 22);
+                let busy = st.niri.has_windows(ws.id);
+                let blink = ws.urgent && !ws.active && (st.started.elapsed().as_millis() / 400) % 2 == 1;
+                if !blink {
+                    let label = ws.name.as_ref().and_then(|n| n.chars().next()).map(|c| c.to_string()).unwrap_or_else(|| ws.idx.to_string());
+                    let base_c = if busy { t.text } else { t.text_faint };
+                    let overlap = pill_rect.map(|pr| {
+                        let ov = (r.bottom().min(pr.bottom()) - r.y.max(pr.y)).max(0);
+                        (ov as f32 / r.h.max(1) as f32).clamp(0.0, 1.0)
+                    }).unwrap_or(if ws.active { 1.0 } else { 0.0 });
+                    let c = base_c.lerp(t.on_accent, overlap);
+                    ui.text_center(PX, r, &label, c);
+                }
             }
             h
         }
@@ -1142,25 +1397,173 @@ fn vtasks(ui: &mut Ui, st: &State, out: &str, area: R) {
     let tg = st.set.num("bar_task_gap");
     let list = task_list(st, out);
     let fit = ((area.h + tg) / (VTASK + tg)).max(0) as usize;
-    let mut y = area.y;
-    for w in list.into_iter().take(fit) {
-        let r = R::new(area.x + (area.w - VTASK) / 2, y, VTASK, VTASK);
-        let hidden = st.niri.is_min(&w);
+    let shown: Vec<_> = list.into_iter().take(fit).collect();
+    if shown.is_empty() || area.h <= 0 {
+        return;
+    }
+    let anim_on = st.set.anim() && st.set.bar_task_anim;
+    if !anim_on {
+        let mut y = area.y;
+        for w in shown {
+            let r = R::new(area.x + (area.w - VTASK) / 2, y, VTASK, VTASK);
+            let hidden = st.niri.is_min(&w);
+            let hov = ui.hover(r);
+            let fill = if w.focused { t.selection } else if hov { t.surface_hi } else if hidden { CLEAR } else { t.surface };
+            let outline = if w.focused || hov { t.red } else if hidden { t.border.fade(0.6) } else { t.border };
+            ui.cv.pxbox(r, &BoxStyle::new(fill, outline).bevel(!hidden).shadow(if w.focused { 2 } else { 0 }));
+            if w.focused {
+                ui.cv.fill(R::new(r.x + 4, r.bottom() - 3, r.w - 8, 1), t.ember);
+            }
+            if w.urgent && !w.focused {
+                ui.cv.outline(r, t.ember, 1);
+            }
+            let icon = icons::icon_for(&st.apps, &w.app_id);
+            ui.app_icon(&icon, r.x + 5, r.y + 5, 16, if hidden { 0.45 } else { 1.0 });
+            ui.zone(r, Act::Task(w.id), Cur::Pointer);
+            y += VTASK + tg;
+        }
+        return;
+    }
+
+    let dur = bar_anim_dur(st, 200.0);
+    let enter_dur = bar_anim_dur(st, 180.0);
+    let ws_id = st.niri.active_ws(out).map(|w| w.id);
+    let now = std::time::Instant::now();
+    let (item_frames, focus_bar): (Vec<(f32, f32)>, Option<(f32, f32)>) = TASK_BAR_ANIM.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let state = map.entry(format!("v:{out}")).or_default();
+        let ws_changed = state.active_ws.is_some() && state.active_ws != ws_id;
+        state.active_ws = ws_id;
+        if ws_changed {
+            state.items.clear();
+            state.focus_at = None;
+            state.focused_id = None;
+        }
+        let ids: Vec<u64> = shown.iter().map(|w| w.id).collect();
+        state.items.retain(|id, _| ids.contains(id));
+
+        let mut frames = Vec::with_capacity(shown.len());
+        let mut focus_target: Option<(u64, f32, f32)> = None;
+        for (idx, w) in shown.iter().enumerate() {
+            let target_y = (area.y + idx as i32 * (VTASK + tg)) as f32;
+            let entry = state.items.entry(w.id).or_insert_with(|| TaskItemAnim {
+                from_pos: target_y,
+                to_pos: target_y,
+                from_len: VTASK as f32,
+                to_len: VTASK as f32,
+                move_at: None,
+                born: now,
+                delay_ms: if ws_changed { (idx as f32 * 22.0).min(110.0) } else { 0.0 },
+            });
+            if (entry.to_pos - target_y).abs() > 0.5 {
+                let cur_y = if let Some(at) = entry.move_at {
+                    let raw = (at.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0);
+                    entry.from_pos + (entry.to_pos - entry.from_pos) * bar_ease(st, raw)
+                } else {
+                    entry.to_pos
+                };
+                entry.from_pos = cur_y;
+                entry.to_pos = target_y;
+                entry.move_at = Some(now);
+            }
+            let draw_y = if let Some(at) = entry.move_at {
+                let raw = (at.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0);
+                let y = entry.from_pos + (entry.to_pos - entry.from_pos) * bar_ease(st, raw);
+                if raw < 1.0 {
+                    ui.anim = true;
+                } else {
+                    entry.move_at = None;
+                    entry.from_pos = entry.to_pos;
+                }
+                y
+            } else {
+                entry.to_pos
+            };
+            let el_ms = entry.born.elapsed().as_secs_f32() * 1000.0 - entry.delay_ms;
+            let enter_raw = (el_ms / enter_dur).clamp(0.0, 1.0);
+            if el_ms < enter_dur {
+                ui.anim = true;
+            }
+            let enter_k = bar_ease(st, enter_raw);
+            if w.focused {
+                focus_target = Some((w.id, draw_y, VTASK as f32));
+            }
+            frames.push((draw_y, enter_k));
+        }
+
+        let fbar = if let Some((fid, fy, fh)) = focus_target {
+            if state.focused_id != Some(fid) {
+                if state.focused_id.is_some() {
+                    let cur = if let Some(at) = state.focus_at {
+                        let raw = (at.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0);
+                        let k = bar_ease(st, raw);
+                        (
+                            state.focus_from.0 + (state.focus_to.0 - state.focus_from.0) * k,
+                            state.focus_from.1 + (state.focus_to.1 - state.focus_from.1) * k,
+                        )
+                    } else {
+                        state.focus_to
+                    };
+                    state.focus_from = cur;
+                    state.focus_to = (fy, fh);
+                    state.focus_at = Some(now);
+                } else {
+                    state.focus_from = (fy, fh);
+                    state.focus_to = (fy, fh);
+                    state.focus_at = None;
+                }
+                state.focused_id = Some(fid);
+            } else {
+                state.focus_to = (fy, fh);
+            }
+            if let Some(at) = state.focus_at {
+                let raw = (at.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0);
+                let k = bar_ease(st, raw);
+                let y = state.focus_from.0 + (state.focus_to.0 - state.focus_from.0) * k;
+                let h = state.focus_from.1 + (state.focus_to.1 - state.focus_from.1) * k;
+                if raw < 1.0 {
+                    ui.anim = true;
+                } else {
+                    state.focus_at = None;
+                    state.focus_from = state.focus_to;
+                }
+                Some((y, h))
+            } else {
+                Some((fy, fh))
+            }
+        } else {
+            state.focused_id = None;
+            state.focus_at = None;
+            None
+        };
+        (frames, fbar)
+    });
+
+    ui.cv.push_clip(area);
+    let was_op = ui.cv.opacity;
+    for (w, (draw_y, enter_k)) in shown.iter().zip(item_frames.iter()) {
+        let slide = ((1.0 - *enter_k) * 8.0).round() as i32;
+        let r = R::new(area.x + (area.w - VTASK) / 2 + slide, draw_y.round() as i32, VTASK, VTASK);
+        ui.cv.opacity = was_op * enter_k.clamp(0.0, 1.0);
+        let hidden = st.niri.is_min(w);
         let hov = ui.hover(r);
         let fill = if w.focused { t.selection } else if hov { t.surface_hi } else if hidden { CLEAR } else { t.surface };
         let outline = if w.focused || hov { t.red } else if hidden { t.border.fade(0.6) } else { t.border };
         ui.cv.pxbox(r, &BoxStyle::new(fill, outline).bevel(!hidden).shadow(if w.focused { 2 } else { 0 }));
-        if w.focused {
-            ui.cv.fill(R::new(r.x + 4, r.bottom() - 3, r.w - 8, 1), t.ember);
-        }
         if w.urgent && !w.focused {
             ui.cv.outline(r, t.ember, 1);
         }
         let icon = icons::icon_for(&st.apps, &w.app_id);
         ui.app_icon(&icon, r.x + 5, r.y + 5, 16, if hidden { 0.45 } else { 1.0 });
         ui.zone(r, Act::Task(w.id), Cur::Pointer);
-        y += VTASK + tg;
     }
+    ui.cv.opacity = was_op;
+    if let Some((fy, fh)) = focus_bar {
+        let bx = area.x + (area.w - VTASK) / 2;
+        let by = (fy + fh - 3.0).round() as i32;
+        ui.cv.fill(R::new(bx + 4, by, VTASK - 8, 2), t.ember);
+    }
+    ui.cv.pop_clip();
 }
 
 /// окна стола на мониторе: на его активном столе и свёрнутые
@@ -1198,18 +1601,177 @@ fn tasks(ui: &mut Ui, st: &State, out: &str, area: R) {
     let n = list.len() as i32;
     let tg = st.set.num("bar_task_gap");
     let iw = st.set.num("task_width").min((area.w + tg) / n - tg).max(MIN_TASK);
+    let anim_on = st.set.anim() && st.set.bar_task_anim;
+    if !anim_on {
+        ui.cv.push_clip(area);
+        let mut x = area.x;
+        for w in list {
+            let r = R::new(x, area.cy() - 12, iw, 24);
+            let hidden = st.niri.is_min(&w);
+            let hov = ui.hover(r);
+            let fill = if w.focused { t.selection } else if hov { t.surface_hi } else if hidden { CLEAR } else { t.surface };
+            let outline = if w.focused || hov { t.red } else if hidden { t.border.fade(0.6) } else { t.border };
+            ui.cv.pxbox(r, &BoxStyle::new(fill, outline).bevel(!hidden).shadow(if w.focused { 2 } else { 0 }));
+            if w.focused {
+                ui.cv.fill(R::new(r.x + 4, r.bottom() - 3, r.w - 8, 1), t.ember);
+            }
+            if w.urgent && !w.focused {
+                ui.cv.outline(r, t.ember, 1);
+            }
+            let mut cx = r.x + 6;
+            let icon = icons::icon_for(&st.apps, &w.app_id);
+            ui.app_icon(&icon, cx, r.cy() - 8, 16, if hidden { 0.45 } else { 1.0 });
+            cx += 22;
+            if hidden {
+                ui.cv.icon("min", cx, r.cy() - 7, 2, t.text_faint);
+                cx += 20;
+            }
+            let title = if w.title.is_empty() { &w.app_id } else { &w.title };
+            let c = if w.focused { t.text_hi } else if hidden { t.text_faint } else { t.text };
+            ui.text_in(font::PX, R::new(cx, r.y, r.right() - cx - 6, r.h), title, c);
+            ui.zone(r, Act::Task(w.id), Cur::Pointer);
+            x += iw + tg;
+        }
+        ui.cv.pop_clip();
+        return;
+    }
+
+    let dur = bar_anim_dur(st, 200.0);
+    let enter_dur = bar_anim_dur(st, 185.0);
+    let ws_id = st.niri.active_ws(out).map(|w| w.id);
+    let now = std::time::Instant::now();
+    let (item_frames, focus_bar): (Vec<(f32, f32, f32)>, Option<(f32, f32)>) = TASK_BAR_ANIM.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let state = map.entry(format!("h:{out}")).or_default();
+        let ws_changed = state.active_ws.is_some() && state.active_ws != ws_id;
+        state.active_ws = ws_id;
+        if ws_changed {
+            state.items.clear();
+            state.focus_at = None;
+            state.focused_id = None;
+        }
+        let ids: Vec<u64> = list.iter().map(|w| w.id).collect();
+        state.items.retain(|id, _| ids.contains(id));
+
+        let mut frames = Vec::with_capacity(list.len());
+        let mut focus_target: Option<(u64, f32, f32)> = None;
+        for (idx, w) in list.iter().enumerate() {
+            let target_x = (area.x + idx as i32 * (iw + tg)) as f32;
+            let target_w = iw as f32;
+            let entry = state.items.entry(w.id).or_insert_with(|| TaskItemAnim {
+                from_pos: target_x,
+                to_pos: target_x,
+                from_len: target_w,
+                to_len: target_w,
+                move_at: None,
+                born: now,
+                delay_ms: if ws_changed { (idx as f32 * 22.0).min(110.0) } else { 0.0 },
+            });
+            if (entry.to_pos - target_x).abs() > 0.5 || (entry.to_len - target_w).abs() > 0.5 {
+                let (cur_x, cur_w) = if let Some(at) = entry.move_at {
+                    let raw = (at.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0);
+                    let k = bar_ease(st, raw);
+                    (
+                        entry.from_pos + (entry.to_pos - entry.from_pos) * k,
+                        entry.from_len + (entry.to_len - entry.from_len) * k,
+                    )
+                } else {
+                    (entry.to_pos, entry.to_len)
+                };
+                entry.from_pos = cur_x;
+                entry.to_pos = target_x;
+                entry.from_len = cur_w;
+                entry.to_len = target_w;
+                entry.move_at = Some(now);
+            }
+            let (draw_x, draw_w) = if let Some(at) = entry.move_at {
+                let raw = (at.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0);
+                let k = bar_ease(st, raw);
+                let x = entry.from_pos + (entry.to_pos - entry.from_pos) * k;
+                let w = entry.from_len + (entry.to_len - entry.from_len) * k;
+                if raw < 1.0 {
+                    ui.anim = true;
+                } else {
+                    entry.move_at = None;
+                    entry.from_pos = entry.to_pos;
+                    entry.from_len = entry.to_len;
+                }
+                (x, w)
+            } else {
+                (entry.to_pos, entry.to_len)
+            };
+            let el_ms = entry.born.elapsed().as_secs_f32() * 1000.0 - entry.delay_ms;
+            let enter_raw = (el_ms / enter_dur).clamp(0.0, 1.0);
+            if el_ms < enter_dur {
+                ui.anim = true;
+            }
+            let enter_k = bar_ease(st, enter_raw);
+            if w.focused {
+                focus_target = Some((w.id, draw_x, draw_w));
+            }
+            frames.push((draw_x, draw_w, enter_k));
+        }
+
+        let fbar = if let Some((fid, fx, fw)) = focus_target {
+            if state.focused_id != Some(fid) {
+                if state.focused_id.is_some() {
+                    let cur = if let Some(at) = state.focus_at {
+                        let raw = (at.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0);
+                        let k = bar_ease(st, raw);
+                        (
+                            state.focus_from.0 + (state.focus_to.0 - state.focus_from.0) * k,
+                            state.focus_from.1 + (state.focus_to.1 - state.focus_from.1) * k,
+                        )
+                    } else {
+                        state.focus_to
+                    };
+                    state.focus_from = cur;
+                    state.focus_to = (fx, fw);
+                    state.focus_at = Some(now);
+                } else {
+                    state.focus_from = (fx, fw);
+                    state.focus_to = (fx, fw);
+                    state.focus_at = None;
+                }
+                state.focused_id = Some(fid);
+            } else {
+                state.focus_to = (fx, fw);
+            }
+            if let Some(at) = state.focus_at {
+                let raw = (at.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0);
+                let k = bar_ease(st, raw);
+                let x = state.focus_from.0 + (state.focus_to.0 - state.focus_from.0) * k;
+                let w = state.focus_from.1 + (state.focus_to.1 - state.focus_from.1) * k;
+                if raw < 1.0 {
+                    ui.anim = true;
+                } else {
+                    state.focus_at = None;
+                    state.focus_from = state.focus_to;
+                }
+                Some((x, w))
+            } else {
+                Some((fx, fw))
+            }
+        } else {
+            state.focused_id = None;
+            state.focus_at = None;
+            None
+        };
+        (frames, fbar)
+    });
+
     ui.cv.push_clip(area);
-    let mut x = area.x;
-    for w in list {
-        let r = R::new(x, area.cy() - 12, iw, 24);
-        let hidden = st.niri.is_min(&w);
+    let was_op = ui.cv.opacity;
+    for (w, (draw_x, draw_w, enter_k)) in list.iter().zip(item_frames.iter()) {
+        let lift = ((1.0 - *enter_k) * 8.0).round() as i32;
+        let rw = draw_w.round().max(MIN_TASK as f32) as i32;
+        let r = R::new(draw_x.round() as i32, area.cy() - 12 + lift, rw, 24);
+        ui.cv.opacity = was_op * enter_k.clamp(0.0, 1.0);
+        let hidden = st.niri.is_min(w);
         let hov = ui.hover(r);
         let fill = if w.focused { t.selection } else if hov { t.surface_hi } else if hidden { CLEAR } else { t.surface };
         let outline = if w.focused || hov { t.red } else if hidden { t.border.fade(0.6) } else { t.border };
         ui.cv.pxbox(r, &BoxStyle::new(fill, outline).bevel(!hidden).shadow(if w.focused { 2 } else { 0 }));
-        if w.focused {
-            ui.cv.fill(R::new(r.x + 4, r.bottom() - 3, r.w - 8, 1), t.ember);
-        }
         if w.urgent && !w.focused {
             ui.cv.outline(r, t.ember, 1);
         }
@@ -1223,9 +1785,18 @@ fn tasks(ui: &mut Ui, st: &State, out: &str, area: R) {
         }
         let title = if w.title.is_empty() { &w.app_id } else { &w.title };
         let c = if w.focused { t.text_hi } else if hidden { t.text_faint } else { t.text };
-        ui.text_in(font::PX, R::new(cx, r.y, r.right() - cx - 6, r.h), title, c);
+        if r.right() - cx - 6 > 4 {
+            ui.text_in(font::PX, R::new(cx, r.y, r.right() - cx - 6, r.h), title, c);
+        }
         ui.zone(r, Act::Task(w.id), Cur::Pointer);
-        x += iw + tg;
+    }
+    ui.cv.opacity = was_op;
+    // Sliding accent bar under the focused taskbar button
+    if let Some((fx, fw)) = focus_bar {
+        let bx = fx.round() as i32 + 4;
+        let bw = (fw.round() as i32 - 8).max(4);
+        let by = area.cy() + 9;
+        ui.cv.fill(R::new(bx, by, bw, 2), t.ember);
     }
     ui.cv.pop_clip();
 }
