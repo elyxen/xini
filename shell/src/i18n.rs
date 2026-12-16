@@ -1055,4 +1055,11 @@ const PAIRS: &[(&str, &str)] = &[
     ("где на экране — щёлкни место на схеме", "where on the screen: click a spot on the map"),
     ("плагины", "plugins"),
     ("плагинов пока нет", "No plugins currently"),
+    ("положи plugin.json в ~/.config/yami/plugins/<имя>/", "Drop plugin.json into ~/.config/yami/plugins/<name>/"),
+    ("открыть папку", "open folder"),
+    ("запустить", "run"),
+    ("плагин не найден", "plugin not found"),
+    ("плагин выключен", "plugin disabled"),
+    ("включи его в Настройки → Рабочий стол → Плагины", "enable it in Settings → Desktop → Plugins"),
+    ("файл плагина не найден", "plugin executable not found"),
 ];

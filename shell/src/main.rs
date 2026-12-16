@@ -65,6 +65,7 @@ mod proc;
 mod render;
 mod wayland;
 mod plugins;
+mod plugmgr;
 mod recolor;
 mod recolor_apps;
 mod recolor_art;

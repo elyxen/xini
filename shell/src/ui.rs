@@ -97,6 +97,8 @@ pub enum Act {
     SModNew(String),
     /// щелчок по модулю-скрипту: его команда
     Plug(String),
+    SPlugToggle(String),
+    SPlugRun(String),
     NightToggle,
     ReplySend,
     SModDel(usize, usize),

@@ -369,6 +369,7 @@ pub struct State {
     pub night: crate::night::Night,
     /// модули бара из скриптов (~/.config/yami/scripts)
     pub plugins: crate::plugins::Plugins,
+    pub plugmgr: crate::plugmgr::PlugMgr,
     pub session: crate::session::Session,
     /// skwd-wall: что выбрано, его палитра, где рисует сам (skwd.rs)
     pub skwd: crate::skwd::Skwd,
@@ -602,6 +603,7 @@ impl State {
             niri_note: String::new(),
             night: Default::default(),
             plugins: Default::default(),
+            plugmgr: Default::default(),
             session: Default::default(),
             skwd: Default::default(),
             skwd_here: false,
@@ -776,12 +778,15 @@ pub fn run() {
     app.sleep_ack = Some(crate::sleep::spawn(tx.clone()));
     app.write_palette();
     crate::prefs::write_style(&app.st.set);
+    crate::plugmgr::write_theme_contract(&app.st.set, &app.st.t);
+    app.st.plugmgr.reload();
     // кто отвечает за порталы, зависит от поставленных модулей
     crate::agents::write_portals(&app.st.set);
     // обои: при старте палитра обычно та же, recolor не запускается — готовим картинку сами
     app.sync_wall();
     app.write_fx();
     crate::keys::write(&app.st.set);
+    crate::plugmgr::write_plugins_kdl(&app.st.set);
     app.setup_idle();
     app.side_sync();
     // «стол» при входе включится, когда придёт список окон (см. on_msg)

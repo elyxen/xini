@@ -38,6 +38,7 @@ impl App {
         // тот же разбор, что у модулей: шелл и модули не могут разойтись во внешности
         self.st.t = yami_px::look::Look::from_json(&s.style_value(), Some(s.light)).theme;
         crate::prefs::write_style(s);
+        crate::plugmgr::write_theme_contract(&self.st.set, &self.st.t);
         // уход карточек уведомлений (настройки → анимации)
         self.st.notifs.leave_s = crate::notif::leave_s(s);
         // набор значков сменился (или «авто» и в системе теперь другой) — собрать заново
@@ -53,6 +54,7 @@ impl App {
         crate::agents::write_portals(&self.st.set);
         self.sync_wall();
         crate::keys::write(&self.st.set);
+    crate::plugmgr::write_plugins_kdl(&self.st.set);
         crate::login::publish(&self.st.set);
         self.setup_idle();
         self.sync_bar_outputs();
@@ -228,6 +230,7 @@ impl App {
         on_bar.extend(s.widgets.iter().filter(|w| w.on && w.kind == "script" && !w.source.is_empty()).map(|w| format!("x:{}", w.source)));
         on_bar.dedup();
         self.st.plugins.sync(&on_bar, &self.tx);
+        self.st.plugmgr.sync_daemons(&self.st.set.plugins_enabled, &self.st.t);
     }
 
     /// rules.kdl и yami.kdl — только если другие: каждая запись — перечитывание конфига niri

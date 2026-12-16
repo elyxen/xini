@@ -447,6 +447,7 @@ pub struct Settings {
     pub update_verify: String,
     /// свой адрес репозитория ("" — откуда ставили; публичный и приватный — один и тот же)
     pub update_repo: String,
+    pub plugins_enabled: Vec<String>,
 }
 
 /// группа модуля — только для переноса старых настроек (migrate_seps)
@@ -730,6 +731,7 @@ impl Default for Settings {
             update_channel: "release".into(),
             update_verify: "auto".into(),
             update_repo: String::new(),
+            plugins_enabled: Vec::new(),
         }
     }
 }

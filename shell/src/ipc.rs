@@ -161,6 +161,13 @@ impl crate::app::App {
             c if c == "wallpaper" || c.starts_with("wallpaper ") => self.set_wall(&c["wallpaper".len()..]),
             c if c == "curtain" || c.starts_with("curtain ") => self.curtain_cmd(&c["curtain".len()..]),
             "cast-hide" => self.cast_pick(),
+            "plugins reload" => {
+                self.st.plugmgr.reload();
+                self.st.plugmgr.sync_daemons(&self.st.set.plugins_enabled, &self.st.t);
+    crate::plugmgr::write_plugins_kdl(&self.st.set);
+                self.dirty(&SKind::Modal);
+            }
+            c if c.starts_with("plugin ") => self.launch_plugin(c["plugin ".len()..].trim()),
             _ => {}
         }
     }

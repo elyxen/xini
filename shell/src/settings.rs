@@ -10,7 +10,7 @@ use crate::font::PX;
 use crate::gfx::{BoxStyle, R};
 use crate::ui::{Act, Cur, Tone, Ui};
 pub use crate::bartab::{BDrag, BarEd};
-use crate::settabs::{tab_about, tab_color, tab_dock, tab_look, tab_notif, tab_plugins, tab_shots, tab_system, tab_widgets, tab_windows};
+use crate::settabs::{tab_about, tab_color, tab_dock, tab_look, tab_notif, tab_shots, tab_system, tab_widgets, tab_windows};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
 
 pub const SIZE: (i32, i32) = (800, 600);
@@ -87,7 +87,7 @@ pub const GROUPS: &[(&str, &[Tab])] = &[
             tab("dock", "док", "tile", "док закреплённые корзина звук dock pinned trash sound sfx dock fixados", tab_dock), // i18n-ok
             tab("windows", "окна", "float", "окна отступы плавающие стол заголовки углы скругление рамка gaps floating stacking windows titlebars corners rounded radius border janelas espaço flutuantes títulos cantos arredondados borda mosaico", tab_windows), // i18n-ok
             tab("screens", "экраны", "screen", "экраны монитор разрешение частота масштаб vrr hz герц поворот display monitor resolution refresh scale rotation telas tela monitor resolução frequência escala rotação", crate::displays::tab), // i18n-ok
-            tab("plugins", "плагины", "bolt", "плагины дополнения расширения plugins addons extensions", tab_plugins), // i18n-ok
+            tab("plugins", "плагины", "bolt", "плагины дополнения расширения plugins addons extensions", crate::plugmgr::tab), // i18n-ok
         ],
     ),
     (
@@ -3525,6 +3525,7 @@ impl App {
             "login" => self.st.login_probe = crate::login::probe(),
             "look" if self.st.sets.is_none() => self.sets_load(),
             "home" => self.settings_home_load(false),
+            "plugins" => self.st.plugmgr.reload(),
             _ => {}
         }
     }

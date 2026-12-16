@@ -20,7 +20,7 @@ const BASE: &str = include_str!("../../config/niri/base.kdl");
 const START: &str = include_str!("../../config/niri/config.kdl");
 
 /// части в порядке включения: позже — главнее (у niri include позиционный)
-const PARTS: [&str; 6] = ["base.kdl", "colors.kdl", "cursor.kdl", "rules.kdl", "binds.kdl", "outputs.kdl"];
+const PARTS: [&str; 7] = ["base.kdl", "colors.kdl", "cursor.kdl", "rules.kdl", "binds.kdl", "outputs.kdl", "plugins.kdl"];
 
 fn part_on(s: &Settings, part: &str) -> bool {
     match part {
@@ -29,6 +29,7 @@ fn part_on(s: &Settings, part: &str) -> bool {
         "rules.kdl" => s.niri_rules,
         "binds.kdl" => s.niri_keys,
         "outputs.kdl" => s.niri_screens,
+        "plugins.kdl" => true,
         _ => false,
     }
 }

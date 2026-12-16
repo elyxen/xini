@@ -180,6 +180,8 @@ pub fn msg_ok(cmd: &str) -> bool {
         "media" => w.next().is_some_and(|a| matches!(a, "play-pause" | "play" | "pause" | "stop" | "next" | "previous" | "player")) && one(&mut w),
         // путь к картинке (с пробелами) или пусто — пиксельные из палитры
         "wallpaper" => true,
+        "plugin" => w.next().is_some_and(crate::plugins::name_ok) && one(&mut w),
+        "plugins" => w.next() == Some("reload") && one(&mut w),
         h => h.starts_with("update-"),
     }
 }

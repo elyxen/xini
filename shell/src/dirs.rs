@@ -17,6 +17,10 @@ pub fn scripts_dir() -> PathBuf {
     yami_dir().join("scripts")
 }
 
+pub fn plugins_dir() -> PathBuf {
+    yami_dir().join("plugins")
+}
+
 /// файлы niri до 3.0 (рядом с config.kdl) → их имена в ~/.config/yami/niri
 pub const OLD_NIRI: [(&str, &str); 5] = [("yami-binds.kdl", "binds.kdl"), ("yami-fx.kdl", "rules.kdl"), ("yami-colors.kdl", "colors.kdl"), ("yami-cursor.kdl", "cursor.kdl"), ("yami-outputs.kdl", "outputs.kdl")];
 

@@ -1193,4 +1193,12 @@ const PT_BR: &[(&str, &str)] = &[
     ("where on the screen: click a spot on the map", "onde na tela: clique num lugar do mapa"),
     ("plugins", "plugins"),
     ("No plugins currently", "Nenhum plugin no momento"),
+    ("Drop plugin.json into ~/.config/yami/plugins/<name>/", "Coloque plugin.json em ~/.config/yami/plugins/<nome>/"),
+    ("open folder", "abrir pasta"),
+    ("run", "executar"),
+    ("executable not found", "executável não encontrado"),
+    ("plugin not found", "plugin não encontrado"),
+    ("plugin disabled", "plugin desativado"),
+    ("enable it in Settings → Desktop → Plugins", "ative em Configurações → Área de trabalho → Plugins"),
+    ("plugin executable not found", "executável do plugin não encontrado"),
 ];
