@@ -1201,4 +1201,5 @@ const PT_BR: &[(&str, &str)] = &[
     ("plugin disabled", "plugin desativado"),
     ("enable it in Settings → Desktop → Plugins", "ative em Configurações → Área de trabalho → Plugins"),
     ("plugin executable not found", "executável do plugin não encontrado"),
+    ("Studio", "Estúdio"),
 ];

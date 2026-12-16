@@ -124,7 +124,33 @@ impl App {
             ui.cv.opacity = (0.35 + 0.65 * k).min(1.0);
             // без движения — сразу на своём месте, только проявление
             let moves = st.set.anims.get(group).map_or(true, |a| a.motion);
-            ui.cv.oy = if moves { rise - ((1.0 - k) * rise as f32).round() as i32 } else { rise };
+            if s.kind == SKind::Modal && !s.closing {
+                crate::launcher::set_was_drawer(st.modal == Some(Modal::Launcher) && crate::launcher::is_drawer(st));
+            }
+            let is_drawer_modal = s.kind == SKind::Modal
+                && ((st.modal == Some(Modal::Launcher) && crate::launcher::is_drawer(st))
+                    || (s.closing && st.modal.is_none() && crate::launcher::was_drawer()));
+            if is_drawer_modal {
+                let raw_t = if !st.set.anim() || !moves {
+                    1.0_f32
+                } else {
+                    let base_ms = if s.closing { 220.0_f32 } else { 340.0_f32 };
+                    let dur = (base_ms * st.set.anim_speed.max(0.1)).max(40.0);
+                    (s.born.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0)
+                };
+                if raw_t < 1.0 {
+                    ui.anim = true;
+                    done_closing = false;
+                } else if s.closing {
+                    done_closing = true;
+                    crate::launcher::set_was_drawer(false);
+                }
+                crate::launcher::set_drawer_anim(raw_t, s.closing);
+                ui.cv.opacity = 1.0;
+                ui.cv.oy = 0;
+            } else {
+                ui.cv.oy = if moves { rise - ((1.0 - k) * rise as f32).round() as i32 } else { rise };
+            }
             let (w, h) = (s.w, s.h - rise);
             match &s.kind {
                 SKind::Wall => crate::wall::draw(&mut ui, st, w, h),
@@ -149,6 +175,7 @@ impl App {
                     Some(Modal::Settings) => crate::settings::draw(&mut ui, st, w, h),
                     Some(Modal::Reply) => crate::reply::draw(&mut ui, st, w, h),
                     Some(Modal::Walls) => crate::walls::draw(&mut ui, st, w, h),
+                    None if is_drawer_modal => crate::launcher::draw(&mut ui, st, w, h),
                     None => {}
                 },
                 SKind::Popup => crate::popups::draw(&mut ui, st, w, h),
@@ -169,7 +196,7 @@ impl App {
             if st.set.scanlines && !matches!(s.kind, SKind::Dim | SKind::Catcher | SKind::Wall | SKind::EditGrid | SKind::Curtain | SKind::CurtainBadge | SKind::DockEdge | SKind::Title(_) | SKind::Grip(_)) {
                 ui.cv.scanlines(if st.t.light { 0.06 } else { 0.22 });
             }
-            if k < 1.0 && !matches!(s.kind, SKind::Dim | SKind::Catcher) {
+            if k < 1.0 && !matches!(s.kind, SKind::Dim | SKind::Catcher) && !is_drawer_modal {
                 ui.cv.dissolve_as(k, 2, style, st.set.reveal_grain);
             }
             // размытие — с первой трети проявления (#18: раньше ждало конца анимации и появлялось

@@ -167,7 +167,16 @@ impl crate::app::App {
     crate::plugmgr::write_plugins_kdl(&self.st.set);
                 self.dirty(&SKind::Modal);
             }
-            c if c.starts_with("plugin ") => self.launch_plugin(c["plugin ".len()..].trim()),
+            c if c.starts_with("plugin ") => {
+                let mut w = c["plugin ".len()..].split_whitespace();
+                if let Some(id) = w.next() {
+                    if w.next() == Some("settings") {
+                        self.launch_plugin_settings(id);
+                    } else {
+                        self.launch_plugin(id);
+                    }
+                }
+            }
             _ => {}
         }
     }

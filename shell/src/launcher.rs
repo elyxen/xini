@@ -3209,36 +3209,128 @@ fn draw_folder_overlay(ui: &mut Ui, st: &State, w: i32, h: i32, fid: &str) {
         }
     }
 }
+thread_local! {
+    static DRAWER_ANIM: std::cell::Cell<(f32, bool)> = const { std::cell::Cell::new((1.0, false)) };
+    static DRAWER_WAS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_drawer_anim(t: f32, closing: bool) {
+    DRAWER_ANIM.with(|c| c.set((t.clamp(0.0, 1.0), closing)));
+}
+
+pub fn set_was_drawer(on: bool) {
+    DRAWER_WAS_OPEN.with(|c| c.set(on));
+}
+
+pub fn was_drawer() -> bool {
+    DRAWER_WAS_OPEN.with(|c| c.get())
+}
+
+#[inline]
+fn ease_out_quint(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(5)
+}
+
+#[inline]
+fn ease_out_quart(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(4)
+}
+
+#[inline]
+fn ease_in_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * t
+}
+
 fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let t = ui.t;
     let l = &st.launcher;
     let n = l.items.len();
 
-    // Concept 2 (Sleek Bottom Drawer): anchored right above bottom dock, leaving top ~75% open
+    let (raw_t, anim_closing) = DRAWER_ANIM.with(|c| c.get());
+    let animating = raw_t < 0.999 || anim_closing;
+
+    // 0.0 (hidden) -> 1.0 (open)
+    let p_open = if !animating {
+        1.0_f32
+    } else if anim_closing {
+        1.0 - ease_in_cubic(raw_t)
+    } else {
+        ease_out_quint(raw_t)
+    };
+
     let rows = drawer_rows(st);
     let per_page = DRAWER_COLS * rows;
     let dock_clear = 74;
-    let drawer_w = (w * 86 / 100).clamp(760, 1480).min(w - 48);
+    let base_w = (w * 86 / 100).clamp(760, 1480).min(w - 48);
     let target_h = match rows {
         2 => 256,
         3 => 348,
         _ => 436,
     };
     let drawer_h = target_h.min(h - dock_clear - 56).max(200);
+
+    // Smooth vertical glide (110px open / 88px close) + subtle 96% -> 100% horizontal bloom
+    let slide_dist = if anim_closing { 88.0_f32 } else { 110.0_f32 };
+    let slide_y = ((1.0 - p_open) * slide_dist).round() as i32;
+    let width_p = 0.96 + 0.04 * p_open;
+
+    let drawer_w = ((base_w as f32 * width_p).round() as i32).max(320);
     let dx = (w - drawer_w) / 2;
-    let dy = (h - dock_clear - drawer_h).max(48);
+    let dy = ((h - dock_clear - drawer_h).max(48)) + slide_y;
     let drawer = R::new(dx, dy, drawer_w, drawer_h);
 
-    // Floating search pill overlapping the top edge of the drawer
-    let search_w = (drawer_w * 38 / 100).clamp(320, 500);
+    // Floating search pill lifts cleanly into its top-edge slot
+    let search_p = if !animating {
+        1.0_f32
+    } else if anim_closing {
+        (1.0 - ease_in_cubic((raw_t * 1.2).min(1.0))).clamp(0.0, 1.0)
+    } else {
+        ease_out_quart(((raw_t - 0.06) / 0.72).clamp(0.0, 1.0))
+    };
+    let search_lift = ((1.0 - search_p) * 16.0).round() as i32;
+    let search_w = ((drawer_w * 38 / 100).clamp(320, 500) as f32 * (0.92 + 0.08 * search_p)).round() as i32;
     let search_h = 34;
-    let field = R::new((w - search_w) / 2, dy - 18, search_w, search_h);
+    let field = R::new((w - search_w) / 2, dy - 18 + search_lift, search_w, search_h);
 
-    // Clicking anywhere outside the drawer closes the launcher
-    ui.zone(R::new(0, 0, w, h), Act::CloseModal, Cur::Default);
+    if !anim_closing {
+        ui.zone(R::new(0, 0, w, h), Act::CloseModal, Cur::Default);
+    }
 
-    // Drawer pixel frame
+    // Drawer pixel frame with clean alpha fade
+    let frame_alpha = if !animating {
+        1.0_f32
+    } else if anim_closing {
+        (1.0 - raw_t * raw_t).clamp(0.0, 1.0)
+    } else {
+        ease_out_quart((raw_t * 1.45).min(1.0))
+    };
+    ui.cv.opacity = frame_alpha;
     ui.frame(drawer, true);
+
+    // Center-out accent sweep along the top border
+    let sweep_p = if !animating {
+        1.0_f32
+    } else if anim_closing {
+        p_open
+    } else {
+        ease_out_quart(((raw_t - 0.05) / 0.85).clamp(0.0, 1.0))
+    };
+    let sweep_w = ((drawer.w - 8) as f32 * sweep_p).round() as i32;
+    if sweep_w > 4 {
+        let sx = drawer.x + (drawer.w - sweep_w) / 2;
+        let line_col = if animating && !anim_closing {
+            t.ember.lerp(t.red, raw_t)
+        } else {
+            t.red
+        };
+        ui.cv.fill(R::new(sx, drawer.y + 1, sweep_w, 2), line_col);
+    }
+
+    // Search pill
+    ui.cv.opacity = (frame_alpha * search_p).clamp(0.0, 1.0);
     let kw_active = if !l.clip { split_keyword(&l.field.text).map(|(k, _)| k) } else { None };
     let field = if let Some(kw) = kw_active {
         let badge = R::new(field.x, field.y, 36, field.h);
@@ -3248,15 +3340,19 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
         field
     };
     ui.field(field, &l.field, "Type to search…", true, false, Act::Block);
+    ui.cv.opacity = frame_alpha;
+
     if kw_active.is_some() {
         let inner_top = field.bottom() + 10;
         let area = R::new(drawer.x + 14, inner_top, drawer.w - 28, (drawer.bottom() - inner_top - 12).max(120));
         draw_keyword_results(ui, st, area, false);
+        ui.cv.opacity = 1.0;
         return;
     }
 
     if n == 0 {
         ui.text_center(PX, R::new(drawer.x, drawer.y + drawer.h / 2 - 10, drawer.w, 20), "ничего не нашлось", t.text_faint);
+        ui.cv.opacity = 1.0;
         return;
     }
 
@@ -3280,14 +3376,34 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let oy = inner_top + ((inner_h - grid_h) / 2).max(0);
     let icon_sz = if cell_h >= 84 { 40 } else { 32 };
 
+    // Clip icon wave inside drawer bounds so staggered cells never bleed past the border
+    ui.cv.push_clip(R::new(drawer.x + 4, inner_top - 4, drawer.w - 8, (drawer.bottom() - inner_top).max(40)));
+
+    let mid_col = (DRAWER_COLS as f32 - 1.0) * 0.5;
     for (slot, it) in l.items.iter().enumerate().skip(start).take(per_page) {
         let local = slot - start;
         let col = (local % DRAWER_COLS) as i32;
         let row = (local / DRAWER_COLS) as i32;
-        let r = R::new(ox + col * (cell_w + gap_x), oy + row * (cell_h + gap_y), cell_w, cell_h);
+
+        let cell_p = if !animating {
+            1.0_f32
+        } else if anim_closing {
+            (1.0 - ease_in_cubic((raw_t * 1.15).min(1.0))).clamp(0.0, 1.0)
+        } else {
+            let delay = 0.06 + (row as f32) * 0.045 + (col as f32 - mid_col).abs() * 0.022;
+            let span = (1.0 - delay).max(0.28);
+            ease_out_quart(((raw_t - delay) / span).clamp(0.0, 1.0))
+        };
+        if cell_p <= 0.01 {
+            continue;
+        }
+        let cell_lift = ((1.0 - cell_p) * 20.0).round() as i32;
+        ui.cv.opacity = (frame_alpha * cell_p).clamp(0.0, 1.0);
+
+        let r = R::new(ox + col * (cell_w + gap_x), oy + row * (cell_h + gap_y) + cell_lift, cell_w, cell_h);
 
         let cur = slot == l.cur;
-        let hov = ui.hover(r);
+        let hov = !anim_closing && ui.hover(r);
         if cur || hov {
             let bg = if cur { t.selection.alpha(0.88) } else { t.glass_panel() };
             let bd = if cur { t.red } else { t.border };
@@ -3296,7 +3412,9 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
                 ui.cv.fill(R::new(r.x + 2, r.y + 1, r.w - 4, 2), t.ember);
             }
         }
-        ui.zone(r, Act::LRun(slot), Cur::Pointer);
+        if !anim_closing {
+            ui.zone(r, Act::LRun(slot), Cur::Pointer);
+        }
 
         let iy = r.y + ((cell_h - icon_sz - 22) / 2).clamp(6, 12);
         match &it.kind {
@@ -3326,7 +3444,9 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
             ui.cv.text_in(ui.f, PX, R::new(r.x + 4, label_y, label_w, 14), name, nc);
         }
     }
+    ui.cv.pop_clip();
 
+    ui.cv.opacity = frame_alpha;
     if pages > 1 {
         let dot_w = 18;
         let dot_gap = 8;
@@ -3336,7 +3456,7 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
         for p in 0..pages {
             let dr = R::new(sx + p as i32 * (dot_w + dot_gap), py, dot_w, 14);
             let active = p == page;
-            let hov = ui.hover(dr);
+            let hov = !anim_closing && ui.hover(dr);
             let bar_r = if active {
                 R::new(dr.x, dr.y + 4, dot_w, 4)
             } else {
@@ -3350,7 +3470,10 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
                 t.border
             };
             ui.cv.fill(bar_r, col);
-            ui.zone(dr, Act::LPage(p), Cur::Pointer);
+            if !anim_closing {
+                ui.zone(dr, Act::LPage(p), Cur::Pointer);
+            }
         }
     }
+    ui.cv.opacity = 1.0;
 }

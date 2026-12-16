@@ -1062,4 +1062,5 @@ const PAIRS: &[(&str, &str)] = &[
     ("плагин выключен", "plugin disabled"),
     ("включи его в Настройки → Рабочий стол → Плагины", "enable it in Settings → Desktop → Plugins"),
     ("файл плагина не найден", "plugin executable not found"),
+    ("студия", "Studio"),
 ];
