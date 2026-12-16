@@ -170,11 +170,6 @@ impl App {
                     let d = if d > 0.0 { 1 } else { -1 };
                     // окно настроек: колесо листает вкладку, если есть куда (ползунки и числа под
                     // курсором не меняются сами, пока листаешь); листать нечего — как раньше
-                    if self.st.modal == Some(crate::app::Modal::Keychart) && self.surfs.get(&sid).is_some_and(|s| s.kind == SKind::Modal) {
-                        crate::keychart::scroll_by(d);
-                        self.dirty(&SKind::Modal);
-                        return;
-                    }
                     let settings = self.st.modal == Some(crate::app::Modal::Settings) && self.surfs.get(&sid).is_some_and(|s| s.kind == SKind::Modal);
                     if settings && matches!(z.act, Act::SSideScroll | Act::STab(_)) {
                         self.settings_side_scroll(d);
@@ -397,7 +392,6 @@ impl App {
                 Some(Modal::Settings) => self.settings_key(e),
                 Some(Modal::Reply) => self.reply_key(e),
                 Some(Modal::Walls) => self.walls_key(e),
-                Some(Modal::Keychart) => self.keychart_key(e),
                 None => {}
             },
             Some(SKind::Popup) => self.popup_key(e),

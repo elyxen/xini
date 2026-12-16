@@ -57,8 +57,6 @@ pub enum Modal {
     Reply,
     /// выбор обоев (walls.rs)
     Walls,
-    /// cute pink & white sticker keybind chart (keychart.rs)
-    Keychart,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -61,10 +61,6 @@ impl App {
             }
             Modal::Reply => crate::reply::SIZE,
             Modal::Walls => crate::walls::SIZE,
-            Modal::Keychart => {
-                let (ow, oh) = self.output_size(&out);
-                crate::keychart::size_for_output(ow, oh)
-            }
         };
         self.st.modal = Some(m);
         match m {
@@ -78,7 +74,6 @@ impl App {
             }
             Modal::Power => self.st.power_cur = 0,
             Modal::Reply | Modal::Walls => {}
-            Modal::Keychart => crate::keychart::on_open(),
             Modal::Settings => {
                 self.st.mods_here = crate::welcome::Here::probe();
                 if self.st.set.settings_modern {
@@ -105,7 +100,6 @@ impl App {
             Modal::Settings => "yami-settings",
             Modal::Reply => "yami-reply",
             Modal::Walls => "yami-walls",
-            Modal::Keychart => "yami-keychart",
         }, anchor, size, (0, 0, 0, 0), excl, KeyboardInteractivity::Exclusive);
         // мастер, который закрыли не пройдя: настройки возвращают в него
         if m == Modal::Settings {
@@ -155,9 +149,6 @@ impl App {
         self.keys_capture(None);
         if self.st.modal == Some(Modal::Walls) {
             self.walls_free();
-        }
-        if self.st.modal == Some(Modal::Keychart) {
-            crate::keychart::on_close();
         }
         if self.st.modal == Some(Modal::Settings) {
             self.sets_free();

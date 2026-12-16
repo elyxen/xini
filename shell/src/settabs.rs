@@ -1040,3 +1040,12 @@ pub(crate) fn tab_about(ui: &mut Ui, st: &State, b: R) {
     ui.button(R::new(b.x, y, bw, 30), "первая настройка заново", "about", Tone::Plain, false, true, Act::SCycle("open_welcome"));
     ui.button(R::new(b.x + bw + 12, y, bw, 30), "модули: поставить или убрать", "gear", Tone::Primary, false, true, Act::SCycle("open_setup"));
 }
+
+pub(crate) fn tab_plugins(ui: &mut Ui, _st: &State, b: R) {
+    let t = ui.t;
+    let y = title(ui, b.x, b.y, b.w, "плагины");
+    let card = R::new(b.x, y + 6, b.w, 120);
+    ui.cv.pxbox(card, &BoxStyle::new(t.surface, t.border));
+    ui.cv.icon("bolt", card.x + card.w / 2 - 7, card.y + 30, 2, t.text_faint);
+    ui.text_center(PX, R::new(card.x + 12, card.y + 58, card.w - 24, 24), "плагинов пока нет", t.text_dim);
+}

@@ -1191,4 +1191,6 @@ const PT_BR: &[(&str, &str)] = &[
     ("notifications go here", "as notificações ficam aqui"),
     ("this is where new cards will show", "é aqui que os novos cartões vão aparecer"),
     ("where on the screen: click a spot on the map", "onde na tela: clique num lugar do mapa"),
+    ("plugins", "plugins"),
+    ("No plugins currently", "Nenhum plugin no momento"),
 ];

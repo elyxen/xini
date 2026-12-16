@@ -1053,4 +1053,6 @@ const PAIRS: &[(&str, &str)] = &[
     ("уведомления — здесь", "notifications go here"),
     ("так встанут новые карточки", "this is where new cards will show"),
     ("где на экране — щёлкни место на схеме", "where on the screen: click a spot on the map"),
+    ("плагины", "plugins"),
+    ("плагинов пока нет", "No plugins currently"),
 ];
