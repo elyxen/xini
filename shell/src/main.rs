@@ -42,6 +42,7 @@ mod config;
 mod control;
 mod curtain;
 mod ipc;
+mod keychart;
 mod keys;
 mod launcher;
 mod lite;

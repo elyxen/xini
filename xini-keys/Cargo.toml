@@ -1,0 +1,18 @@
+[package]
+name = "xini-keys"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+yami-px = { path = "../shell/px" }
+smithay-client-toolkit = "0.20"
+wayland-client = "0.31"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[workspace]

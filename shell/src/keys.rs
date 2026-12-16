@@ -151,6 +151,7 @@ pub const BINDS: &[Bind] = &[
     b("restore", "shell", "Mod+Shift+N", NR, r#"spawn "yami-shell" "msg" "restore";"#, "вернуть свёрнутое", "Restore last minimized", true),
     b("overview", "shell", "Mod+Tab", NR, "toggle-overview;", "обзор столов", "Overview", true),
     b("hotkeys", "shell", "Mod+Shift+Slash", "", "show-hotkey-overlay;", "подсказка клавиш", "Show hotkeys", false),
+    b("keychart", "shell", "Mod+Slash", NR, r#"spawn "yami-shell" "msg" "keychart";"#, "карта клавиш", "Keybind sticker chart", true),
 
     b("close", "windows", "Mod+Q", NR, "close-window;", "закрыть окно", "Close window", true),
     b("close-2", "windows", "Alt+F4", NR, "close-window;", "закрыть окно (второе)", "Close window (second)", false),

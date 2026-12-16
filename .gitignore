@@ -2,3 +2,4 @@ shell/target/
 shots/
 dist/
 *.bak
+target/

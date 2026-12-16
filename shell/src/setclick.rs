@@ -609,6 +609,16 @@ impl App {
                         self.tab_probe();
                     }
                 }
+                "keychart_theme" => {
+                    crate::keychart::toggle_theme();
+                    self.dirty(&SKind::Modal);
+                    return true;
+                }
+                "keychart_clear" => {
+                    crate::keychart::clear_filter();
+                    self.dirty(&SKind::Modal);
+                    return true;
+                }
                 "sfind_clear" => {
                     self.st.sfind.clear();
                     self.st.stab_scroll = 0;
