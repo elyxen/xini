@@ -988,6 +988,7 @@ impl App {
             }
             if !s.closing {
                 s.closing = true;
+                s.fresh = true;
                 s.born = Instant::now();
                 s.dirty = true;
                 s.layer.set_keyboard_interactivity(KeyboardInteractivity::None);

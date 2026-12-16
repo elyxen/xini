@@ -113,8 +113,12 @@ impl App {
             }
             let is_drawer_modal = smooth
                 && s.kind == SKind::Modal
-                && ((st.modal == Some(Modal::Launcher) && crate::launcher::is_drawer(st))
-                    || (s.closing && st.modal.is_none() && crate::launcher::was_drawer()));
+                && if s.closing {
+                    (st.closing_modal == Some(Modal::Launcher) && crate::launcher::is_drawer(st))
+                        || (st.closing_modal.is_none() && crate::launcher::was_drawer())
+                } else {
+                    st.modal == Some(Modal::Launcher) && crate::launcher::is_drawer(st)
+                };
 
             let (k, raw_t, finished) = if smooth {
                 match s.kind {

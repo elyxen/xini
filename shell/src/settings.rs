@@ -1366,8 +1366,13 @@ fn draw_modern(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let s = &st.set;
     let tabs_mode = s.settings_tabs_mode.as_str();
 
-    // Transparent outer gutters — clicking empty backdrop space closes Settings
-    ui.zone(R::new(0, 0, w, h), Act::CloseModal, Cur::Default);
+    // Outer gutters: clicking outside collapses an open rail submenu and never accidentally closes Settings
+    let gutter_act = if st.srail_open.is_some() {
+        Act::SCycle("srail_close")
+    } else {
+        Act::Block
+    };
+    ui.zone(R::new(0, 0, w, h), gutter_act, Cur::Default);
 
     // Main Settings window frame (pixel-locked to horizontal center across inline / drop-left / drop-right)
     let (drop_pad, fr) = modern_frame_rect(s, w, h);
@@ -1401,6 +1406,8 @@ fn draw_modern(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let rail_right = (fr.x - rail_gap).max(drop_pad + 36);
     let rail_base_left = drop_pad + 6;
 
+    // Safety pad behind left rail & inter-button gaps so a slight miss never collapses or closes anything
+    ui.zone(R::new(drop_pad, (rail_y0 - 8).max(0), (fr.x - drop_pad + 2).max(0), total_rail_h + 16), Act::Block, Cur::Default);
     ui.cv.push_clip(R::new(drop_pad, 0, (fr.x - drop_pad - 2).max(0), h));
     // Home gate button at top of left-center rail
     {
@@ -1887,7 +1894,9 @@ fn draw_modern(ui: &mut Ui, st: &State, w: i32, h: i32) {
                 // Accent anchor tab on the right edge facing the clicked left-center button
                 let tab_y = (btn_cy - 10).clamp(pr.y + 8, (pr.bottom() - 28).max(pr.y + 8));
                 ui.cv.rounded_fill(R::new(pr.right() - 4, tab_y, 3, 20), 1, t.red);
-                ui.zone(pr, Act::Block, Cur::Default);
+                // Bridge the small seam between drop-left menu and the left rail buttons
+                let seam_w = ((drop_pad + 8) - pr.x).max(pr.w);
+                ui.zone(R::new(pr.x, pr.y, seam_w, pr.h), Act::Block, Cur::Default);
 
                 if cur_w >= 48 {
                     let inner_x = pr.x + 10;

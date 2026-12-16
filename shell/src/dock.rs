@@ -501,6 +501,8 @@ impl App {
         // снимка двигало окна (исключённая зона) и заново проявляло док
         let on = self.st.set.dock && !self.st.locked && !out.is_empty();
         if !on {
+            self.st.dock_hover = false;
+            self.st.dock_leave = None;
             for k in [SKind::Dock, SKind::DockEdge] {
                 for id in self.find(&k) {
                     self.destroy(id);
@@ -572,6 +574,10 @@ impl App {
                         s.input = Some(vec![p]);
                         s.anchor_side = self.st.set.dock_side.clone();
                     }
+                    // Edge-graze guard: arm leave timer until PointerEnter actually lands on SKind::Dock
+                    if self.st.dock_hover && self.st.dock_leave.is_none() {
+                        self.st.dock_leave = Some(Instant::now());
+                    }
                 }
             }
         } else {
@@ -605,10 +611,18 @@ impl App {
         }
     }
 
-    /// тик: курсор ушёл давно — спрятать
+    /// тик: курсор ушёл давно — спрятать (плюс страховка от пропущенного Wayland Leave)
     pub fn dock_tick(&mut self) {
+        let ptr_on_dock = self.ptr.is_some_and(|(sid, _, _)| {
+            matches!(self.surf_kind(sid), Some(SKind::Dock | SKind::DockEdge))
+        });
+        if self.st.dock_hover && !ptr_on_dock && self.st.dock_leave.is_none() && self.st.menu.is_none() {
+            self.st.dock_leave = Some(Instant::now());
+        }
         if let Some(t) = self.st.dock_leave {
-            if t.elapsed().as_millis() > 650 && self.st.menu.is_none() {
+            if ptr_on_dock {
+                self.st.dock_leave = None;
+            } else if t.elapsed().as_millis() > 650 && self.st.menu.is_none() {
                 self.st.dock_leave = None;
                 self.st.dock_hover = false;
                 self.sync_dock();

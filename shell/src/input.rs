@@ -70,8 +70,11 @@ impl App {
         let (x, y) = e.position;
         match e.kind {
             PointerEventKind::Enter { serial } => {
-                if matches!(self.surf_kind(sid), Some(SKind::Dock | SKind::DockEdge)) {
-                    self.dock_hover(true);
+                match self.surf_kind(sid) {
+                    Some(SKind::Dock | SKind::DockEdge) => self.dock_hover(true),
+                    Some(SKind::Menu) => {}
+                    _ if self.st.dock_hover && self.st.menu.is_none() => self.dock_hover(false),
+                    _ => {}
                 }
                 self.enter_serial = serial;
                 self.cursor_now = None;
@@ -84,7 +87,7 @@ impl App {
                 }
             }
             PointerEventKind::Leave { .. } => {
-                if self.surf_kind(sid) == Some(SKind::Dock) {
+                if matches!(self.surf_kind(sid), Some(SKind::Dock | SKind::DockEdge)) {
                     self.dock_hover(false);
                 }
                 if self.ptr.map(|p| p.0) == Some(sid) {
@@ -133,6 +136,12 @@ impl App {
                         Some(SKind::Dim) if self.st.modal == Some(Modal::Walls) => self.walls_back(),
                         // щелчок мимо мастера не закрывает его: сначала вопрос
                         Some(SKind::Dim) if self.st.welcome.is_some() => self.welcome_ask(),
+                        Some(SKind::Dim) if self.st.modal == Some(Modal::Settings) => {
+                            if self.st.srail_open.is_some() {
+                                self.st.srail_open = None;
+                                self.dirty(&SKind::Modal);
+                            }
+                        }
                         Some(SKind::Dim) => self.close_modal(),
                         Some(SKind::Catcher) => {
                             self.close_popup();
