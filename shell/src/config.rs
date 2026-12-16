@@ -452,6 +452,10 @@ pub struct Settings {
     /// свой адрес репозитория ("" — откуда ставили; публичный и приватный — один и тот же)
     pub update_repo: String,
     pub plugins_enabled: Vec<String>,
+    /// запускать анимацию запуска при старте шелла
+    pub startup_anim: bool,
+    /// команда анимации запуска (хранится локально в shell.json)
+    pub startup_anim_cmd: String,
 }
 
 /// группа модуля — только для переноса старых настроек (migrate_seps)
@@ -738,6 +742,8 @@ impl Default for Settings {
             update_verify: "auto".into(),
             update_repo: String::new(),
             plugins_enabled: Vec::new(),
+            startup_anim: false,
+            startup_anim_cmd: String::new(),
         }
     }
 }

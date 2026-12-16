@@ -1,13 +1,15 @@
 // External plugin manager: scans ~/.config/yami/plugins/<id>/plugin.json,
 // maintains the live theme contract (~/.cache/yami/theme.json), manages autostart daemons,
-// dual-binary settings studios, plugins.kdl hotkeys, and Settings -> Desktop -> Plugins.
+// dual-binary settings studios, plugins.kdl hotkeys, per-plugin detail pages,
+// single-instance locked startup animation, and Settings -> Desktop -> Plugins.
 
 use crate::app::{App, SKind, State};
 use crate::font::PX;
 use crate::gfx::{BoxStyle, R};
 use crate::settings::title;
-use crate::ui::{Act, Tone, Ui};
+use crate::ui::{Act, Cur, Tone, Ui};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -31,6 +33,10 @@ pub struct PluginManifest {
     pub hotkey: String,
     pub settings_hotkey: String,
     pub autostart: bool,
+    /// plugin provides a startup animation managed inside its own detail page (single-instance)
+    pub startup_anim: bool,
+    /// default startup command for this plugin (falls back to env + exec + args if empty)
+    pub startup_cmd: String,
     pub env: BTreeMap<String, String>,
 }
 
@@ -46,7 +52,11 @@ pub struct PluginEntry {
 #[derive(Default)]
 pub struct PlugMgr {
     pub list: Vec<PluginEntry>,
+    pub selected: Option<String>,
+    /// false = locked by default so startup command cannot be accidentally erased
+    pub startup_cmd_unlocked: bool,
     daemons: HashMap<String, Child>,
+    startup_child: RefCell<Option<Child>>,
 }
 
 impl Drop for PlugMgr {
@@ -55,6 +65,7 @@ impl Drop for PlugMgr {
             unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
             let _ = child.try_wait();
         }
+        self.stop_startup_child();
     }
 }
 
@@ -107,9 +118,15 @@ fn resolve_exec(dir: &Path, raw: &str) -> Option<PathBuf> {
     if Path::new(exec).components().any(|c| matches!(c, Component::ParentDir)) {
         return None;
     }
-    let local_cand = if exec.starts_with('/') { PathBuf::from(exec) } else { dir.join(exec) };
-    if is_exec(&local_cand) {
-        return Some(local_cand);
+    let expanded = if let Some(rest) = exec.strip_prefix("~/") {
+        yami_px::paths::home().join(rest)
+    } else if exec.starts_with('/') {
+        PathBuf::from(exec)
+    } else {
+        dir.join(exec)
+    };
+    if is_exec(&expanded) {
+        return Some(expanded);
     }
     if !exec.contains('/') {
         let bin_cand = yami_px::paths::home().join(".local/bin").join(exec);
@@ -135,6 +152,141 @@ fn apply_plugin_env(cmd: &mut Command, entry: &PluginEntry, t: &crate::theme::Th
     }
 }
 
+fn format_plugin_cmd(entry: &PluginEntry) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !entry.manifest.env.is_empty() {
+        parts.push("env".into());
+        for (k, v) in &entry.manifest.env {
+            if !k.is_empty() && !k.contains('=') && !k.contains('\0') {
+                parts.push(format!("{k}={v}"));
+            }
+        }
+    }
+    if let Some(exe) = &entry.resolved_exec {
+        parts.push(exe.to_string_lossy().into_owned());
+    } else if !entry.manifest.exec.trim().is_empty() {
+        parts.push(entry.manifest.exec.trim().to_string());
+    }
+    for a in &entry.manifest.args {
+        parts.push(a.clone());
+    }
+    parts.join(" ")
+}
+
+pub fn default_startup_cmd(entry: &PluginEntry) -> String {
+    let custom = entry.manifest.startup_cmd.trim();
+    if !custom.is_empty() {
+        return custom.to_string();
+    }
+    format_plugin_cmd(entry)
+}
+
+fn effective_startup_cmd(saved: &str, entry: &PluginEntry) -> String {
+    let s = saved.trim();
+    if s.is_empty() {
+        default_startup_cmd(entry)
+    } else {
+        s.to_string()
+    }
+}
+
+/// Extract the target executable basename from a shell command (skipping leading `env K=V` tokens).
+fn binary_name_from_cmd(cmd: &str) -> Option<String> {
+    let mut saw_env = false;
+    for tok in cmd.split_whitespace() {
+        let t = tok.trim_matches(|c| c == '"' || c == '\'');
+        if t.is_empty() {
+            continue;
+        }
+        if t == "env" && !saw_env {
+            saw_env = true;
+            continue;
+        }
+        if t.contains('=') && !t.starts_with('/') && !t.starts_with('~') && !t.starts_with('.') {
+            continue;
+        }
+        let base = Path::new(t).file_name()?.to_str()?;
+        if !base.is_empty() {
+            return Some(base.to_string());
+        }
+    }
+    None
+}
+
+fn binary_names_for(entry: &PluginEntry, cmd: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(b) = binary_name_from_cmd(cmd) {
+        names.push(b);
+    }
+    if let Some(exe) = &entry.resolved_exec {
+        if let Some(b) = exe.file_name().and_then(|s| s.to_str()) {
+            if !b.is_empty() && !names.iter().any(|x| x == b) {
+                names.push(b.to_string());
+            }
+        }
+    }
+    if let Some(b) = binary_name_from_cmd(&entry.manifest.startup_cmd) {
+        if !names.iter().any(|x| x == &b) {
+            names.push(b);
+        }
+    }
+    names
+}
+
+fn pids_matching_binary(bin_name: &str) -> Vec<i32> {
+    let me = std::process::id() as i32;
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/proc") else { return out };
+    for ent in rd.flatten() {
+        let Some(name) = ent.file_name().to_str().map(str::to_string) else { continue };
+        let Ok(pid) = name.parse::<i32>() else { continue };
+        if pid <= 1 || pid == me {
+            continue;
+        }
+        let comm_ok = std::fs::read_to_string(ent.path().join("comm"))
+            .map(|s| s.trim() == bin_name)
+            .unwrap_or(false);
+        let exe_ok = !comm_ok
+            && std::fs::read_link(ent.path().join("exe"))
+                .ok()
+                .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+                .is_some_and(|f| f == bin_name);
+        if comm_ok || exe_ok {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+fn kill_matching_binaries(names: &[String]) {
+    let mut pids = Vec::new();
+    for name in names {
+        for pid in pids_matching_binary(name) {
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    if pids.is_empty() {
+        return;
+    }
+    for &pid in &pids {
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+    for _ in 0..25 {
+        let alive = names.iter().any(|n| !pids_matching_binary(n).is_empty());
+        if !alive {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    for name in names {
+        for pid in pids_matching_binary(name) {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
 /// Returns `(id, title, hotkey, is_settings)` for every enabled plugin binding.
 pub fn enabled_hotkeys(set: &crate::config::Settings) -> Vec<(String, String, String, bool)> {
     if set.plugins_enabled.is_empty() {
@@ -148,7 +300,7 @@ pub fn enabled_hotkeys(set: &crate::config::Settings) -> Vec<(String, String, St
             continue;
         }
         let hk = e.manifest.hotkey.trim();
-        if e.resolved_exec.is_some() && !hk.is_empty() {
+        if (e.resolved_exec.is_some() || !e.manifest.startup_cmd.trim().is_empty()) && !hk.is_empty() {
             out.push((e.id.clone(), e.manifest.name.clone(), hk.to_string(), false));
         }
         let shk = e.manifest.settings_hotkey.trim();
@@ -210,6 +362,73 @@ impl PlugMgr {
         self.daemons.contains_key(id)
     }
 
+    pub fn is_startup_anim_running(&self) -> bool {
+        let mut slot = self.startup_child.borrow_mut();
+        if let Some(ch) = slot.as_mut() {
+            if matches!(ch.try_wait(), Ok(None)) {
+                return true;
+            }
+            *slot = None;
+        }
+        false
+    }
+
+    pub fn is_entry_live(&self, entry: &PluginEntry, saved_cmd: &str) -> bool {
+        if entry.manifest.startup_anim {
+            if self.is_startup_anim_running() {
+                return true;
+            }
+            let cmd = effective_startup_cmd(saved_cmd, entry);
+            return binary_names_for(entry, &cmd).iter().any(|b| !pids_matching_binary(b).is_empty());
+        }
+        entry.manifest.autostart && self.is_daemon_running(&entry.id)
+    }
+
+    pub fn stop_startup_child(&self) {
+        if let Some(mut ch) = self.startup_child.borrow_mut().take() {
+            unsafe { libc::kill(-(ch.id() as i32), libc::SIGTERM) };
+            for _ in 0..15 {
+                if !matches!(ch.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            unsafe { libc::kill(-(ch.id() as i32), libc::SIGKILL) };
+            let _ = ch.try_wait();
+        }
+    }
+
+    pub fn stop_startup_anim_for(&self, entry: &PluginEntry, cmd: &str) {
+        self.stop_startup_child();
+        let names = binary_names_for(entry, cmd);
+        kill_matching_binaries(&names);
+    }
+
+    /// Single-instance launcher: kills any existing instance of the model first so duplicate models never run.
+    pub fn spawn_startup_anim_single(&self, entry: &PluginEntry, raw_cmd: &str, t: &crate::theme::Theme) -> bool {
+        let cmd_str = effective_startup_cmd(raw_cmd, entry);
+        if cmd_str.trim().is_empty() {
+            return false;
+        }
+        // Guarantee single instance: stop tracked child + any orphan matching the binary
+        self.stop_startup_anim_for(entry, &cmd_str);
+        let mut cmd = Command::new("sh");
+        cmd.arg("-lc")
+            .arg(&cmd_str)
+            .current_dir(&entry.dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        apply_plugin_env(&mut cmd, entry, t);
+        crate::proc::owned(&mut cmd);
+        if let Ok(ch) = cmd.spawn() {
+            *self.startup_child.borrow_mut() = Some(ch);
+            return true;
+        }
+        false
+    }
+
     pub fn reload(&mut self) {
         let root = crate::dirs::plugins_dir();
         let mut out = Vec::new();
@@ -251,15 +470,23 @@ impl PlugMgr {
             });
         }
         out.sort_by(|a, b| a.manifest.name.to_lowercase().cmp(&b.manifest.name.to_lowercase()));
+        if let Some(sel) = &self.selected {
+            if !out.iter().any(|e| &e.id == sel) {
+                self.selected = None;
+                self.startup_cmd_unlocked = false;
+            }
+        }
         self.list = out;
     }
 
     pub fn sync_daemons(&mut self, enabled: &[String], t: &crate::theme::Theme) {
         self.daemons.retain(|_, ch| matches!(ch.try_wait(), Ok(None)));
+        // Plugins with `startup_anim: true` are managed exclusively as single-instance startup models
+        // so sync_daemons NEVER spawns a duplicate second model.
         let want: Vec<PluginEntry> = self
             .list
             .iter()
-            .filter(|e| e.manifest.autostart && enabled.iter().any(|x| x == &e.id))
+            .filter(|e| e.manifest.autostart && !e.manifest.startup_anim && enabled.iter().any(|x| x == &e.id))
             .cloned()
             .collect();
         let gone: Vec<String> = self
@@ -296,6 +523,100 @@ impl PlugMgr {
 }
 
 impl App {
+    fn selected_startup_plugin(&self) -> Option<PluginEntry> {
+        if let Some(sel) = self.st.plugmgr.selected.as_deref() {
+            if let Some(e) = self.st.plugmgr.list.iter().find(|e| e.id == sel && e.manifest.startup_anim) {
+                return Some(e.clone());
+            }
+        }
+        self.st.plugmgr.list.iter().find(|e| e.manifest.startup_anim).cloned()
+    }
+
+    fn enabled_startup_plugin(&self) -> Option<PluginEntry> {
+        self.st
+            .plugmgr
+            .list
+            .iter()
+            .find(|e| e.manifest.startup_anim && self.st.set.plugins_enabled.iter().any(|x| x == &e.id))
+            .cloned()
+    }
+
+    /// Runs once on fresh shell startup / reboot ONLY if the startup-animation plugin is ON AND startupAnim is ON.
+    pub fn maybe_start_startup_anim(&mut self) {
+        let Some(entry) = self.enabled_startup_plugin() else {
+            // Plugin is OFF: ensure nothing runs on startup
+            for e in self.st.plugmgr.list.iter().filter(|e| e.manifest.startup_anim) {
+                let cmd = effective_startup_cmd(&self.st.set.startup_anim_cmd, e);
+                self.st.plugmgr.stop_startup_anim_for(e, &cmd);
+            }
+            return;
+        };
+        if !self.st.set.startup_anim {
+            return;
+        }
+        let cmd = effective_startup_cmd(&self.st.set.startup_anim_cmd, &entry);
+        if self.st.set.startup_anim_cmd.trim().is_empty() && !cmd.is_empty() {
+            self.st.set.startup_anim_cmd = cmd.clone();
+            self.save_now();
+        }
+        write_theme_contract(&self.st.set, &self.st.t);
+        self.st.plugmgr.spawn_startup_anim_single(&entry, &cmd, &self.st.t);
+    }
+
+    pub fn toggle_startup_anim(&mut self) {
+        let Some(entry) = self.selected_startup_plugin() else {
+            self.st.set.startup_anim = false;
+            return;
+        };
+        let enabled = self.st.set.plugins_enabled.iter().any(|x| x == &entry.id);
+        if !enabled {
+            // Plugin is OFF -> strictly disabled; cannot turn on startup animation
+            self.st.set.startup_anim = false;
+            let cmd = effective_startup_cmd(&self.st.set.startup_anim_cmd, &entry);
+            self.st.plugmgr.stop_startup_anim_for(&entry, &cmd);
+            self.toast_note("плагин выключен", "сначала включи плагин");
+            return;
+        }
+        self.st.set.startup_anim = !self.st.set.startup_anim;
+        let cmd = effective_startup_cmd(&self.st.set.startup_anim_cmd, &entry);
+        if !self.st.set.startup_anim {
+            self.st.plugmgr.stop_startup_anim_for(&entry, &cmd);
+        } else if self.st.set.startup_anim_cmd.trim().is_empty() && !cmd.is_empty() {
+            self.st.set.startup_anim_cmd = cmd;
+        }
+    }
+
+    pub fn test_startup_anim(&mut self) {
+        let Some(entry) = self.selected_startup_plugin() else {
+            return;
+        };
+        if !self.st.set.plugins_enabled.iter().any(|x| x == &entry.id) {
+            self.toast_note("плагин выключен", "сначала включи плагин");
+            return;
+        }
+        if !self.st.set.startup_anim {
+            return;
+        }
+        if self.st.plugmgr.startup_cmd_unlocked {
+            let typed = self.st.startup_anim_field.text.trim().to_string();
+            let final_cmd = if typed.is_empty() { default_startup_cmd(&entry) } else { typed };
+            self.st.set.startup_anim_cmd = final_cmd.clone();
+            self.st.startup_anim_field.set(&final_cmd);
+            self.st.plugmgr.startup_cmd_unlocked = false;
+            self.st.field_focus = None;
+            self.save_now();
+        }
+        let cmd = effective_startup_cmd(&self.st.set.startup_anim_cmd, &entry);
+        if cmd.is_empty() {
+            self.toast_note("анимация запуска", "укажи команду запуска");
+            return;
+        }
+        write_theme_contract(&self.st.set, &self.st.t);
+        if !self.st.plugmgr.spawn_startup_anim_single(&entry, &cmd, &self.st.t) {
+            self.toast_note("анимация запуска", "не удалось запустить команду");
+        }
+    }
+
     pub fn launch_plugin(&mut self, id: &str) {
         if !self.st.plugmgr.list.iter().any(|e| e.id == id) {
             self.st.plugmgr.reload();
@@ -308,11 +629,17 @@ impl App {
             self.toast_note("плагин выключен", "включи его в Настройки → Рабочий стол → Плагины");
             return;
         }
+        write_theme_contract(&self.st.set, &self.st.t);
+        // Single-instance path for startup-animation plugins (never spawns a duplicate model)
+        if entry.manifest.startup_anim {
+            let cmd = effective_startup_cmd(&self.st.set.startup_anim_cmd, &entry);
+            self.st.plugmgr.spawn_startup_anim_single(&entry, &cmd, &self.st.t);
+            return;
+        }
         let Some(exe) = &entry.resolved_exec else {
             self.toast_note("файл плагина не найден", &entry.manifest.exec);
             return;
         };
-        write_theme_contract(&self.st.set, &self.st.t);
         if entry.manifest.autostart {
             self.st.plugmgr.sync_daemons(&self.st.set.plugins_enabled, &self.st.t);
             return;
@@ -349,7 +676,7 @@ impl App {
             return;
         };
         write_theme_contract(&self.st.set, &self.st.t);
-        if entry.manifest.autostart {
+        if entry.manifest.autostart && !entry.manifest.startup_anim {
             self.st.plugmgr.sync_daemons(&self.st.set.plugins_enabled, &self.st.t);
         }
         let mut cmd = Command::new("setsid");
@@ -366,11 +693,40 @@ impl App {
 
     pub fn plugmgr_click(&mut self, a: &Act) -> bool {
         match a {
+            Act::SPlugOpen(id) => {
+                self.st.plugmgr.selected = Some(id.clone());
+                self.st.plugmgr.startup_cmd_unlocked = false;
+                self.st.sscroll = (0, "plugins");
+                self.st.field_focus = None;
+                self.dirty(&SKind::Modal);
+                true
+            }
             Act::SPlugToggle(id) => {
-                if let Some(pos) = self.st.set.plugins_enabled.iter().position(|x| x == id) {
+                let turned_on = if let Some(pos) = self.st.set.plugins_enabled.iter().position(|x| x == id) {
                     self.st.set.plugins_enabled.remove(pos);
+                    false
                 } else {
                     self.st.set.plugins_enabled.push(id.clone());
+                    true
+                };
+                if let Some(entry) = self.st.plugmgr.list.iter().find(|e| &e.id == id).cloned() {
+                    if entry.manifest.startup_anim {
+                        let cmd = effective_startup_cmd(&self.st.set.startup_anim_cmd, &entry);
+                        if !turned_on {
+                            // Plugin turned OFF -> kill running model immediately, lock command, block startup & test
+                            self.st.plugmgr.stop_startup_anim_for(&entry, &cmd);
+                            self.st.plugmgr.startup_cmd_unlocked = false;
+                            self.st.field_focus = None;
+                        } else {
+                            if self.st.set.startup_anim_cmd.trim().is_empty() && !cmd.is_empty() {
+                                self.st.set.startup_anim_cmd = cmd.clone();
+                            }
+                            if self.st.set.startup_anim {
+                                write_theme_contract(&self.st.set, &self.st.t);
+                                self.st.plugmgr.spawn_startup_anim_single(&entry, &cmd, &self.st.t);
+                            }
+                        }
+                    }
                 }
                 self.st.plugmgr.sync_daemons(&self.st.set.plugins_enabled, &self.st.t);
                 crate::plugmgr::write_plugins_kdl(&self.st.set);
@@ -380,10 +736,19 @@ impl App {
             }
             Act::SPlugRun(id) => {
                 self.launch_plugin(id);
+                self.dirty(&SKind::Modal);
                 true
             }
             Act::SPlugSettings(id) => {
                 self.launch_plugin_settings(id);
+                true
+            }
+            Act::SCycle("plugins_back") => {
+                self.st.plugmgr.selected = None;
+                self.st.plugmgr.startup_cmd_unlocked = false;
+                self.st.sscroll = (0, "plugins");
+                self.st.field_focus = None;
+                self.dirty(&SKind::Modal);
                 true
             }
             Act::SCycle("plugins_reload") => {
@@ -399,12 +764,346 @@ impl App {
                 App::open_dir(d.to_string_lossy().into_owned());
                 true
             }
+            Act::SCycle("startup_anim_unlock") => {
+                if let Some(entry) = self.selected_startup_plugin() {
+                    if !self.st.set.plugins_enabled.iter().any(|x| x == &entry.id) {
+                        self.toast_note("плагин выключен", "сначала включи плагин");
+                        return true;
+                    }
+                    let cmd = effective_startup_cmd(&self.st.set.startup_anim_cmd, &entry);
+                    self.st.startup_anim_field.set(&cmd);
+                    self.st.plugmgr.startup_cmd_unlocked = true;
+                    self.st.field_focus = Some("startup_anim_cmd");
+                    self.dirty(&SKind::Modal);
+                }
+                true
+            }
+            Act::SCycle("startup_anim_apply") => {
+                let typed = self.st.startup_anim_field.text.trim().to_string();
+                let final_cmd = if typed.is_empty() {
+                    // Empty / cleared -> automatically restore default command!
+                    self.selected_startup_plugin()
+                        .map(|e| default_startup_cmd(&e))
+                        .unwrap_or_default()
+                } else {
+                    typed
+                };
+                self.st.set.startup_anim_cmd = final_cmd.clone();
+                self.st.startup_anim_field.set(&final_cmd);
+                self.st.plugmgr.startup_cmd_unlocked = false;
+                self.st.field_focus = None;
+                self.settings_changed();
+                self.save_now();
+                self.dirty(&SKind::Modal);
+                true
+            }
+            Act::SCycle("startup_anim_reset") => {
+                if let Some(entry) = self.selected_startup_plugin() {
+                    let def = default_startup_cmd(&entry);
+                    self.st.set.startup_anim_cmd = def.clone();
+                    self.st.startup_anim_field.set(&def);
+                    self.st.plugmgr.startup_cmd_unlocked = false;
+                    self.st.field_focus = None;
+                    self.settings_changed();
+                    self.save_now();
+                    self.dirty(&SKind::Modal);
+                }
+                true
+            }
+            Act::SCycle("startup_anim_test") => {
+                self.test_startup_anim();
+                self.dirty(&SKind::Modal);
+                true
+            }
+            Act::SCycle("startup_anim_stop") => {
+                if let Some(entry) = self.selected_startup_plugin() {
+                    let cmd = effective_startup_cmd(&self.st.set.startup_anim_cmd, &entry);
+                    self.st.plugmgr.stop_startup_anim_for(&entry, &cmd);
+                } else {
+                    self.st.plugmgr.stop_startup_child();
+                }
+                self.dirty(&SKind::Modal);
+                true
+            }
             _ => false,
         }
     }
 }
 
+fn draw_startup_anim_section(ui: &mut Ui, st: &State, b: R, mut y: i32, entry: &PluginEntry, enabled: bool) -> i32 {
+    let t = ui.t;
+    let s = &st.set;
+    let active_startup = enabled && s.startup_anim;
+    let running = enabled && st.plugmgr.is_entry_live(entry, &s.startup_anim_cmd);
+    let unlocked = enabled && st.plugmgr.startup_cmd_unlocked;
+    let eff_cmd = effective_startup_cmd(&s.startup_anim_cmd, entry);
+
+    y = title(ui, b.x, y, b.w, "анимация запуска");
+    let card_h = if !enabled {
+        76
+    } else if active_startup {
+        142
+    } else {
+        102
+    };
+    let card = R::new(b.x, y, b.w, card_h);
+    ui.cv.pxbox(card, &BoxStyle::new(t.surface, if active_startup { t.red } else { t.border }));
+
+    let ix = card.x + 14;
+    let iw = card.w - 28;
+    let mut cy = card.y + 10;
+
+    if !enabled {
+        ui.toggle(
+            R::new(ix, cy, iw, 34),
+            "анимация запуска",
+            "выключено (плагин отключён)",
+            false,
+            Act::SBool("startup_anim"),
+        );
+        ui.text_in(
+            PX,
+            R::new(ix, cy + 40, iw, 18),
+            "включи плагин выше, чтобы включить запуск при старте и тест",
+            t.warn,
+        );
+        return y + card_h + 14;
+    }
+
+    // Row 1: Toggle ON/OFF (+ LIVE badge if running)
+    let tog_w = if running { iw - 60 } else { iw };
+    ui.toggle(
+        R::new(ix, cy, tog_w, 36),
+        "анимация запуска",
+        "запускать модель при старте / перезагрузке",
+        s.startup_anim,
+        Act::SBool("startup_anim"),
+    );
+    if running {
+        let lr = R::new(card.right() - 64, cy + 9, 50, 18);
+        ui.cv.pxbox(lr, &BoxStyle::new(t.code_bg, t.ok));
+        ui.text_center(PX, lr, "LIVE", t.ok);
+    }
+    cy += 42;
+
+    // Row 2: Locked command view by default; Unlock -> editable field (empty + Enter restores default!)
+    if !unlocked {
+        let btn_w = (ui.w(PX, "разблок.") + 30).max(94);
+        let box_w = (iw - btn_w - 8).max(140);
+        let cmd_box = R::new(ix, cy, box_w, 28);
+        ui.cv.pxbox(cmd_box, &BoxStyle::new(t.code_bg, t.border));
+        ui.cv.icon("lock", cmd_box.x + 8, cmd_box.y + 7, 2, t.text_faint);
+        ui.text_in(
+            PX,
+            R::new(cmd_box.x + 28, cmd_box.y + 4, (cmd_box.w - 34).max(40), 20),
+            &eff_cmd,
+            t.text_dim,
+        );
+        ui.button(
+            R::new(ix + box_w + 8, cy, btn_w, 28),
+            "разблок.",
+            "lock",
+            Tone::Ghost,
+            false,
+            true,
+            Act::SCycle("startup_anim_unlock"),
+        );
+    } else {
+        let reset_w = (ui.w(PX, "сброс") + 28).max(78);
+        let save_w = (ui.w(PX, "сохранить") + 28).max(86);
+        let field_w = (iw - save_w - reset_w - 16).max(120);
+        let focused = st.field_focus == Some("startup_anim_cmd");
+        ui.field(
+            R::new(ix, cy, field_w, 28),
+            &st.startup_anim_field,
+            "пусто + Enter — вернуть по умолчанию",
+            focused,
+            false,
+            Act::SField("startup_anim_cmd"),
+        );
+        ui.button(
+            R::new(ix + field_w + 8, cy, save_w, 28),
+            "сохранить",
+            "lock",
+            Tone::Primary,
+            false,
+            true,
+            Act::SCycle("startup_anim_apply"),
+        );
+        ui.button(
+            R::new(ix + field_w + save_w + 16, cy, reset_w, 28),
+            "сброс",
+            "reboot",
+            Tone::Ghost,
+            false,
+            true,
+            Act::SCycle("startup_anim_reset"),
+        );
+    }
+    cy += 38;
+
+    // Row 3: Shown ONLY when Startup Animation is ON -> Test (+ Stop if running)
+    if active_startup {
+        let test_w = (ui.w(PX, "тест") + 32).max(90);
+        ui.button(
+            R::new(ix, cy, test_w, 28),
+            "тест",
+            "play",
+            Tone::Primary,
+            false,
+            !eff_cmd.trim().is_empty(),
+            Act::SCycle("startup_anim_test"),
+        );
+        if running {
+            let stop_w = (ui.w(PX, "стоп") + 32).max(84);
+            ui.button(
+                R::new(ix + test_w + 8, cy, stop_w, 28),
+                "стоп",
+                "stop",
+                Tone::Danger,
+                false,
+                true,
+                Act::SCycle("startup_anim_stop"),
+            );
+        }
+    }
+
+    y + card_h + 14
+}
+
+fn draw_plugin_detail(ui: &mut Ui, st: &State, b: R, entry: &PluginEntry) {
+    let t = ui.t;
+    let m = &entry.manifest;
+    let enabled = st.set.plugins_enabled.iter().any(|x| x == &entry.id);
+    let has_bin = entry.resolved_exec.is_some() || !m.startup_cmd.trim().is_empty();
+    let has_studio = entry.resolved_settings_exec.is_some();
+    let live = enabled && st.plugmgr.is_entry_live(entry, &st.set.startup_anim_cmd);
+
+    // Top bar: Back + Plugin name
+    let back_w = (ui.w(PX, "назад") + 30).max(74);
+    ui.button(
+        R::new(b.x, b.y - 3, back_w, 24),
+        "назад",
+        "left",
+        Tone::Ghost,
+        false,
+        true,
+        Act::SCycle("plugins_back"),
+    );
+    let mut y = title(ui, b.x + back_w + 10, b.y, (b.w - back_w - 10).max(100), &m.name);
+
+    // Detail summary card
+    let card = R::new(b.x, y, b.w, 134);
+    ui.cv.pxbox(card, &BoxStyle::new(t.surface, if enabled { t.red } else { t.border }));
+
+    let ic_box = R::new(card.x + 14, card.y + 16, 40, 40);
+    ui.cv.pxbox(ic_box, &BoxStyle::new(t.code_bg, if live { t.ok } else if enabled { t.red } else { t.border }));
+    ui.cv.icon_in(&m.icon, ic_box, 2, if live { t.ok } else if enabled { t.red } else { t.text_dim });
+
+    let tx = ic_box.right() + 14;
+    let tw = (card.right() - tx - 14).max(100);
+    let mut bx = tx;
+    let nw = ui.w(PX, &m.name).min(tw);
+    ui.text_in(PX, R::new(bx, card.y + 14, nw + 4, 22), &m.name, t.text_hi);
+    bx += nw + 10;
+
+    if !m.version.is_empty() && bx + 36 < tx + tw {
+        let vtag = format!("v{}", m.version.trim_start_matches('v'));
+        let vw = ui.w(PX, &vtag);
+        ui.text_in(PX, R::new(bx, card.y + 15, vw + 4, 20), &vtag, t.text_faint);
+        bx += vw + 10;
+    }
+    let kw = ui.w(PX, &m.kind) + 12;
+    if bx + kw < tx + tw {
+        let kr = R::new(bx, card.y + 15, kw, 18);
+        ui.cv.pxbox(kr, &BoxStyle::new(t.code_bg, t.border));
+        ui.text_center(PX, kr, &m.kind, t.text_dim);
+        bx += kw + 6;
+    }
+    if live {
+        let lw = ui.w(PX, "LIVE") + 12;
+        if bx + lw < tx + tw {
+            let lr = R::new(bx, card.y + 15, lw, 18);
+            ui.cv.pxbox(lr, &BoxStyle::new(t.code_bg, t.ok));
+            ui.text_center(PX, lr, "LIVE", t.ok);
+        }
+    }
+
+    let desc = if !m.description.is_empty() {
+        m.description.as_str()
+    } else if !m.author.is_empty() {
+        m.author.as_str()
+    } else {
+        m.exec.as_str()
+    };
+    ui.text_in(PX, R::new(tx, card.y + 40, tw, 20), desc, t.text_dim);
+
+    let exe_line = if let Some(p) = &entry.resolved_exec {
+        p.to_string_lossy().into_owned()
+    } else if !m.startup_cmd.trim().is_empty() {
+        m.startup_cmd.clone()
+    } else {
+        format!("{} ({})", crate::i18n::tr("файл не найден"), m.exec)
+    };
+    ui.text_in(PX, R::new(card.x + 14, card.y + 68, card.w - 28, 18), &exe_line, if has_bin { t.text_faint } else { t.warn });
+
+    // Action row inside plugin detail card
+    let ay = card.y + 94;
+    let mut ax = card.x + 14;
+    let tog_w = 72;
+    ui.button(
+        R::new(ax, ay, tog_w, 28),
+        if enabled { "вкл" } else { "выкл" },
+        "",
+        if enabled { Tone::Primary } else { Tone::Plain },
+        enabled,
+        true,
+        Act::SPlugToggle(entry.id.clone()),
+    );
+    ax += tog_w + 8;
+
+    if has_studio {
+        let st_w = ui.w(PX, "студия") + 28;
+        ui.button(
+            R::new(ax, ay, st_w, 28),
+            "студия",
+            "gear",
+            Tone::Plain,
+            false,
+            enabled,
+            Act::SPlugSettings(entry.id.clone()),
+        );
+        ax += st_w + 8;
+    }
+
+    if !m.autostart && !m.startup_anim {
+        let run_w = ui.w(PX, "запустить") + 28;
+        ui.button(
+            R::new(ax, ay, run_w, 28),
+            "запустить",
+            "play",
+            Tone::Plain,
+            false,
+            enabled && has_bin,
+            Act::SPlugRun(entry.id.clone()),
+        );
+    }
+
+    y += card.h + 18;
+    // Startup Animation section ONLY appears inside plugins that declare `startupAnim: true`
+    if m.startup_anim {
+        draw_startup_anim_section(ui, st, b, y, entry, enabled);
+    }
+}
+
 pub fn tab(ui: &mut Ui, st: &State, b: R) {
+    if let Some(sel) = st.plugmgr.selected.as_deref() {
+        if let Some(entry) = st.plugmgr.list.iter().find(|e| e.id == sel) {
+            draw_plugin_detail(ui, st, b, entry);
+            return;
+        }
+    }
+
     let t = ui.t;
     let mut rx = b.right();
     let rel_w = ui.w(PX, "обновить") + 32;
@@ -420,29 +1119,32 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
     y += 26;
 
     if st.plugmgr.list.is_empty() {
-        let card = R::new(b.x, y + 4, b.w, 128);
+        let card = R::new(b.x, y + 4, b.w, 120);
         ui.cv.pxbox(card, &BoxStyle::new(t.surface, t.border));
-        ui.cv.icon("bolt", card.x + card.w / 2 - 7, card.y + 26, 2, t.text_faint);
-        ui.text_center(PX, R::new(card.x + 12, card.y + 54, card.w - 24, 22), "плагинов пока нет", t.text_dim);
-        ui.text_center(PX, R::new(card.x + 12, card.y + 80, card.w - 24, 20), "положи plugin.json в ~/.config/yami/plugins/<имя>/", t.text_faint);
+        ui.cv.icon("bolt", card.x + card.w / 2 - 7, card.y + 22, 2, t.text_faint);
+        ui.text_center(PX, R::new(card.x + 12, card.y + 50, card.w - 24, 22), "плагинов пока нет", t.text_dim);
+        ui.text_center(PX, R::new(card.x + 12, card.y + 76, card.w - 24, 20), "положи plugin.json в ~/.config/yami/plugins/<имя>/", t.text_faint);
         return;
     }
 
     for entry in &st.plugmgr.list {
         let m = &entry.manifest;
         let enabled = st.set.plugins_enabled.iter().any(|x| x == &entry.id);
-        let has_bin = entry.resolved_exec.is_some();
+        let has_bin = entry.resolved_exec.is_some() || !m.startup_cmd.trim().is_empty();
         let has_studio = entry.resolved_settings_exec.is_some();
-        let live = m.autostart && st.plugmgr.is_daemon_running(&entry.id);
+        let live = enabled && st.plugmgr.is_entry_live(entry, &st.set.startup_anim_cmd);
         let card = R::new(b.x, y, b.w, 78);
-        ui.cv.pxbox(card, &BoxStyle::new(t.surface, if enabled { t.red } else { t.border }));
+        let hov_card = ui.hover(card);
+        let bd = if enabled { t.red } else if hov_card { t.ember } else { t.border };
+        ui.cv.pxbox(card, &BoxStyle::new(t.surface, bd));
+        ui.zone(card, Act::SPlugOpen(entry.id.clone()), Cur::Pointer);
 
         // Left icon well
         let ic_box = R::new(card.x + 12, card.y + 22, 34, 34);
         ui.cv.pxbox(ic_box, &BoxStyle::new(t.code_bg, if live { t.ok } else if enabled { t.red } else { t.border }));
         ui.cv.icon_in(&m.icon, ic_box, 2, if live { t.ok } else if enabled { t.red } else { t.text_dim });
 
-        // Right buttons: On/Off + Studio (if settingsExec) + Run (if not autostart)
+        // Right buttons
         let mut right_x = card.right() - 12;
         let tog_w = 64;
         right_x -= tog_w;
@@ -470,7 +1172,7 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
             );
         }
 
-        if !m.autostart {
+        if !m.autostart && !m.startup_anim {
             let run_w = ui.w(PX, "запустить") + 28;
             right_x -= 8 + run_w;
             ui.button(
@@ -489,7 +1191,7 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
         let tw = (right_x - tx - 12).max(80);
         let mut bx = tx;
         let nw = ui.w(PX, &m.name).min(tw);
-        ui.text_in(PX, R::new(bx, card.y + 12, nw + 4, 22), &m.name, if enabled { t.text_hi } else { t.text });
+        ui.text_in(PX, R::new(bx, card.y + 12, nw + 4, 22), &m.name, if enabled || hov_card { t.text_hi } else { t.text });
         bx += nw + 10;
 
         if !m.version.is_empty() && bx + 36 < tx + tw {

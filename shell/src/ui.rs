@@ -100,6 +100,7 @@ pub enum Act {
     SPlugToggle(String),
     SPlugRun(String),
     SPlugSettings(String),
+    SPlugOpen(String),
     NightToggle,
     ReplySend,
     SModDel(usize, usize),

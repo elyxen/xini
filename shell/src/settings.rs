@@ -3525,7 +3525,11 @@ impl App {
             "login" => self.st.login_probe = crate::login::probe(),
             "look" if self.st.sets.is_none() => self.sets_load(),
             "home" => self.settings_home_load(false),
-            "plugins" => self.st.plugmgr.reload(),
+            "plugins" => {
+                self.st.plugmgr.reload();
+                self.st.plugmgr.selected = None;
+                self.st.plugmgr.startup_cmd_unlocked = false;
+            }
             _ => {}
         }
     }
@@ -3560,6 +3564,8 @@ impl App {
                         self.settings_click(&Act::SCycle("shot_dir_apply"));
                     } else if f == "game_apps" {
                         self.settings_click(&Act::SCycle("game_apply"));
+                    } else if f == "startup_anim_cmd" {
+                        self.settings_click(&Act::SCycle("startup_anim_apply"));
                     } else if f == "night_geo" {
                         self.settings_click(&Act::SCycle("geo_apply"));
                     } else if f == "weather_city" {
@@ -3582,6 +3588,7 @@ impl App {
                         "shot_dir" => &mut self.st.shot_field,
                         "float_apps" => &mut self.st.float_field,
                         "cast_hide" => &mut self.st.cast_field,
+                        "startup_anim_cmd" => &mut self.st.startup_anim_field,
                         "key_cmd" => &mut self.st.keys.cmd,
                         "game_apps" => &mut self.st.game_field,
                         "night_geo" => &mut self.st.geo_field,

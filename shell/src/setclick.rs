@@ -146,6 +146,13 @@ impl App {
                     "animations" => s.animations = !s.animations,
                     "lite" => s.lite = !s.lite,
                     "anim_close" => s.anim_close = !s.anim_close,
+                    "startup_anim" => {
+                        self.toggle_startup_anim();
+                        self.settings_changed();
+                        self.save_now();
+                        self.dirty(&SKind::Modal);
+                        return true;
+                    }
                     "anim_smooth" => s.anim_smooth = !s.anim_smooth,
                     "scanlines" => s.scanlines = !s.scanlines,
                     "lock_sleep" => s.lock_sleep = !s.lock_sleep,
@@ -852,6 +859,10 @@ impl App {
                 if *k == "cast_hide" && self.st.cast_field.text.is_empty() {
                     let p = self.st.set.cast_hide.clone();
                     self.st.cast_field.set(&p);
+                }
+                if *k == "startup_anim_cmd" && self.st.startup_anim_field.text.is_empty() {
+                    let p = self.st.set.startup_anim_cmd.clone();
+                    self.st.startup_anim_field.set(&p);
                 }
                 if *k == "kb_layout" && self.st.keys.lay.text.is_empty() {
                     let p = self.st.set.kb_layout.clone();

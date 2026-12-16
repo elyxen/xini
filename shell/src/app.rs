@@ -392,6 +392,7 @@ pub struct State {
     pub shot_field: Field,
     pub float_field: Field,
     pub cast_field: Field,
+    pub startup_anim_field: Field,
     /// идёт прицел niri «какое окно спрятать из трансляций»; true — потом вернуть настройки
     pub cast_pick: Option<bool>,
     pub dock_hover: bool,
@@ -622,6 +623,7 @@ impl State {
             shot_field: Field::default(),
             float_field: Field::default(),
             cast_field: Field::default(),
+            startup_anim_field: Field::default(),
             cast_pick: None,
             dock_hover: false,
             dock_leave: None,
@@ -795,6 +797,7 @@ pub fn run() {
     crate::plugmgr::write_plugins_kdl(&app.st.set);
     app.setup_idle();
     app.side_sync();
+    app.maybe_start_startup_anim();
     // «стол» при входе включится, когда придёт список окон (см. on_msg)
 
     handle

@@ -3212,6 +3212,8 @@ fn draw_folder_overlay(ui: &mut Ui, st: &State, w: i32, h: i32, fid: &str) {
 thread_local! {
     static DRAWER_ANIM: std::cell::Cell<(f32, bool)> = const { std::cell::Cell::new((1.0, false)) };
     static DRAWER_WAS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DRAWER_HOV: std::cell::Cell<(Option<usize>, Option<usize>, Option<Instant>)> =
+        const { std::cell::Cell::new((None, None, None)) };
 }
 
 pub fn set_drawer_anim(t: f32, closing: bool) {
@@ -3406,8 +3408,49 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let oy = inner_top + ((inner_h - grid_h) / 2).max(0);
     let icon_sz = if cell_h >= 84 { 40 } else { 32 };
 
-    // Clip icon wave inside drawer bounds so staggered cells never bleed past the border
-    ui.cv.push_clip(R::new(drawer.x + 4, inner_top - 4, drawer.w - 8, (drawer.bottom() - inner_top).max(40)));
+    // Clip icon wave inside drawer bounds with extra top headroom so hovered row-0 icons never clip
+    let clip_top = (inner_top - 10).max(drawer.y + 4);
+    ui.cv.push_clip(R::new(drawer.x + 4, clip_top, drawer.w - 8, (drawer.bottom() - clip_top).max(40)));
+
+    // Hover animation state for drawer app icons (smooth lift + 2px-stepped grow; spring bounce in Jelly; static in Legacy)
+    let smooth = st.set.smooth_anim();
+    let now_hov = if !anim_closing && smooth {
+        let mut found = None;
+        for (slot, _) in l.items.iter().enumerate().skip(start).take(per_page) {
+            let local = slot - start;
+            let col = (local % DRAWER_COLS) as i32;
+            let row = (local / DRAWER_COLS) as i32;
+            let hit = R::new(ox + col * (cell_w + gap_x), oy + row * (cell_h + gap_y), cell_w, cell_h);
+            if ui.hover(hit) {
+                found = Some(slot);
+                break;
+            }
+        }
+        found
+    } else {
+        None
+    };
+
+    let (hov_cur, hov_prev, hov_in, hov_out) = if !smooth || anim_closing {
+        DRAWER_HOV.with(|c| c.set((None, None, None)));
+        (None, None, 0.0_f32, 0.0_f32)
+    } else {
+        let (mut hc, mut hp, mut hat) = DRAWER_HOV.with(|c| c.get());
+        if now_hov != hc {
+            hp = hc;
+            hc = now_hov;
+            hat = Some(Instant::now());
+            DRAWER_HOV.with(|c| c.set((hc, hp, hat)));
+        }
+        let dur = (if jelly { 230.0_f32 } else { 140.0_f32 } * st.set.anim_speed.max(0.1)).max(40.0);
+        let ht = hat.map(|at| (at.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0)).unwrap_or(1.0);
+        if ht < 1.0 && (hc.is_some() || hp.is_some()) {
+            ui.anim = true;
+        }
+        let ein = if jelly { crate::render::jelly_spring(ht) } else { ease_out_quart(ht) };
+        let eout = 1.0 - ease_out_quart(ht);
+        (hc, hp, ein, eout)
+    };
 
     let mid_col = (DRAWER_COLS as f32 - 1.0) * 0.5;
     for (slot, it) in l.items.iter().enumerate().skip(start).take(per_page) {
@@ -3439,30 +3482,61 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
 
         let cur = slot == l.cur;
         let hov = !anim_closing && ui.hover(r);
-        if cur || hov {
-            let bg = if cur { t.selection.alpha(0.88) } else { t.glass_panel() };
-            let bd = if cur { t.red } else { t.border };
-            ui.cv.pxbox(r, &BoxStyle::new(bg, bd).bevel(cur));
-            if cur {
-                ui.cv.fill(R::new(r.x + 2, r.y + 1, r.w - 4, 2), t.ember);
+        let hov_amt = if smooth && !anim_closing {
+            if hov_cur == Some(slot) {
+                hov_in
+            } else if hov_prev == Some(slot) {
+                hov_out
+            } else {
+                0.0_f32
             }
+        } else {
+            0.0_f32
+        };
+        let hov_k = hov_amt.clamp(0.0, 1.0);
+
+        if cur {
+            ui.cv.pxbox(r, &BoxStyle::new(crate::theme::CLEAR, t.red));
+            ui.cv.fill(R::new(r.x + 2, r.y + 1, r.w - 4, 2), t.ember);
+        } else if smooth && hov_k > 0.02 {
+            let bd = t.border.lerp(t.red, hov_k).fade(hov_k);
+            ui.cv.pxbox(r, &BoxStyle::new(crate::theme::CLEAR, bd));
+            let bar_w = (((r.w - 8) as f32) * hov_k).round() as i32;
+            if bar_w > 2 {
+                ui.cv.fill(R::new(r.x + (r.w - bar_w) / 2, r.y + 1, bar_w, 2), t.ember.fade(0.9 * hov_k));
+            }
+        } else if hov {
+            ui.cv.pxbox(r, &BoxStyle::new(crate::theme::CLEAR, t.border));
         }
         if !anim_closing {
             ui.zone(r, Act::LRun(slot), Cur::Pointer);
         }
 
+        let hov_lift = if smooth {
+            (hov_amt * if jelly { 7.0_f32 } else { 5.0_f32 }).round() as i32
+        } else {
+            0
+        };
+        let grow_px = if smooth {
+            let gmax = if jelly { 10.0_f32 } else { 8.0_f32 };
+            ((hov_amt.max(0.0) * gmax / 2.0).round() as i32) * 2
+        } else {
+            0
+        };
+        let draw_sz = (icon_sz + grow_px).max(16);
         let iy = r.y + ((cell_h - icon_sz - 22) / 2).clamp(6, 12);
+        let draw_iy = iy - hov_lift - (draw_sz - icon_sz) / 2;
         match &it.kind {
             Kind::App(_) | Kind::Win(_) => {
-                let ix = r.x + (r.w - icon_sz) / 2;
-                ui.app_icon(&it.icon, ix, iy, icon_sz, 1.0);
+                let ix = r.x + (r.w - draw_sz) / 2;
+                ui.app_icon(&it.icon, ix, draw_iy, draw_sz, 1.0);
             }
             Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) | Kind::Folder(_) | Kind::Web(_) | Kind::Yt(_) => {
-                let scale = if icon_sz >= 40 { 3 } else { 2 };
+                let scale = if draw_sz >= 44 { 4 } else if draw_sz >= 40 { 3 } else { 2 };
                 let glyph_px = 7 * scale;
                 let ix = r.x + (r.w - glyph_px) / 2;
-                let ic_y = iy + (icon_sz - glyph_px) / 2;
-                ui.cv.icon(if it.icon.is_empty() { "folder" } else { &it.icon }, ix, ic_y, scale, if cur { t.ember } else { t.red });
+                let ic_y = iy - hov_lift + (icon_sz - glyph_px) / 2;
+                ui.cv.icon(if it.icon.is_empty() { "folder" } else { &it.icon }, ix, ic_y, scale, if cur || hov_k > 0.5 { t.ember } else { t.red });
             }
         }
 
@@ -3470,7 +3544,7 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
         let name: &str = if raw { &it.name } else { crate::i18n::tr(&it.name) };
         let label_y = iy + icon_sz + 5;
         let label_w = (r.w - 8).max(20);
-        let nc = if cur { t.text_hi } else { t.text };
+        let nc = if cur || hov_k > 0.45 { t.text_hi } else { t.text };
         let lw = ui.f.width(PX, name);
         if lw <= label_w {
             let lx = r.x + (r.w - lw) / 2;
