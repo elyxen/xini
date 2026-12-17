@@ -438,6 +438,10 @@ pub struct Settings {
     /// вид меню программ: list (список) | grid (сетка плиток)
     pub launcher_layout: String,
     pub drawer_rows: u8,
+    /// карточки с диагональным разделением, рейтингом и статистикой в нижнем лаунчере
+    pub drawer_cards: bool,
+    /// стиль карточек в док-меню: 0 = Cartridge Rack, 1 = Bento Grid
+    pub drawer_layout: u8,
     pub launcher_dim: f32,
     /// свои имена звуковых устройств: имя PipeWire (`pactl list sinks`) → как показывать
     pub audio_names: std::collections::BTreeMap<String, String>,
@@ -739,6 +743,8 @@ impl Default for Settings {
             media_view: "cover".into(),
             launcher_layout: "list".into(),
             drawer_rows: 3,
+            drawer_cards: true,
+            drawer_layout: 1,
             launcher_dim: 0.55,
             audio_names: Default::default(),
             portal_files: true,
@@ -1324,6 +1330,7 @@ impl Settings {
                 l.push(s.into());
             }
         }
+        crate::plugmgr::blur_rules_kdl(self, &mut l);
         // панели шелла niri размывает по региону, который шелл отдаёт через ext-background-effect:
         // правило на всю поверхность захватило бы и прозрачные поля под тенью
         l.join("\n") + "\n"

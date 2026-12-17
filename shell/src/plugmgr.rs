@@ -37,6 +37,14 @@ pub struct PluginManifest {
     pub startup_anim: bool,
     /// default startup command for this plugin (falls back to env + exec + args if empty)
     pub startup_cmd: String,
+    /// opt-in/out of Niri frosted blur rule (defaults to true for regular plugins, false for startupAnim overlays)
+    pub blur: Option<bool>,
+    /// optional Niri window-rule opacity for opaque plugin windows (e.g. 0.88)
+    pub opacity: Option<f32>,
+    /// optional Wayland app-id override for Niri window-rule matching
+    pub app_id: String,
+    /// optional layer-shell namespace override for Niri layer-rule matching
+    pub namespace: String,
     pub env: BTreeMap<String, String>,
 }
 
@@ -94,6 +102,9 @@ pub fn write_theme_contract(s: &crate::config::Settings, t: &crate::theme::Theme
         "warn": t.warn.hex_str(),
         "corners": s.corners,
         "radius": s.radius,
+        "glass": s.glass,
+        "blurShell": s.blur_on(),
+        "lite": s.lite,
         "ipcSock": crate::ipc::path().to_string_lossy(),
     });
     let body = serde_json::to_string_pretty(&v).unwrap_or_default() + "\n";
@@ -287,6 +298,55 @@ fn kill_matching_binaries(names: &[String]) {
     }
 }
 
+/// Effective hotkey for a plugin (or its Studio settings binary): `set.binds` override or manifest default.
+pub fn plugin_bind_key(set: &crate::config::Settings, id: &str, is_settings: bool, default_key: &str) -> String {
+    let bind_id = if is_settings {
+        format!("plug:{id}:settings")
+    } else {
+        format!("plug:{id}")
+    };
+    set.binds
+        .get(&bind_id)
+        .cloned()
+        .unwrap_or_else(|| default_key.trim().to_string())
+}
+
+/// All bindable rows for installed plugins: `(bind_id, label, default_key, current_key, enabled)`.
+pub fn bind_rows(list: &[PluginEntry], set: &crate::config::Settings) -> Vec<(String, String, String, String, bool)> {
+    let mut out = Vec::new();
+    for e in list {
+        let enabled = set.plugins_enabled.iter().any(|x| x == &e.id);
+        let suffix = if enabled {
+            String::new()
+        } else {
+            format!(" ({})", crate::i18n::tr("выкл"))
+        };
+        if e.resolved_exec.is_some() || !e.manifest.startup_cmd.trim().is_empty() {
+            let def = e.manifest.hotkey.trim().to_string();
+            let cur = plugin_bind_key(set, &e.id, false, &def);
+            out.push((
+                format!("plug:{}", e.id),
+                format!("{}{}", e.manifest.name, suffix),
+                def,
+                cur,
+                enabled,
+            ));
+        }
+        if e.resolved_settings_exec.is_some() {
+            let def = e.manifest.settings_hotkey.trim().to_string();
+            let cur = plugin_bind_key(set, &e.id, true, &def);
+            out.push((
+                format!("plug:{}:settings", e.id),
+                format!("{} · {}{}", e.manifest.name, crate::i18n::tr("студия"), suffix),
+                def,
+                cur,
+                enabled,
+            ));
+        }
+    }
+    out
+}
+
 /// Returns `(id, title, hotkey, is_settings)` for every enabled plugin binding.
 pub fn enabled_hotkeys(set: &crate::config::Settings) -> Vec<(String, String, String, bool)> {
     if set.plugins_enabled.is_empty() {
@@ -299,11 +359,13 @@ pub fn enabled_hotkeys(set: &crate::config::Settings) -> Vec<(String, String, St
         if !set.plugins_enabled.iter().any(|x| x == &e.id) {
             continue;
         }
-        let hk = e.manifest.hotkey.trim();
+        let hk = plugin_bind_key(set, &e.id, false, &e.manifest.hotkey);
+        let hk = hk.trim();
         if (e.resolved_exec.is_some() || !e.manifest.startup_cmd.trim().is_empty()) && !hk.is_empty() {
             out.push((e.id.clone(), e.manifest.name.clone(), hk.to_string(), false));
         }
-        let shk = e.manifest.settings_hotkey.trim();
+        let shk = plugin_bind_key(set, &e.id, true, &e.manifest.settings_hotkey);
+        let shk = shk.trim();
         if e.resolved_settings_exec.is_some() && !shk.is_empty() {
             out.push((
                 e.id.clone(),
@@ -314,6 +376,119 @@ pub fn enabled_hotkeys(set: &crate::config::Settings) -> Vec<(String, String, St
         }
     }
     out
+}
+
+fn plug_regex_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn push_match_pat(dst: &mut Vec<String>, raw: &str) {
+    let s = raw.trim();
+    if s.is_empty() || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        return;
+    }
+    let pat = match s.strip_suffix('*') {
+        Some("") => return,
+        Some(p) => format!("^{}", plug_regex_escape(p)),
+        None => format!("^{}$", plug_regex_escape(s)),
+    };
+    if !dst.contains(&pat) {
+        dst.push(pat);
+    }
+}
+
+/// Generates Niri `window-rule` and `layer-rule` blur blocks for enabled external plugins
+/// (written to ~/.config/yami/niri/rules.kdl via Settings::fx_kdl).
+/// Automatically disabled when `blurShell` is off or `lite` mode is on, and automatically
+/// skips `startupAnim: true` overlay models unless explicitly opted in with `"blur": true`.
+pub fn blur_rules_kdl(set: &crate::config::Settings, l: &mut Vec<String>) {
+    if !set.blur_on() {
+        return;
+    }
+    let mut pm = PlugMgr::default();
+    pm.reload();
+    let mut win_pats: Vec<String> = vec!["^yami-plugin-".into()];
+    let mut layer_pats: Vec<String> = vec!["^yami-plugin-".into()];
+    let mut op_rules: Vec<(String, f32)> = Vec::new();
+
+    for e in &pm.list {
+        if !set.plugins_enabled.iter().any(|x| x == &e.id) {
+            continue;
+        }
+        let want_blur = e.manifest.blur.unwrap_or(!e.manifest.startup_anim);
+        if !want_blur {
+            continue;
+        }
+        let mut names: Vec<String> = Vec::new();
+        if !e.manifest.app_id.trim().is_empty() {
+            names.push(e.manifest.app_id.trim().to_string());
+        }
+        names.push(e.id.clone());
+        if let Some(exe) = &e.resolved_exec {
+            if let Some(b) = exe.file_name().and_then(|s| s.to_str()) {
+                names.push(b.to_string());
+            }
+        }
+        if let Some(exe) = &e.resolved_settings_exec {
+            if let Some(b) = exe.file_name().and_then(|s| s.to_str()) {
+                names.push(b.to_string());
+            }
+        }
+        for n in &names {
+            push_match_pat(&mut win_pats, n);
+        }
+        if !e.manifest.namespace.trim().is_empty() {
+            push_match_pat(&mut layer_pats, &e.manifest.namespace);
+        } else {
+            for n in &names {
+                push_match_pat(&mut layer_pats, n);
+            }
+        }
+        if let Some(op) = e.manifest.opacity {
+            if op.is_finite() {
+                let op = op.clamp(0.2, 1.0);
+                let target = if !e.manifest.app_id.trim().is_empty() {
+                    e.manifest.app_id.trim()
+                } else {
+                    e.id.as_str()
+                };
+                let pat = format!("^{}$", plug_regex_escape(target));
+                op_rules.push((pat, op));
+            }
+        }
+    }
+
+    l.push("// frosted glass blur for enabled external plugins (settings -> look / plugins)".into());
+    l.push("window-rule {".into());
+    for pat in &win_pats {
+        l.push(format!("    match app-id=r#\"{pat}\"#"));
+    }
+    l.push("    background-effect { blur true; }".into());
+    l.push("}".into());
+    l.push(String::new());
+
+    l.push("layer-rule {".into());
+    for pat in &layer_pats {
+        l.push(format!("    match namespace=r#\"{pat}\"#"));
+    }
+    l.push("    background-effect { blur true; }".into());
+    l.push("}".into());
+    l.push(String::new());
+
+    for (pat, op) in op_rules {
+        l.push("window-rule {".into());
+        l.push(format!("    match app-id=r#\"{pat}\"#"));
+        l.push(format!("    opacity {op:.2}"));
+        l.push("}".into());
+        l.push(String::new());
+    }
 }
 
 pub fn write_plugins_kdl(set: &crate::config::Settings) {
@@ -730,6 +905,7 @@ impl App {
                 }
                 self.st.plugmgr.sync_daemons(&self.st.set.plugins_enabled, &self.st.t);
                 crate::plugmgr::write_plugins_kdl(&self.st.set);
+                self.write_fx();
                 self.save_now();
                 self.dirty(&SKind::Modal);
                 true
@@ -755,6 +931,7 @@ impl App {
                 self.st.plugmgr.reload();
                 self.st.plugmgr.sync_daemons(&self.st.set.plugins_enabled, &self.st.t);
                 crate::plugmgr::write_plugins_kdl(&self.st.set);
+                self.write_fx();
                 self.dirty(&SKind::Modal);
                 true
             }
@@ -830,6 +1007,35 @@ impl App {
     }
 }
 
+fn draw_plug_card(ui: &mut Ui, r: R, border: crate::gfx::C) {
+    let t = ui.t;
+    if ui.cv.slab_glass {
+        let bg = if t.light {
+            crate::gfx::C::hex(0xffffff).alpha(0.28)
+        } else {
+            t.panel.alpha((t.glass * 0.46).clamp(0.18, 0.44))
+        };
+        ui.cv.tactile_card(r, 6, bg, border, t.light);
+    } else {
+        ui.cv.pxbox(r, &BoxStyle::new(t.surface, border));
+    }
+}
+
+fn draw_plug_well(ui: &mut Ui, r: R, border: crate::gfx::C) {
+    let t = ui.t;
+    if ui.cv.slab_glass {
+        let bg = if t.light {
+            crate::gfx::C::hex(0x000000).alpha(0.08)
+        } else {
+            crate::gfx::C::hex(0x000000).alpha(0.24)
+        };
+        ui.cv.rounded_fill(r, 4, bg);
+        ui.cv.rounded_outline(r, 4, 1, border);
+    } else {
+        ui.cv.pxbox(r, &BoxStyle::new(t.code_bg, border));
+    }
+}
+
 fn draw_startup_anim_section(ui: &mut Ui, st: &State, b: R, mut y: i32, entry: &PluginEntry, enabled: bool) -> i32 {
     let t = ui.t;
     let s = &st.set;
@@ -847,7 +1053,7 @@ fn draw_startup_anim_section(ui: &mut Ui, st: &State, b: R, mut y: i32, entry: &
         102
     };
     let card = R::new(b.x, y, b.w, card_h);
-    ui.cv.pxbox(card, &BoxStyle::new(t.surface, if active_startup { t.red } else { t.border }));
+    draw_plug_card(ui, card, if active_startup { t.red } else { t.border });
 
     let ix = card.x + 14;
     let iw = card.w - 28;
@@ -881,7 +1087,7 @@ fn draw_startup_anim_section(ui: &mut Ui, st: &State, b: R, mut y: i32, entry: &
     );
     if running {
         let lr = R::new(card.right() - 64, cy + 9, 50, 18);
-        ui.cv.pxbox(lr, &BoxStyle::new(t.code_bg, t.ok));
+        draw_plug_well(ui, lr, t.ok);
         ui.text_center(PX, lr, "LIVE", t.ok);
     }
     cy += 42;
@@ -891,7 +1097,7 @@ fn draw_startup_anim_section(ui: &mut Ui, st: &State, b: R, mut y: i32, entry: &
         let btn_w = (ui.w(PX, "разблок.") + 30).max(94);
         let box_w = (iw - btn_w - 8).max(140);
         let cmd_box = R::new(ix, cy, box_w, 28);
-        ui.cv.pxbox(cmd_box, &BoxStyle::new(t.code_bg, t.border));
+        draw_plug_well(ui, cmd_box, t.border);
         ui.cv.icon("lock", cmd_box.x + 8, cmd_box.y + 7, 2, t.text_faint);
         ui.text_in(
             PX,
@@ -994,10 +1200,10 @@ fn draw_plugin_detail(ui: &mut Ui, st: &State, b: R, entry: &PluginEntry) {
 
     // Detail summary card
     let card = R::new(b.x, y, b.w, 134);
-    ui.cv.pxbox(card, &BoxStyle::new(t.surface, if enabled { t.red } else { t.border }));
+    draw_plug_card(ui, card, if enabled { t.red } else { t.border });
 
     let ic_box = R::new(card.x + 14, card.y + 16, 40, 40);
-    ui.cv.pxbox(ic_box, &BoxStyle::new(t.code_bg, if live { t.ok } else if enabled { t.red } else { t.border }));
+    draw_plug_well(ui, ic_box, if live { t.ok } else if enabled { t.red } else { t.border });
     ui.cv.icon_in(&m.icon, ic_box, 2, if live { t.ok } else if enabled { t.red } else { t.text_dim });
 
     let tx = ic_box.right() + 14;
@@ -1016,7 +1222,7 @@ fn draw_plugin_detail(ui: &mut Ui, st: &State, b: R, entry: &PluginEntry) {
     let kw = ui.w(PX, &m.kind) + 12;
     if bx + kw < tx + tw {
         let kr = R::new(bx, card.y + 15, kw, 18);
-        ui.cv.pxbox(kr, &BoxStyle::new(t.code_bg, t.border));
+        draw_plug_well(ui, kr, t.border);
         ui.text_center(PX, kr, &m.kind, t.text_dim);
         bx += kw + 6;
     }
@@ -1024,7 +1230,7 @@ fn draw_plugin_detail(ui: &mut Ui, st: &State, b: R, entry: &PluginEntry) {
         let lw = ui.w(PX, "LIVE") + 12;
         if bx + lw < tx + tw {
             let lr = R::new(bx, card.y + 15, lw, 18);
-            ui.cv.pxbox(lr, &BoxStyle::new(t.code_bg, t.ok));
+            draw_plug_well(ui, lr, t.ok);
             ui.text_center(PX, lr, "LIVE", t.ok);
         }
     }
@@ -1120,7 +1326,7 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
 
     if st.plugmgr.list.is_empty() {
         let card = R::new(b.x, y + 4, b.w, 120);
-        ui.cv.pxbox(card, &BoxStyle::new(t.surface, t.border));
+        draw_plug_card(ui, card, t.border);
         ui.cv.icon("bolt", card.x + card.w / 2 - 7, card.y + 22, 2, t.text_faint);
         ui.text_center(PX, R::new(card.x + 12, card.y + 50, card.w - 24, 22), "плагинов пока нет", t.text_dim);
         ui.text_center(PX, R::new(card.x + 12, card.y + 76, card.w - 24, 20), "положи plugin.json в ~/.config/yami/plugins/<имя>/", t.text_faint);
@@ -1136,12 +1342,12 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
         let card = R::new(b.x, y, b.w, 78);
         let hov_card = ui.hover(card);
         let bd = if enabled { t.red } else if hov_card { t.ember } else { t.border };
-        ui.cv.pxbox(card, &BoxStyle::new(t.surface, bd));
+        draw_plug_card(ui, card, bd);
         ui.zone(card, Act::SPlugOpen(entry.id.clone()), Cur::Pointer);
 
         // Left icon well
         let ic_box = R::new(card.x + 12, card.y + 22, 34, 34);
-        ui.cv.pxbox(ic_box, &BoxStyle::new(t.code_bg, if live { t.ok } else if enabled { t.red } else { t.border }));
+        draw_plug_well(ui, ic_box, if live { t.ok } else if enabled { t.red } else { t.border });
         ui.cv.icon_in(&m.icon, ic_box, 2, if live { t.ok } else if enabled { t.red } else { t.text_dim });
 
         // Right buttons
@@ -1203,7 +1409,7 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
         let kw = ui.w(PX, &m.kind) + 12;
         if bx + kw < tx + tw {
             let kr = R::new(bx, card.y + 13, kw, 18);
-            ui.cv.pxbox(kr, &BoxStyle::new(t.code_bg, t.border));
+            draw_plug_well(ui, kr, t.border);
             ui.text_center(PX, kr, &m.kind, t.text_dim);
             bx += kw + 6;
         }
@@ -1211,21 +1417,23 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
             let lw = ui.w(PX, "LIVE") + 12;
             if bx + lw < tx + tw {
                 let lr = R::new(bx, card.y + 13, lw, 18);
-                ui.cv.pxbox(lr, &BoxStyle::new(t.code_bg, t.ok));
+                draw_plug_well(ui, lr, t.ok);
                 ui.text_center(PX, lr, "LIVE", t.ok);
                 bx += lw + 6;
             }
         }
-        let show_hk = if !m.hotkey.is_empty() {
-            m.hotkey.as_str()
+        let eff_hk = plugin_bind_key(&st.set, &entry.id, false, &m.hotkey);
+        let eff_shk = plugin_bind_key(&st.set, &entry.id, true, &m.settings_hotkey);
+        let show_hk = if !eff_hk.trim().is_empty() {
+            eff_hk.trim()
         } else {
-            m.settings_hotkey.as_str()
+            eff_shk.trim()
         };
         if !show_hk.is_empty() {
             let hw = ui.w(PX, show_hk) + 12;
             if bx + hw < tx + tw {
                 let hr = R::new(bx, card.y + 13, hw, 18);
-                ui.cv.pxbox(hr, &BoxStyle::new(t.code_bg, t.border));
+                draw_plug_well(ui, hr, t.border);
                 ui.text_center(PX, hr, show_hk, t.text_faint);
             }
         }

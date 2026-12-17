@@ -146,6 +146,7 @@ impl App {
                     "animations" => s.animations = !s.animations,
                     "lite" => s.lite = !s.lite,
                     "anim_close" => s.anim_close = !s.anim_close,
+                    "drawer_cards" => s.drawer_cards = !s.drawer_cards,
                     "startup_anim" => {
                         self.toggle_startup_anim();
                         self.settings_changed();
@@ -349,6 +350,7 @@ impl App {
                         _ => "list",
                     }.into();
                 }
+                "drawer_layout" => s.drawer_layout = (s.drawer_layout + 1) % 2,
                 "drawer_rows" => {
                     s.drawer_rows = match s.drawer_rows {
                         2 => 3,

@@ -31,6 +31,8 @@ pub enum Act {
     LDel(usize),
     LWipe,
     LPage(usize),
+    LFilter(usize),
+    LStar(usize, u8),
     LFloat(usize),
     LFolderApp(usize),
     LFolderName,

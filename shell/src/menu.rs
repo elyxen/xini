@@ -104,7 +104,12 @@ fn draw_opt(ui: &mut Ui, st: &State, menu_opt: Option<&MenuState>, w: i32, h: i3
     let t = ui.t;
     let Some(m) = menu_opt else { return };
     let fr = R::new(0, 0, w - 4, h - 8);
-    ui.cv.pxbox(fr, &BoxStyle::new(t.panel, t.red).shadow(4));
+    let bg = if st.set.blur_on() {
+        t.panel.alpha((t.glass + 0.06).clamp(0.42, 0.92))
+    } else {
+        t.panel
+    };
+    ui.cv.pxbox(fr, &BoxStyle::new(bg, t.red).shadow(4));
     ui.zone(fr, Act::Block, Cur::Default);
     let mut y = 4;
     let title = &m.top().0;

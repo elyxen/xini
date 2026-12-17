@@ -27,6 +27,7 @@ pub const GRID_COLS: usize = 8;
 pub const GRID_ROWS: usize = 4;
 pub const GRID_PAGE: usize = GRID_COLS * GRID_ROWS;
 pub const DRAWER_COLS: usize = 10;
+pub const DRAWER_CARD_COLS: usize = 5;
 const ROW: i32 = 30;
 pub const ROWS: usize = 11;
 
@@ -54,8 +55,12 @@ pub fn is_grid(st: &State) -> bool {
     !matches!(q.chars().next(), Some('=' | '>' | '/' | '?'))
 }
 
+pub fn drawer_cols(st: &State) -> usize {
+    if st.set.drawer_cards { DRAWER_CARD_COLS } else { DRAWER_COLS }
+}
+
 pub fn grid_cols(st: &State) -> usize {
-    if is_drawer(st) { DRAWER_COLS } else { GRID_COLS }
+    if is_drawer(st) { drawer_cols(st) } else { GRID_COLS }
 }
 
 pub fn drawer_rows(st: &State) -> usize {
@@ -63,7 +68,15 @@ pub fn drawer_rows(st: &State) -> usize {
 }
 
 pub fn page_size(st: &State) -> usize {
-    if is_drawer(st) { DRAWER_COLS * drawer_rows(st) } else { GRID_PAGE }
+    if is_drawer(st) {
+        if st.set.drawer_cards && st.set.drawer_layout == 1 {
+            2
+        } else {
+            drawer_cols(st) * drawer_rows(st)
+        }
+    } else {
+        GRID_PAGE
+    }
 }
 /// миниатюра картинки из буфера в строке списка
 const TW: i32 = 48;
@@ -2806,7 +2819,7 @@ fn draw_grid(ui: &mut Ui, st: &State, area: R, _fr: R, _fx: i32) {
         if cur {
             ui.cv.fill(R::new(r.x + 2, r.y + 1, r.w - 4, 2), t.ember);
         }
-        ui.zone(r, Act::LRun(slot), Cur::Pointer);
+        ui.zone(r, Act::LRun(real_slot), Cur::Pointer);
 
         // Centered icon
         let iy = r.y + ((cell_h - icon_sz - 28) / 2).clamp(8, 16);
@@ -3246,6 +3259,2139 @@ fn ease_in_cubic(t: f32) -> f32 {
     t * t * t
 }
 
+/// Word-wrap short app description into up to 2 clean lines fitting within `max_w`.
+fn wrap_cartridge_info(ui: &mut Ui, text: &str, max_w: i32) -> (String, String) {
+    let s = text.trim();
+    if s.is_empty() || max_w <= 16 {
+        return (String::new(), String::new());
+    }
+    if ui.f.width(PX, s) <= max_w {
+        return (s.to_string(), String::new());
+    }
+    let words: Vec<&str> = s.split_whitespace().collect();
+    if words.is_empty() {
+        return (String::new(), String::new());
+    }
+    let mut l1 = String::new();
+    let mut split_at = 0usize;
+    for (i, w) in words.iter().enumerate() {
+        let cand = if l1.is_empty() {
+            (*w).to_string()
+        } else {
+            format!("{l1} {w}")
+        };
+        if !l1.is_empty() && ui.f.width(PX, &cand) > max_w {
+            break;
+        }
+        l1 = cand;
+        split_at = i + 1;
+    }
+    if ui.f.width(PX, &l1) > max_w {
+        l1 = ui.f.elide(PX, &l1, max_w);
+    }
+    let l2 = if split_at < words.len() {
+        let rest = words[split_at..].join(" ");
+        ui.f.elide(PX, &rest, max_w)
+    } else {
+        String::new()
+    };
+    (l1, l2)
+}
+
+thread_local! {
+    // Smooth horizontal page-slide camera shared by Cartridge Rack & Bento Grid:
+    // (cam_page, vel, last_at, last_pages, init)
+    static DECK_CAM: std::cell::Cell<(f32, f32, Option<Instant>, usize, bool)> =
+        const { std::cell::Cell::new((0.0, 0.0, None, 0, false)) };
+}
+
+/// Classify an app item into 1..=5 category bucket (1=WEB, 2=MEDIA, 3=SYS, 4=GAME, 5=UTIL).
+fn app_cat_bucket(it: &Item) -> usize {
+    match &it.kind {
+        Kind::Web(_) => return 1,
+        Kind::Yt(_) => return 2,
+        Kind::Sys(_) | Kind::Setting(_) | Kind::Cmd(_) => return 3,
+        Kind::Calc(_) | Kind::File(_) | Kind::Folder(_) | Kind::Clip(_) | Kind::Pin(_) => {
+            return 5
+        }
+        Kind::App(_) | Kind::Win(_) => {}
+    }
+
+    let hay = format!(
+        "{} {} {}",
+        it.name.to_ascii_lowercase(),
+        it.sub.to_ascii_lowercase(),
+        it.icon.to_ascii_lowercase()
+    );
+    let has = |keys: &[&str]| keys.iter().any(|k| hay.contains(k));
+
+    if has(&[
+        "game", "gaming", "steam", "lutris", "heroic", "irori", "lootdrop", "prism",
+        "minecraft", "retroarch", "mangohud", "proton", "wine", "bottles", "itch",
+        "gog", "epic", "ryujinx", "dolphin-emu", "pcsx", "rpcs", "ppsspp", "arcade",
+    ]) {
+        4
+    } else if has(&[
+        "browser", "internet", "helium", "zen browser", "firefox", "chrom", "brave",
+        "vivaldi", "opera", "edge", "tor", "web", "discord", "vesktop", "telegram",
+        "signal", "slack", "element", "matrix", "thunderbird", "mail", "email",
+        "torrent", "qbittorrent", "transmission", "network", "vpn", "irc", "chat",
+    ]) {
+        1
+    } else if has(&[
+        "media", "music", "audio", "video", "sonora", "spotify", "vlc", "mpv",
+        "celluloid", "recorder", "obs", "blender", "gimp", "krita", "inkscape",
+        "kdenlive", "audacity", "easyeffects", "rhythmbox", "lollypop", "amberol",
+        "stremio", "freetube", "camera", "cheese", "photo", "image", "viewer",
+        "gallery", "3d", "modeler", "paint", "draw", "stream", "player", "sound",
+    ]) {
+        2
+    } else if has(&[
+        "system", "monitor", "btop", "nvtop", "htop", "terminal", "ghostty", "kitty",
+        "alacritty", "foot", "wezterm", "konsole", "shell", "disk", "squirreldisk",
+        "gparted", "baobab", "skwd", "wallpaper", "settings", "tweaks", "control",
+        "process", "gpu", "cpu", "hardware", "power", "nvidia", "niri", "wayland",
+        "bluetooth", "firewall", "update", "package", "dnf", "flatseal", "driver",
+    ]) {
+        3
+    } else {
+        5
+    }
+}
+
+/// Compact uppercase category tag from `app_cat_bucket`.
+fn cartridge_cat_tag(it: &Item) -> &'static str {
+    match app_cat_bucket(it) {
+        1 => "WEB",
+        2 => "MEDIA",
+        3 => "SYS",
+        4 => "GAME",
+        _ => "UTIL",
+    }
+}
+
+/// Fill a rectangle with a crisp 45-deg top-right hardware bevel of `cut` pixels.
+fn fill_cartridge_shape(ui: &mut Ui, r: R, cut: i32, c: crate::gfx::C) {
+    if r.w <= 0 || r.h <= 0 || c.a() == 0 {
+        return;
+    }
+    let cut = cut.clamp(0, (r.w / 4).min(r.h / 3));
+    for dy in 0..cut {
+        let trim = cut - dy;
+        let w = (r.w - trim).max(0);
+        if w > 0 {
+            ui.cv.fill(R::new(r.x, r.y + dy, w, 1), c);
+        }
+    }
+    if r.h > cut {
+        ui.cv.fill(R::new(r.x, r.y + cut, r.w, r.h - cut), c);
+    }
+}
+
+/// Stroke a crisp 1px architectural outline with a 45-deg top-right bevel of `cut` pixels.
+fn outline_cartridge_shape(ui: &mut Ui, r: R, cut: i32, c: crate::gfx::C) {
+    if r.w <= 2 || r.h <= 2 || c.a() == 0 {
+        return;
+    }
+    let cut = cut.clamp(0, (r.w / 4).min(r.h / 3));
+    ui.cv.fill(R::new(r.x, r.y, (r.w - cut).max(1), 1), c);
+    ui.cv.fill(R::new(r.x, r.bottom() - 1, r.w, 1), c);
+    ui.cv.fill(R::new(r.x, r.y, 1, r.h), c);
+    ui.cv.fill(R::new(r.right() - 1, r.y + cut, 1, (r.h - cut).max(1)), c);
+    for d in 0..=cut {
+        ui.cv.fill(R::new(r.right() - 1 - cut + d, r.y + d, 1, 1), c);
+    }
+}
+
+/// Draw a crisp 8x7 right-pointing launch arrow at (x, y).
+fn draw_cartridge_arrow(ui: &mut Ui, x: i32, y: i32, c: crate::gfx::C) {
+    ui.cv.fill(R::new(x, y + 3, 7, 1), c);
+    ui.cv.fill(R::new(x + 4, y + 1, 1, 5), c);
+    ui.cv.fill(R::new(x + 5, y + 2, 1, 3), c);
+    ui.cv.fill(R::new(x + 3, y, 1, 1), c);
+    ui.cv.fill(R::new(x + 3, y + 6, 1, 1), c);
+}
+
+/// Update shared smooth horizontal page-slide camera (`DECK_CAM`).
+fn update_page_cam(
+    ui: &mut Ui,
+    st: &State,
+    cur_page: usize,
+    pages: usize,
+    raw_t: f32,
+    animating: bool,
+    anim_closing: bool,
+    jelly: bool,
+) -> f32 {
+    let smooth = st.set.smooth_anim();
+    let target_page = cur_page as f32;
+    DECK_CAM.with(|cell| {
+        let (mut pos, mut vel, last_at, last_pages, init) = cell.get();
+        let now = Instant::now();
+        let reset_now = !init || last_pages != pages || (!anim_closing && animating && raw_t < 0.08);
+        if anim_closing {
+            if raw_t >= 0.94 {
+                cell.set((target_page, 0.0, None, pages, false));
+            }
+            return pos.clamp(0.0, (pages.saturating_sub(1)) as f32);
+        }
+        if !smooth || reset_now {
+            cell.set((target_page, 0.0, Some(now), pages, true));
+            return target_page;
+        }
+        let dt = last_at
+            .map(|at| at.elapsed().as_secs_f32().clamp(0.001, 0.045))
+            .unwrap_or(0.016);
+        let speed = st.set.anim_speed.clamp(0.25, 2.5);
+        let delta = target_page - pos;
+        if delta.abs() < 0.0025 && vel.abs() < 0.01 {
+            pos = target_page;
+            vel = 0.0;
+        } else {
+            if jelly {
+                let k = 185.0 / (speed * speed);
+                let damp = 18.0 / speed;
+                let acc = k * delta - damp * vel;
+                vel += acc * dt;
+                pos += vel * dt;
+            } else {
+                let rate = 14.5 / speed;
+                let step = 1.0 - (-rate * dt).exp();
+                pos += delta * step;
+                vel = (delta * rate).clamp(-30.0, 30.0);
+            }
+            pos = pos.clamp(-0.25, (pages.saturating_sub(1)) as f32 + 0.25);
+            ui.anim = true;
+        }
+        cell.set((pos, vel, Some(now), pages, true));
+        pos
+    })
+}
+
+/// Draw one tactile Horizontal Data-Cartridge Module (Layout #3: Cartridge Rack).
+#[allow(clippy::too_many_arguments)]
+fn draw_cartridge_module(
+    ui: &mut Ui,
+    it: &Item,
+    bay: R,
+    cur: bool,
+    hov_amt: f32,
+    hov_k: f32,
+    smooth: bool,
+    jelly: bool,
+) {
+    let t = ui.t;
+    let white = crate::gfx::C::hex(0xffffff);
+    let black = crate::gfx::C::hex(0x000000);
+    let active_k = if cur { 1.0_f32 } else { hov_k };
+    let cut = 10_i32;
+
+    let bay_bg = if t.light {
+        black.alpha(0.06 + 0.05 * active_k)
+    } else {
+        black.alpha(0.38 + 0.22 * active_k)
+    };
+    fill_cartridge_shape(ui, bay, cut, bay_bg);
+    outline_cartridge_shape(ui, bay, cut, t.border.alpha(if t.light { 0.28 } else { 0.22 }));
+
+    let pull_x = if smooth {
+        (hov_amt * if jelly { 8.0_f32 } else { 6.0_f32 }).round().clamp(-2.0, 10.0) as i32
+    } else if cur || hov_k > 0.5 {
+        5
+    } else {
+        0
+    };
+    let pull_y = if smooth {
+        (hov_amt * if jelly { 2.5_f32 } else { 1.5_f32 }).round().clamp(-1.0, 4.0) as i32
+    } else if cur || hov_k > 0.5 {
+        1
+    } else {
+        0
+    };
+    let cr = R::new(bay.x + pull_x, bay.y - pull_y, bay.w, bay.h);
+
+    if pull_x > 1 {
+        let exp_w = pull_x.min(bay.w);
+        ui.cv.fill(R::new(bay.x + 1, bay.y + 1, (exp_w - 1).max(1), (bay.h - 2).max(1)), t.blood.alpha(0.45 * active_k));
+        let hatch_c = t.ember.alpha(0.70 * active_k);
+        for dy in 2..(bay.h - 2) {
+            for dx in 1..exp_w {
+                if (dx + dy) % 5 == 0 {
+                    ui.cv.fill(R::new(bay.x + dx, bay.y + dy, 1, 1), hatch_c);
+                }
+            }
+        }
+    }
+
+    let sh_a = if t.light { 0.07 + 0.07 * active_k } else { 0.28 + 0.22 * active_k };
+    fill_cartridge_shape(ui, R::new(cr.x + 1, cr.y + 3 + pull_y, cr.w, cr.h), cut, black.alpha(sh_a));
+
+    let body_bg = if t.light {
+        white.lerp(crate::gfx::C::hex(0xf4f1ea), 0.25 * (1.0 - active_k)).alpha(0.94)
+    } else {
+        t.panel.lerp(t.surface_hi, 0.24 + 0.26 * active_k).alpha(0.84 + 0.12 * active_k)
+    };
+    fill_cartridge_shape(ui, cr, cut, body_bg);
+
+    if active_k > 0.04 {
+        let wash_w = (cr.w * 58 / 100).max(40);
+        let segs = 12_i32;
+        for i in 0..segs {
+            let sx = cr.x + 5 + (wash_w * i) / segs;
+            let ex = cr.x + 5 + (wash_w * (i + 1)) / segs;
+            if ex <= sx {
+                continue;
+            }
+            let f = 1.0 - (i as f32 / segs as f32);
+            let a = f * f * (if t.light { 0.11 } else { 0.17 }) * active_k;
+            ui.cv.fill(R::new(sx, cr.y + 1, ex - sx, (cr.h - 2).max(1)), t.red.alpha(a));
+        }
+    }
+
+    let spine_w = 4_i32;
+    let spine_c = if active_k > 0.10 {
+        t.red.lerp(t.ember, 0.72 * active_k)
+    } else {
+        t.blood.lerp(t.red, 0.48).alpha(0.85)
+    };
+    ui.cv.fill(R::new(cr.x + 1, cr.y + 1, spine_w, (cr.h - 2).max(1)), spine_c);
+    let mid_y = cr.y + cr.h / 2;
+    let tick_c = if active_k > 0.40 {
+        white.alpha(0.85)
+    } else {
+        black.alpha(if t.light { 0.25 } else { 0.55 })
+    };
+    for off in [-5_i32, 0, 5] {
+        ui.cv.fill(R::new(cr.x + 2, mid_y + off, 2, 1), tick_c);
+    }
+
+    let icon_bay_w = (cr.h - 14).clamp(52, 76);
+    let ibox = R::new(cr.x + spine_w + 8, cr.y + (cr.h - icon_bay_w) / 2, icon_bay_w, icon_bay_w);
+    let ibox_bg = if t.light {
+        crate::gfx::C::hex(0xf2efe8).lerp(white, 0.45 * active_k).alpha(0.95)
+    } else {
+        t.bg.lerp(t.code_bg, 0.55 + 0.25 * active_k).alpha(0.92)
+    };
+    ui.cv.fill(ibox, ibox_bg);
+
+    if active_k > 0.08 {
+        let ic_cx = ibox.x + ibox.w / 2;
+        let ic_cy = ibox.y + ibox.h / 2;
+        let max_r = (ibox.w / 2 - 4).max(12);
+        for step in (1..=5_i32).rev() {
+            let rad = (max_r * step) / 5;
+            let a = (0.045 * (6 - step) as f32 * active_k).clamp(0.0, 0.22);
+            ui.cv.rounded_fill(R::new(ic_cx - rad, ic_cy - rad, rad * 2, rad * 2), rad, t.red.alpha(a));
+        }
+    }
+
+    let ibox_bd = if active_k > 0.10 {
+        t.border.lerp(t.ember, 0.72 * active_k)
+    } else {
+        t.border.alpha(if t.light { 0.50 } else { 0.36 })
+    };
+    ui.cv.rounded_outline(ibox, 0, 1, ibox_bd);
+
+    let base_ic = (ibox.w - 20).clamp(30, 48);
+    let grow_px = if smooth {
+        let gmax = if jelly { 6.0_f32 } else { 4.0_f32 };
+        ((hov_amt.max(0.0) * gmax / 2.0).round() as i32) * 2
+    } else {
+        0
+    };
+    let draw_sz = (base_ic + grow_px).min(ibox.w - 8).max(24);
+    let ix = ibox.x + (ibox.w - draw_sz) / 2;
+    let iy = ibox.y + (ibox.h - draw_sz) / 2;
+    match &it.kind {
+        Kind::App(_) | Kind::Win(_) => {
+            ui.app_icon(&it.icon, ix, iy, draw_sz, 1.0);
+        }
+        Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) | Kind::Folder(_) | Kind::Web(_) | Kind::Yt(_) => {
+            let scale = if draw_sz >= 42 { 4 } else { 3 };
+            let glyph_px = 7 * scale;
+            ui.cv.icon(
+                if it.icon.is_empty() { "folder" } else { &it.icon },
+                ibox.x + (ibox.w - glyph_px) / 2,
+                ibox.y + (ibox.h - glyph_px) / 2,
+                scale,
+                if active_k > 0.45 { t.ember } else { t.red },
+            );
+        }
+    }
+
+    let sep_x = ibox.right() + 8;
+    ui.cv.fill(R::new(sep_x, cr.y + 10, 1, (cr.h - 20).max(16)), t.border.alpha(0.28 + 0.25 * active_k));
+
+    let tx = sep_x + 10;
+    let cat = cartridge_cat_tag(it);
+    let cat_w = ui.f.width(PX, cat);
+    let cat_x = cr.right() - cat_w - 14;
+    let cat_y = cr.y + 9;
+    let cat_c = if active_k > 0.25 { t.ember } else { t.text_dim.fade(0.62) };
+    if cat_x > tx + 40 {
+        ui.cv.text_in(ui.f, PX, R::new(cat_x, cat_y, cat_w + 2, 13), cat, cat_c);
+    }
+
+    let raw = !matches!(it.kind, Kind::Sys(_));
+    let name: &str = if raw { &it.name } else { crate::i18n::tr(&it.name) };
+    let name_max_w = ((cat_x - 6) - tx).max((cr.right() - tx - 14).max(40));
+    let full_w = (cr.right() - tx - 14).max(48);
+
+    let info_raw = it.sub.trim();
+    let (l1, l2) = if !info_raw.is_empty() {
+        wrap_cartridge_info(ui, info_raw, (full_w - 12).max(40))
+    } else {
+        (String::new(), String::new())
+    };
+    let info_lines = (!l1.is_empty()) as i32 + (!l2.is_empty()) as i32;
+    let content_h = 18 + if info_lines > 0 { 6 + info_lines * 14 } else { 0 };
+    let y_name = cr.y + ((cr.h - content_h).max(16) / 2);
+
+    let name_elided = ui.f.elide(PX, name, name_max_w);
+    let name_c = if active_k > 0.25 {
+        if t.light { t.text_hi } else { white }
+    } else {
+        t.text_hi.fade(0.92)
+    };
+    ui.cv.text_in(ui.f, PX, R::new(tx, y_name, name_max_w, 16), &name_elided, name_c);
+    if active_k > 0.35 {
+        ui.cv.text_in(ui.f, PX, R::new(tx + 1, y_name, name_max_w, 16), &name_elided, name_c.fade(0.55 * active_k));
+    }
+
+    let rule_base = (full_w * 24 / 100).max(18);
+    let rule_w = (rule_base as f32 + (full_w - rule_base) as f32 * 0.72 * active_k).round() as i32;
+    let rule_c = if active_k > 0.12 {
+        t.red.lerp(t.ember, 0.55 * active_k).alpha(0.90)
+    } else {
+        t.border.alpha(0.38)
+    };
+    ui.cv.fill(R::new(tx, y_name + 17, rule_w.min(full_w), if active_k > 0.45 { 2 } else { 1 }), rule_c);
+
+    if info_lines > 0 {
+        let info_w = (full_w - 14).max(40);
+        let info_c = t.text_dim.fade(0.78 + 0.22 * active_k);
+        let y_l1 = y_name + 23;
+        if !l1.is_empty() && y_l1 + 13 <= cr.bottom() - 6 {
+            ui.cv.text_in(ui.f, PX, R::new(tx, y_l1, info_w, 14), &l1, info_c);
+        }
+        let y_l2 = y_l1 + 14;
+        if !l2.is_empty() && y_l2 + 13 <= cr.bottom() - 6 {
+            ui.cv.text_in(ui.f, PX, R::new(tx, y_l2, info_w, 14), &l2, info_c);
+        }
+    }
+
+    if active_k > 0.08 {
+        let arr_x = cr.right() - 17 + ((active_k * 3.0).round() as i32);
+        let arr_y = cr.bottom() - 15;
+        draw_cartridge_arrow(ui, arr_x, arr_y, t.ember.alpha(0.92 * active_k));
+    }
+
+    let outer_bd = if cur {
+        t.ember
+    } else if active_k > 0.08 {
+        t.border.alpha(0.55).lerp(t.red, active_k)
+    } else {
+        t.border.alpha(if t.light { 0.62 } else { 0.46 })
+    };
+    outline_cartridge_shape(ui, cr, cut, outer_bd);
+
+    if active_k > 0.05 {
+        let top_span = (cr.w - cut - 4).max(16);
+        let sw = ((top_span as f32) * active_k).round() as i32;
+        if sw > 2 {
+            ui.cv.fill(R::new(cr.x + 1, cr.y + 1, sw, 2), t.ember.alpha(0.92 * active_k));
+        }
+    }
+
+    let tab_c = if active_k > 0.15 { t.ember.alpha(0.88 * active_k) } else { t.border.alpha(0.40) };
+    for dy in 0..5_i32 {
+        let w = 5 - dy;
+        ui.cv.fill(R::new(cr.right() - w, cr.y + dy, w, 1), tab_c);
+    }
+}
+
+/// Renders Layout #3: **Horizontal Cartridge Rack (15 modules/page on 3-row drawer)**.
+#[allow(clippy::too_many_arguments)]
+fn draw_cartridge_rack_stage(
+    ui: &mut Ui,
+    st: &State,
+    drawer: R,
+    inner_top: i32,
+    frame_alpha: f32,
+    raw_t: f32,
+    animating: bool,
+    anim_closing: bool,
+    jelly: bool,
+) {
+    let t = ui.t;
+    let l = &st.launcher;
+    let n = l.items.len();
+    if n == 0 {
+        ui.cv.opacity = 1.0;
+        return;
+    }
+
+    let smooth = st.set.smooth_anim();
+    let cols = drawer_cols(st).max(1);
+    let rows = drawer_rows(st).max(1);
+    let per_page = (cols * rows).max(1);
+    let pages = n.div_ceil(per_page).max(1);
+    let cur_page = (l.cur / per_page).min(pages - 1);
+
+    let cam_page = update_page_cam(ui, st, cur_page, pages, raw_t, animating, anim_closing, jelly);
+
+    let pad_x = 14_i32;
+    let top_y = (inner_top - 2).max(drawer.y + 18);
+    let pager_h = if pages > 1 { 18 } else { 8 };
+    let avail_w = (drawer.w - pad_x * 2 - 8).max(260);
+    let avail_h = (drawer.bottom() - top_y - pager_h - 4).max(140);
+
+    let gap_x = 14_i32;
+    let gap_y = 12_i32;
+    let cell_w = ((avail_w - gap_x * (cols as i32 - 1)) / cols as i32).max(132);
+    let cell_h = ((avail_h - gap_y * (rows as i32 - 1)) / rows as i32).clamp(64, 114);
+    let used_w = cell_w * cols as i32 + gap_x * (cols as i32 - 1);
+    let used_h = cell_h * rows as i32 + gap_y * (rows as i32 - 1);
+    let ox = drawer.x + pad_x + (avail_w - used_w) / 2;
+    let oy = top_y + (avail_h - used_h) / 2;
+
+    let start_cur = cur_page * per_page;
+    let end_cur = (start_cur + per_page).min(n);
+    let now_hov = if !anim_closing {
+        let mut found = None;
+        for slot in start_cur..end_cur {
+            let idx = slot - start_cur;
+            let col = (idx % cols) as i32;
+            let row = (idx / cols) as i32;
+            let hit = R::new(ox + col * (cell_w + gap_x), oy + row * (cell_h + gap_y), cell_w, cell_h);
+            if ui.hover(hit) {
+                found = Some(slot);
+                break;
+            }
+        }
+        found
+    } else {
+        None
+    };
+
+    let (hov_cur, hov_prev, hov_in, hov_out) = if !smooth || anim_closing {
+        DRAWER_HOV.with(|c| c.set((None, None, None)));
+        (now_hov, None, if now_hov.is_some() { 1.0_f32 } else { 0.0_f32 }, 0.0_f32)
+    } else {
+        let (mut hc, mut hp, mut hat) = DRAWER_HOV.with(|c| c.get());
+        if now_hov != hc {
+            hp = hc;
+            hc = now_hov;
+            hat = Some(Instant::now());
+            DRAWER_HOV.with(|c| c.set((hc, hp, hat)));
+        }
+        let dur = (if jelly { 215.0_f32 } else { 135.0_f32 } * st.set.anim_speed.max(0.1)).max(36.0);
+        let ht = hat
+            .map(|at| (at.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0))
+            .unwrap_or(1.0);
+        if ht < 1.0 && (hc.is_some() || hp.is_some()) {
+            ui.anim = true;
+        }
+        let ein = if jelly {
+            crate::render::jelly_spring(ht)
+        } else {
+            ease_out_quart(ht)
+        };
+        let eout = 1.0 - ease_out_quart(ht);
+        (hc, hp, ein, eout)
+    };
+
+    let clip_top = (top_y - 6).max(drawer.y + 4);
+    ui.cv.push_clip(R::new(
+        drawer.x + 4,
+        clip_top,
+        (drawer.w - 8).max(40),
+        (drawer.bottom() - pager_h - clip_top + 4).max(40),
+    ));
+
+    let p_lo = (cam_page.floor() as isize).clamp(0, pages as isize - 1) as usize;
+    let p_hi = (cam_page.ceil() as isize).clamp(0, pages as isize - 1) as usize;
+    let page_stride = (drawer.w + 24) as f32;
+
+    for page_idx in p_lo..=p_hi {
+        let p_delta = page_idx as f32 - cam_page;
+        let x_slide = (p_delta * page_stride).round() as i32;
+        let p_alpha = (1.0 - p_delta.abs() * 0.85).clamp(0.0, 1.0);
+        if p_alpha <= 0.02 {
+            continue;
+        }
+        let p_start = page_idx * per_page;
+        let p_end = (p_start + per_page).min(n);
+
+        for slot in p_start..p_end {
+            let real_slot = pool[slot];
+        let Some(it) = l.items.get(real_slot) else { continue };
+            let idx = slot - p_start;
+            let col = (idx % cols) as i32;
+            let row = (idx / cols) as i32;
+
+            let mod_p = if !animating {
+                1.0_f32
+            } else if anim_closing {
+                (1.0 - ease_in_cubic((raw_t * 1.15).min(1.0))).clamp(0.0, 1.0)
+            } else {
+                let delay = 0.03 + col as f32 * 0.026 + row as f32 * 0.034;
+                let span = (1.0 - delay).max(0.28);
+                let u = ((raw_t - delay) / span).clamp(0.0, 1.0);
+                if jelly {
+                    crate::render::jelly_spring(u)
+                } else {
+                    ease_out_quart(u)
+                }
+            };
+            if mod_p <= 0.01 {
+                continue;
+            }
+
+            let open_slide = ((1.0 - mod_p) * if jelly { 24.0 } else { 18.0 }).round() as i32;
+            let bay = R::new(
+                ox + col * (cell_w + gap_x) + x_slide - open_slide,
+                oy + row * (cell_h + gap_y),
+                cell_w,
+                cell_h,
+            );
+
+            let hov_amt = if !anim_closing && page_idx == cur_page {
+                if hov_cur == Some(slot) {
+                    hov_in
+                } else if hov_prev == Some(slot) {
+                    hov_out
+                } else {
+                    0.0_f32
+                }
+            } else {
+                0.0_f32
+            };
+            let hov_k = hov_amt.clamp(0.0, 1.0);
+            let cur = slot == l.cur;
+
+            ui.cv.opacity = (frame_alpha * p_alpha * mod_p.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            draw_cartridge_module(ui, it, bay, cur, hov_amt, hov_k, smooth, jelly);
+
+            if !anim_closing && page_idx == cur_page && p_delta.abs() < 0.35 {
+                ui.zone(bay, Act::LRun(real_slot), Cur::Pointer);
+            }
+        }
+    }
+    ui.cv.pop_clip();
+
+    ui.cv.opacity = frame_alpha;
+    if pages > 1 {
+        let dot_gap = 8_i32;
+        let act_w = 26_i32;
+        let norm_w = 10_i32;
+        let total_w = act_w + (pages as i32 - 1) * (norm_w + dot_gap);
+        let mut px = drawer.x + (drawer.w - total_w) / 2;
+        let py = drawer.bottom() - 14;
+        for p in 0..pages {
+            let w_p = if p == cur_page { act_w } else { norm_w };
+            let col = if p == cur_page {
+                t.ember
+            } else if !anim_closing && ui.hover(R::new(px - 3, py - 5, w_p + 6, 14)) {
+                t.red.alpha(0.75)
+            } else {
+                t.border.alpha(0.65)
+            };
+            ui.cv.rounded_fill(R::new(px, py, w_p, 4), 2, col);
+            if !anim_closing {
+                ui.zone(R::new(px - 3, py - 5, w_p + 6, 14), Act::LPage(p), Cur::Pointer);
+            }
+            px += w_p + dot_gap;
+        }
+    }
+    ui.cv.opacity = 1.0;
+}
+
+const NOTCH_CARD_COLS: usize = 7;
+
+#[derive(Clone, Copy)]
+struct CarouselState {
+    pos: f32,
+    target: f32,
+    vel: f32,
+    last_at: Option<Instant>,
+    last_n: usize,
+    last_lcur: usize,
+    init: bool,
+    stage_r: R,
+    pitch: f32,
+    max_cam: f32,
+    pressing: bool,
+    dragging: bool,
+    press_x: f32,
+    drag_start_pos: f32,
+    last_drag_x: f32,
+    last_drag_at: Option<Instant>,
+    drag_vel: f32,
+    track_r: R,
+    scrubbing: bool,
+}
+
+impl CarouselState {
+    const fn initial() -> Self {
+        Self {
+            pos: 0.0,
+            target: 0.0,
+            vel: 0.0,
+            last_at: None,
+            last_n: 0,
+            last_lcur: 0,
+            init: false,
+            stage_r: R::new(0, 0, 0, 0),
+            pitch: 200.0,
+            max_cam: 0.0,
+            pressing: false,
+            dragging: false,
+            press_x: 0.0,
+            drag_start_pos: 0.0,
+            last_drag_x: 0.0,
+            last_drag_at: None,
+            drag_vel: 0.0,
+            track_r: R::new(0, 0, 0, 0),
+            scrubbing: false,
+        }
+    }
+}
+
+thread_local! {
+    static CAROUSEL_CAM: std::cell::Cell<CarouselState> =
+        const { std::cell::Cell::new(CarouselState::initial()) };
+}
+
+/// Begin tracking a potential left-click drag on the portrait card carousel or bottom scrub bar.
+pub fn carousel_drag_press(st: &State, mx: f32, my: f32) -> bool {
+    if !is_drawer(st) || !st.set.drawer_cards || st.set.drawer_layout != 1 {
+        return false;
+    }
+    CAROUSEL_CAM.with(|cell| {
+        let mut s = cell.get();
+        if s.max_cam <= 0.0 {
+            return false;
+        }
+        let in_track = s.track_r.w > 0
+            && mx >= s.track_r.x as f32
+            && mx <= s.track_r.right() as f32
+            && my >= s.track_r.y as f32
+            && my <= s.track_r.bottom() as f32;
+        if in_track {
+            let u = ((mx - s.track_r.x as f32) / s.track_r.w.max(1) as f32).clamp(0.0, 1.0);
+            s.pressing = true;
+            s.scrubbing = true;
+            s.dragging = true;
+            s.pos = u * s.max_cam;
+            s.target = s.pos;
+            s.vel = 0.0;
+            s.drag_vel = 0.0;
+            s.last_at = Some(Instant::now());
+            cell.set(s);
+            return true;
+        }
+        let in_x = mx >= s.stage_r.x as f32 && mx <= s.stage_r.right() as f32;
+        let in_y = my >= s.stage_r.y as f32 && my <= s.stage_r.bottom() as f32;
+        if in_x && in_y {
+            s.pressing = true;
+            s.scrubbing = false;
+            s.dragging = false;
+            s.press_x = mx;
+            s.drag_start_pos = s.pos;
+            s.last_drag_x = mx;
+            s.last_drag_at = Some(Instant::now());
+            s.drag_vel = 0.0;
+            s.vel = 0.0;
+            cell.set(s);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Update 1:1 horizontal drag offset while left mouse button is held; returns `true` when dragging.
+pub fn carousel_drag_motion(st: &State, mx: f32) -> bool {
+    if !is_drawer(st) || !st.set.drawer_cards || st.set.drawer_layout != 1 {
+        return false;
+    }
+    CAROUSEL_CAM.with(|cell| {
+        let mut s = cell.get();
+        if !s.pressing {
+            return false;
+        }
+        if s.scrubbing {
+            let u = ((mx - s.track_r.x as f32) / s.track_r.w.max(1) as f32).clamp(0.0, 1.0);
+            s.pos = u * s.max_cam;
+            s.target = s.pos;
+            s.vel = 0.0;
+            cell.set(s);
+            return true;
+        }
+        let dx_total = mx - s.press_x;
+        if !s.dragging && dx_total.abs() >= 6.0 {
+            s.dragging = true;
+        }
+        if s.dragging {
+            let now = Instant::now();
+            let dt = s
+                .last_drag_at
+                .map(|at| at.elapsed().as_secs_f32().clamp(0.002, 0.050))
+                .unwrap_or(0.016);
+            let step_cards = -(mx - s.last_drag_x) / s.pitch.max(1.0);
+            let inst_vel = (step_cards / dt).clamp(-36.0, 36.0);
+            s.drag_vel = s.drag_vel * 0.55 + inst_vel * 0.45;
+            s.last_drag_x = mx;
+            s.last_drag_at = Some(now);
+
+            let raw_pos = s.drag_start_pos - dx_total / s.pitch.max(1.0);
+            let new_pos = if raw_pos < 0.0 {
+                raw_pos * 0.28
+            } else if raw_pos > s.max_cam {
+                s.max_cam + (raw_pos - s.max_cam) * 0.28
+            } else {
+                raw_pos
+            };
+            s.pos = new_pos;
+            s.target = new_pos.clamp(0.0, s.max_cam);
+            s.vel = 0.0;
+            cell.set(s);
+            true
+        } else {
+            cell.set(s);
+            false
+        }
+    })
+}
+
+/// Finish left-click drag with natural throw inertia; returns `true` if a drag occurred (suppresses click launch).
+pub fn carousel_drag_release(st: &State) -> bool {
+    if !is_drawer(st) || !st.set.drawer_cards || st.set.drawer_layout != 1 {
+        CAROUSEL_CAM.with(|cell| {
+            let mut s = cell.get();
+            s.pressing = false;
+            s.scrubbing = false;
+            s.dragging = false;
+            cell.set(s);
+        });
+        return false;
+    }
+    CAROUSEL_CAM.with(|cell| {
+        let mut s = cell.get();
+        if !s.pressing {
+            return false;
+        }
+        let was_scrub = s.scrubbing;
+        let was_dragging = s.dragging;
+        s.pressing = false;
+        s.scrubbing = false;
+        s.dragging = false;
+        if was_scrub {
+            s.target = s.pos.clamp(0.0, s.max_cam);
+            s.vel = 0.0;
+            s.last_at = Some(Instant::now());
+            cell.set(s);
+            return true;
+        }
+        if was_dragging {
+            let stale = s
+                .last_drag_at
+                .map(|at| at.elapsed().as_secs_f32() > 0.09)
+                .unwrap_or(true);
+            let v = if stale { 0.0 } else { s.drag_vel };
+            let throw_cards = (v * 0.16).clamp(-5.0, 5.0);
+            s.target = (s.pos + throw_cards).round().clamp(0.0, s.max_cam);
+            s.vel = v.clamp(-28.0, 28.0);
+            s.last_at = Some(Instant::now());
+        }
+        cell.set(s);
+        was_dragging
+    })
+}
+
+/// Build the 5 clockwise vertices of the inset core pentagon for exact uniform-radius SDF rounding.
+#[inline]
+fn build_core_pentagon(w: f32, h: f32, cut_x: f32, cut_y: f32, r: f32) -> [(f32, f32); 5] {
+    let len = cut_x.hypot(cut_y).max(1.0);
+    let nx = cut_y / len;
+    let ny = cut_x / len;
+    let d_in = cut_x * cut_y / len + r;
+    [
+        ((d_in - ny * r) / nx, r),
+        (w - r, r),
+        (w - r, h - r),
+        (r, h - r),
+        (r, (d_in - nx * r) / ny),
+    ]
+}
+
+/// Exact signed distance to the rounded chamfered-TL pentagon (`<= 0` inside, `> 0` outside).
+#[inline]
+fn card_sdf(px: f32, py: f32, verts: &[(f32, f32); 5], r: f32) -> f32 {
+    let mut min_d2 = f32::MAX;
+    let mut max_edge_sd = f32::NEG_INFINITY;
+    for i in 0..5usize {
+        let (ax, ay) = verts[i];
+        let (bx, by) = verts[(i + 1) % 5];
+        let ex = bx - ax;
+        let ey = by - ay;
+        let el2 = (ex * ex + ey * ey).max(1e-6);
+        let inv_l = 1.0 / el2.sqrt();
+        let onx = ey * inv_l;
+        let ony = -ex * inv_l;
+        let dx = px - ax;
+        let dy = py - ay;
+        let edge_sd = dx * onx + dy * ony;
+        if edge_sd > max_edge_sd {
+            max_edge_sd = edge_sd;
+        }
+        let t = ((dx * ex + dy * ey) / el2).clamp(0.0, 1.0);
+        let qx = dx - ex * t;
+        let qy = dy - ey * t;
+        let d2 = qx * qx + qy * qy;
+        if d2 < min_d2 {
+            min_d2 = d2;
+        }
+    }
+    if max_edge_sd <= 0.0 {
+        max_edge_sd - r
+    } else {
+        min_d2.sqrt() - r
+    }
+}
+
+/// Fast outer horizontal span bound `(xl, xr)` used only to restrict SDF evaluation to the border band.
+#[inline]
+fn outer_span_bound(y: f32, w: f32, h: f32, cut_x: f32, cut_y: f32, r: f32) -> (f32, f32) {
+    let len = cut_x.hypot(cut_y).max(1.0);
+    let nx = cut_y / len;
+    let ny = cut_x / len;
+    let d_cham = cut_x * cut_y / len;
+    let cx1 = (d_cham + r * (1.0 - ny)) / nx;
+    let ty1 = r * (1.0 - ny);
+    let cy2 = (d_cham + r * (1.0 - nx)) / ny;
+    let ty2 = cy2 - r * ny;
+
+    let xr = if y < r {
+        (w - r) + (r * r - (r - y) * (r - y)).max(0.0).sqrt()
+    } else if y > h - r {
+        (w - r) + (r * r - (y - (h - r)) * (y - (h - r))).max(0.0).sqrt()
+    } else {
+        w
+    };
+    let xl = if y < ty1 {
+        cx1 - (r * r - (r - y) * (r - y)).max(0.0).sqrt()
+    } else if y <= ty2 {
+        cut_x * (1.0 - y / cut_y)
+    } else if y < cy2 {
+        r - (r * r - (cy2 - y) * (cy2 - y)).max(0.0).sqrt()
+    } else if y > h - r {
+        r - (r * r - (y - (h - r)) * (y - (h - r))).max(0.0).sqrt()
+    } else {
+        0.0
+    };
+    (xl, xr)
+}
+
+/// Draw a crisp anti-aliased 5-point star centered at `(cx, cy)` with outer radius `r_out`.
+fn draw_five_star_aa(ui: &mut Ui, cx: i32, cy: i32, r_out: f32, c: crate::gfx::C) {
+    if c.a() == 0 || r_out < 2.0 {
+        return;
+    }
+    let r_in = r_out * 0.42;
+    let mut pts = [(0.0_f32, 0.0_f32); 10];
+    for (i, pt) in pts.iter_mut().enumerate() {
+        let ang = (-90.0_f32 + i as f32 * 36.0).to_radians();
+        let rad = if i % 2 == 0 { r_out } else { r_in };
+        *pt = (rad * ang.cos(), rad * ang.sin());
+    }
+    let inside = |px: f32, py: f32| -> bool {
+        let mut hit = false;
+        let mut j = 9usize;
+        for i in 0..10usize {
+            let (xi, yi) = pts[i];
+            let (xj, yj) = pts[j];
+            if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-6) + xi) {
+                hit = !hit;
+            }
+            j = i;
+        }
+        hit
+    };
+
+    let bound = r_out.ceil() as i32;
+    for dy in -bound..=bound {
+        for dx in -bound..=bound {
+            let mut cov = 0_u8;
+            for sy in [-0.25_f32, 0.25_f32] {
+                for sx in [-0.25_f32, 0.25_f32] {
+                    if inside(dx as f32 + sx, dy as f32 + sy) {
+                        cov += 1;
+                    }
+                }
+            }
+            if cov > 0 {
+                ui.cv.fill(R::new(cx + dx, cy + dy, 1, 1), c.fade(cov as f32 * 0.25));
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct StarStore {
+    loaded: bool,
+    ratings: std::collections::HashMap<String, u8>,
+}
+
+thread_local! {
+    static STAR_STORE: std::cell::RefCell<StarStore> =
+        std::cell::RefCell::new(StarStore::default());
+}
+
+fn star_store_path() -> Option<std::path::PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(std::path::PathBuf::from(xdg).join("yami").join("drawer_stars.txt"));
+        }
+    }
+    std::env::var_os("HOME").map(|h| {
+        std::path::PathBuf::from(h)
+            .join(".config")
+            .join("yami")
+            .join("drawer_stars.txt")
+    })
+}
+
+fn star_item_key(it: &Item) -> String {
+    let mut k = format!("{}|{}", it.name.trim(), it.icon.trim());
+    k.retain(|c| c != '\n' && c != '\r' && c != '\t');
+    k
+}
+
+fn ensure_stars_loaded(store: &mut StarStore) {
+    if store.loaded {
+        return;
+    }
+    store.loaded = true;
+    let Some(path) = star_store_path() else { return };
+    let Ok(txt) = std::fs::read_to_string(path) else { return };
+    for line in txt.lines() {
+        let Some((r_str, key)) = line.split_once('\t') else { continue };
+        if let Ok(r) = r_str.trim().parse::<u8>() {
+            let clamped = r.min(5);
+            if clamped > 0 && !key.is_empty() {
+                store.ratings.insert(key.to_string(), clamped);
+            }
+        }
+    }
+}
+
+fn save_stars(store: &StarStore) {
+    let Some(path) = star_store_path() else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut entries: Vec<(&String, &u8)> = store
+        .ratings
+        .iter()
+        .filter(|(_, &r)| r > 0)
+        .collect();
+    entries.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    let mut out = String::new();
+    for (k, r) in entries {
+        out.push_str(&format!("{r}\t{k}\n"));
+    }
+    let tmp = path.with_extension("txt.tmp");
+    if std::fs::write(&tmp, out).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn card_star_rating(it: &Item) -> u8 {
+    let key = star_item_key(it);
+    STAR_STORE.with(|cell| {
+        let mut s = cell.borrow_mut();
+        ensure_stars_loaded(&mut s);
+        s.ratings.get(&key).copied().unwrap_or(0).min(5)
+    })
+}
+
+/// Set or toggle an app card's 1..=5 yellow star rating (clicking the active rating clears to 0),
+/// persist it to `~/.config/yami/drawer_stars.txt`, and glide the ribbon smoothly if a newly
+/// starred app moves up to the front!
+pub fn toggle_card_star(st: &State, slot: usize, stars: u8) {
+    let Some(it) = st.launcher.items.get(slot) else { return };
+    let key = star_item_key(it);
+    let target_r = stars.clamp(1, 5);
+    let new_r = STAR_STORE.with(|cell| {
+        let mut s = cell.borrow_mut();
+        ensure_stars_loaded(&mut s);
+        let cur = s.ratings.get(&key).copied().unwrap_or(0);
+        let next = if cur == target_r { 0 } else { target_r };
+        if next == 0 {
+            s.ratings.remove(&key);
+        } else {
+            s.ratings.insert(key, next);
+        }
+        save_stars(&s);
+        next
+    });
+
+    // If newly starred (> 0), check its new sorted display index and glide smoothly to keep it in view
+    if new_r > 0 {
+        let n = st.launcher.items.len();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| {
+            card_star_rating(&st.launcher.items[b])
+                .cmp(&card_star_rating(&st.launcher.items[a]))
+                .then_with(|| a.cmp(&b))
+        });
+        if let Some(new_disp) = order.iter().position(|&idx| idx == slot) {
+            CAROUSEL_CAM.with(|cell| {
+                let mut cs = cell.get();
+                if cs.max_cam > 0.0 {
+                    let nf = new_disp as f32;
+                    if nf < cs.target {
+                        cs.target = nf.clamp(0.0, cs.max_cam);
+                        cs.last_at = Some(Instant::now());
+                        cell.set(cs);
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Full uppercase category label for the cute rotated colored cartoon pill in the right rail:
+/// `GAMES`, `SYS`, `UTIL`, `MEDIA`, `INTERNET`.
+fn notch_rail_label(it: &Item) -> &'static str {
+    match app_cat_bucket(it) {
+        4 => "GAMES",
+        3 => "SYS",
+        2 => "MEDIA",
+        1 => "INTERNET",
+        _ => "UTIL",
+    }
+}
+
+/// Vibrant cute cartoon pill colors per app category (paired with crisp dark ink rotated text):
+/// GAMES = Emerald Green, MEDIA = Vivid Violet, INTERNET = Sky Cyan, SYS = Warm Amber, UTIL = Coral Rose.
+fn notch_pill_color(it: &Item, active_k: f32) -> crate::gfx::C {
+    let (rest, bright) = match app_cat_bucket(it) {
+        4 => (crate::gfx::C::hex(0x10b981), crate::gfx::C::hex(0x34d399)), // GAMES    - Emerald Green
+        2 => (crate::gfx::C::hex(0xb882ff), crate::gfx::C::hex(0xcfa6ff)), // MEDIA    - Vivid Violet
+        1 => (crate::gfx::C::hex(0x22b8f5), crate::gfx::C::hex(0x52ccff)), // INTERNET - Sky Cyan
+        3 => (crate::gfx::C::hex(0xf59e0b), crate::gfx::C::hex(0xfbbf24)), // SYS      - Warm Amber
+        _ => (crate::gfx::C::hex(0xf96b85), crate::gfx::C::hex(0xff8ca1)), // UTIL     - Coral Rose
+    };
+    rest.lerp(bright, active_k).alpha(0.95 + 0.05 * active_k)
+}
+
+/// Crisp, bold 6x8 rounded uppercase glyph bitmap (8 rows of 6 bits, MSB = left col 0)
+/// for true 90-deg counter-clockwise rotated text inside the cute colored cartoon pill box.
+fn rotated_glyph_6x8(ch: char) -> [u8; 8] {
+    match ch {
+        'A' => [0b001100, 0b011110, 0b110011, 0b110011, 0b111111, 0b111111, 0b110011, 0b110011],
+        'D' => [0b111100, 0b111110, 0b110011, 0b110011, 0b110011, 0b110011, 0b111110, 0b111100],
+        'E' => [0b111111, 0b111111, 0b110000, 0b111110, 0b111110, 0b110000, 0b111111, 0b111111],
+        'G' => [0b011110, 0b111111, 0b110000, 0b110111, 0b110111, 0b110011, 0b111111, 0b011110],
+        'I' => [0b011110, 0b011110, 0b001100, 0b001100, 0b001100, 0b001100, 0b011110, 0b011110],
+        'L' => [0b110000, 0b110000, 0b110000, 0b110000, 0b110000, 0b110000, 0b111111, 0b111111],
+        'M' => [0b110011, 0b111111, 0b111111, 0b110011, 0b110011, 0b110011, 0b110011, 0b110011],
+        'N' => [0b110011, 0b111011, 0b111111, 0b111111, 0b110111, 0b110011, 0b110011, 0b110011],
+        'R' => [0b111110, 0b111111, 0b110011, 0b111110, 0b111110, 0b110011, 0b110011, 0b110011],
+        'S' => [0b011110, 0b111111, 0b110000, 0b011110, 0b001111, 0b000011, 0b111111, 0b011110],
+        'T' => [0b111111, 0b111111, 0b001100, 0b001100, 0b001100, 0b001100, 0b001100, 0b001100],
+        'U' => [0b110011, 0b110011, 0b110011, 0b110011, 0b110011, 0b110011, 0b111111, 0b011110],
+        'Y' => [0b110011, 0b110011, 0b111111, 0b011110, 0b001100, 0b001100, 0b001100, 0b001100],
+        _ => [0; 8],
+    }
+}
+
+/// Draw a cute plump category-colored rounded cartoon pill box at the bottom of the right rail
+/// containing true 90-deg counter-clockwise rotated bold category text (`GAMES`, `SYS`, `UTIL`, `MEDIA`, `INTERNET`).
+#[allow(clippy::too_many_arguments)]
+fn draw_rail_cartoon_pill(
+    ui: &mut Ui,
+    it: &Item,
+    rail_cx: i32,
+    bottom_y: i32,
+    rail_w: i32,
+    active_k: f32,
+    lift_px: i32,
+) {
+    let label = notch_rail_label(it);
+    let count = label.chars().count() as i32;
+    if count == 0 {
+        return;
+    }
+    let gw = 6_i32;
+    let gh = 8_i32;
+    let gap = 2_i32;
+    let text_h = count * gw + (count - 1) * gap;
+
+    let box_w = (rail_w - 6).clamp(18, 22);
+    let box_h = (text_h + 16).max(36);
+    let rad = (box_w / 2).clamp(6, 9);
+    let bx = rail_cx - box_w / 2 - 1;
+    let by = bottom_y - box_h - lift_px;
+    let pr = R::new(bx, by, box_w, box_h);
+
+    let ink = crate::gfx::C::hex(0x090a0f);
+    let pure_white = crate::gfx::C::hex(0xffffff);
+    let fill_c = notch_pill_color(it, active_k);
+
+    // 1. Solid hard offset cartoon drop shadow (+2px right, +2..3px down)
+    let sh_off = 2 + if lift_px >= 4 { 1 } else { 0 };
+    ui.cv.rounded_fill(R::new(pr.x + 2, pr.y + sh_off, pr.w, pr.h), rad, ink.alpha(0.92));
+
+    // 2. Plump category-colored cartoon pill body + chunky 2px dark ink outline
+    ui.cv.rounded_fill(pr, rad, fill_c);
+    ui.cv.rounded_outline(pr, rad, 2, ink.alpha(0.96));
+
+    // Crisp glossy sticker highlight along the left inner edge
+    if pr.h > rad * 2 + 4 {
+        ui.cv.fill(
+            R::new(pr.x + 2, pr.y + rad, 1, pr.h - rad * 2),
+            pure_white.alpha(0.45),
+        );
+    }
+
+    // 3. True 90-deg counter-clockwise rotated bold dark-ink category text centered inside the pill
+    let ox = pr.x + (pr.w - gh) / 2;
+    let oy_bot = pr.y + (pr.h + text_h) / 2;
+    let txt_c = ink.alpha(0.96);
+
+    for (i, ch) in label.chars().enumerate() {
+        let rows = rotated_glyph_6x8(ch);
+        let ch_bot_y = oy_bot - 1 - (i as i32) * (gw + gap);
+        for (gy, &bits) in rows.iter().enumerate() {
+            for gx in 0..gw {
+                if (bits >> (5 - gx)) & 1 != 0 {
+                    let px = ox + gy as i32;
+                    let py = ch_bot_y - gx;
+                    ui.cv.fill(R::new(px, py, 1, 1), txt_c);
+                }
+            }
+        }
+    }
+}
+
+const FILTER_PILL_COUNT: usize = 6;
+const FILTER_PILL_LABELS: [&str; FILTER_PILL_COUNT] = [
+    "APPS",
+    "RECENT",
+    "GAMES",
+    "MEDIA",
+    "SYS",
+    "UTIL",
+];
+
+#[derive(Clone, Copy)]
+struct FilterPillState {
+    filter_idx: usize,
+    pos: f32,
+    vel: f32,
+    last_at: Option<Instant>,
+    last_n: usize,
+    init: bool,
+}
+
+impl FilterPillState {
+    const fn initial() -> Self {
+        Self {
+            filter_idx: 0,
+            pos: 0.0,
+            vel: 0.0,
+            last_at: None,
+            last_n: 0,
+            init: false,
+        }
+    }
+}
+
+thread_local! {
+    static FILTER_PILL_STATE: std::cell::Cell<FilterPillState> =
+        const { std::cell::Cell::new(FilterPillState::initial()) };
+}
+
+fn notch_matches_filter(it: &Item, idx: usize, filter_idx: usize) -> bool {
+    match filter_idx {
+        0 => true,
+        1 => !matches!(it.kind, Kind::Sys(_)) && idx < 24,
+        2 => app_cat_bucket(it) == 4,
+        3 => app_cat_bucket(it) == 2,
+        4 => app_cat_bucket(it) == 3,
+        5 => !matches!(app_cat_bucket(it), 4 | 2 | 3),
+        _ => true,
+    }
+}
+
+fn draw_pill_capsule_fill(ui: &mut Ui, r: R, c: crate::gfx::C) {
+    if r.w <= 2 || r.h <= 2 || c.a() == 0 {
+        return;
+    }
+    let rad = (r.h / 2).min(r.w / 2).max(1);
+    ui.cv.rounded_fill(r, rad, c);
+}
+
+fn draw_pill_capsule_outline(ui: &mut Ui, r: R, thick: i32, c: crate::gfx::C) {
+    if r.w <= 2 || r.h <= 2 || c.a() == 0 {
+        return;
+    }
+    let rad = (r.h / 2).min(r.w / 2).max(1);
+    ui.cv.rounded_outline(r, rad, thick.max(1), c);
+}
+
+pub fn select_carousel_filter(fidx: usize) {
+    let clamped = fidx.min(FILTER_PILL_COUNT - 1);
+    FILTER_PILL_STATE.with(|cell| {
+        let mut fs = cell.get();
+        fs.filter_idx = clamped;
+        fs.last_at = Some(Instant::now());
+        fs.init = true;
+        cell.set(fs);
+    });
+    CAROUSEL_CAM.with(|cell| {
+        let mut cs = cell.get();
+        cs.pos = 0.0;
+        cs.target = 0.0;
+        cs.vel = 0.0;
+        cs.last_lcur = 0;
+        cs.last_at = Some(Instant::now());
+        cell.set(cs);
+    });
+}
+
+/// Draw one Crack-Free Exact-SDF Portrait Card matching `image_a43903.png` (W/H = 0.5806):
+/// - Exact 5-edge rounded-pentagon SDF gives 100% crack-free, smooth outer & inner AA borders
+/// - Simple, glow-free hover (clean upward lift, crisp rim brightening, subtle matte surface lift,
+///   slight icon pop, and rising right-rail arrow)
+#[allow(clippy::too_many_arguments)]
+fn draw_notch_portrait_card(
+    ui: &mut Ui,
+    it: &Item,
+    r: R,
+    cur: bool,
+    hov_amt: f32,
+    hov_k: f32,
+    smooth: bool,
+    jelly: bool,
+    star_rating: u8,
+    star_hov: Option<u8>,
+) {
+    let t = ui.t;
+    let white = crate::gfx::C::hex(0xffffff);
+    let black = crate::gfx::C::hex(0x000000);
+    let active_k = if cur { 1.0_f32 } else { hov_k };
+
+    let lift = if smooth {
+        let amt = if cur && hov_amt <= 0.01 { 0.80_f32 } else { hov_amt };
+        (amt * if jelly { 8.0_f32 } else { 6.0_f32 }).round().clamp(-3.0, 10.0) as i32
+    } else if cur || hov_k > 0.5 {
+        4
+    } else {
+        0
+    };
+    let cr = R::new(r.x, r.y - lift, r.w, r.h);
+
+    let wf = cr.w as f32;
+    let hf = cr.h as f32;
+    let cut_x = (wf * 0.246).clamp(24.0, 56.0);
+    let cut_y = (hf * 0.169).clamp(28.0, 66.0);
+    let rad = (wf * 0.082).clamp(10.0, 18.0);
+    let bw = 1.5_f32 + 0.5_f32 * active_k;
+
+    let strip_w = ((wf * 0.163).round() as i32).clamp(24, 36);
+    let split_x_local = (cr.w - strip_w).max(cr.w / 2);
+    let verts = build_core_pentagon(wf, hf, cut_x, cut_y, rad);
+
+    // 1. Clean Subtle Silhouette Shadow
+    let sh_dy = 3 + (lift / 2).max(0);
+    let sh_a = if t.light { 0.06 + 0.05 * active_k } else { 0.28 + 0.14 * active_k };
+    let sh_col = black.alpha(sh_a);
+    let cap_rows = (rad.ceil() as i32) + 3;
+    let band = (bw.ceil() as i32) + 5;
+
+    for dy in 0..cr.h {
+        let yf = dy as f32 + 0.5;
+        let (xl, xr) = outer_span_bound(yf, wf, hf, cut_x, cut_y, rad);
+        let lx = (xl.floor() as i32).max(0);
+        let rx = (xr.ceil() as i32).min(cr.w);
+        if rx > lx {
+            ui.cv.fill(R::new(cr.x + lx, cr.y + dy + sh_dy, rx - lx, 1), sh_col);
+        }
+    }
+
+    // 2. Clean Matte Colors (zero glow light)
+    let border_col = if t.light {
+        t.border.alpha(0.68).lerp(t.text_hi.alpha(0.88), active_k)
+    } else {
+        white.alpha(0.24).lerp(white.alpha(0.88), active_k)
+    };
+
+    let main_top = if t.light {
+        white.lerp(crate::gfx::C::hex(0xf4f2ed), 0.25 * (1.0 - active_k))
+    } else {
+        t.panel.lerp(t.surface_hi, 0.14 + 0.18 * active_k)
+    };
+    let main_bot = if t.light {
+        crate::gfx::C::hex(0xefede7).lerp(white, 0.25 * active_k)
+    } else {
+        crate::gfx::C::hex(0x0a0a0e).lerp(t.bg, 0.45).lerp(t.panel, 0.22 * active_k)
+    };
+
+    let strip_top = if t.light {
+        crate::gfx::C::hex(0x23262e).lerp(crate::gfx::C::hex(0x2d313b), active_k)
+    } else {
+        crate::gfx::C::hex(0x07080b).lerp(t.panel, 0.18 + 0.16 * active_k)
+    };
+    let strip_bot = if t.light {
+        crate::gfx::C::hex(0x1a1d24)
+    } else {
+        crate::gfx::C::hex(0x050608).lerp(t.bg, 0.25)
+    };
+
+    let div_col = if t.light {
+        white.alpha(0.60 + 0.25 * active_k)
+    } else {
+        white.alpha(0.22 + 0.34 * active_k)
+    };
+
+    let div_y_local = (cr.h * 64 / 100).max(80);
+
+    // 3. Hybrid Exact-SDF + Fast Flat-Span Rasterizer (0 cracks, smooth outer & inner AA)
+    for dy in 0..cr.h {
+        let py = dy as f32 + 0.5;
+        let frac = dy as f32 / hf.max(1.0);
+        let mut main_c = main_top.lerp(main_bot, frac.powf(0.90)).alpha(0.97);
+        if dy >= div_y_local {
+            main_c = if t.light {
+                main_c.lerp(white, 0.45)
+            } else {
+                main_c.lerp(t.surface_hi, 0.10 + 0.08 * active_k)
+            };
+        }
+        let strip_c = strip_top.lerp(strip_bot, frac).alpha(0.98);
+
+        let (xl, xr) = outer_span_bound(py, wf, hf, cut_x, cut_y, rad);
+        let x_min = (xl.floor() as i32 - 1).max(0);
+        let x_max = (xr.ceil() as i32 + 1).min(cr.w - 1);
+
+        if dy < cap_rows || dy >= cr.h - cap_rows {
+            for dx in x_min..=x_max {
+                let sd = card_sdf(dx as f32 + 0.5, py, &verts, rad);
+                let cov = (0.5 - sd).clamp(0.0, 1.0);
+                if cov <= 0.02 {
+                    continue;
+                }
+                let bt = (sd + bw + 0.5).clamp(0.0, 1.0);
+                let base = if dx < split_x_local {
+                    main_c
+                } else if dx == split_x_local {
+                    div_col
+                } else {
+                    strip_c
+                };
+                ui.cv.fill(R::new(cr.x + dx, cr.y + dy, 1, 1), base.lerp(border_col, bt).fade(cov));
+            }
+        } else {
+            let l_end = (xl.ceil() as i32 + band).min(x_max);
+            let r_start = (xr.floor() as i32 - band).max(l_end + 1);
+
+            for dx in x_min..=l_end {
+                let sd = card_sdf(dx as f32 + 0.5, py, &verts, rad);
+                let cov = (0.5 - sd).clamp(0.0, 1.0);
+                if cov <= 0.02 {
+                    continue;
+                }
+                let bt = (sd + bw + 0.5).clamp(0.0, 1.0);
+                let base = if dx < split_x_local {
+                    main_c
+                } else if dx == split_x_local {
+                    div_col
+                } else {
+                    strip_c
+                };
+                ui.cv.fill(R::new(cr.x + dx, cr.y + dy, 1, 1), base.lerp(border_col, bt).fade(cov));
+            }
+
+            let flat_l = l_end + 1;
+            let flat_r = r_start;
+            if flat_r > flat_l {
+                let m_end = split_x_local.clamp(flat_l, flat_r);
+                if m_end > flat_l {
+                    ui.cv.fill(R::new(cr.x + flat_l, cr.y + dy, m_end - flat_l, 1), main_c);
+                }
+                if split_x_local >= flat_l && split_x_local < flat_r {
+                    ui.cv.fill(R::new(cr.x + split_x_local, cr.y + dy, 1, 1), div_col);
+                }
+                let s_start = (split_x_local + 1).clamp(flat_l, flat_r);
+                if flat_r > s_start {
+                    ui.cv.fill(R::new(cr.x + s_start, cr.y + dy, flat_r - s_start, 1), strip_c);
+                }
+            }
+
+            for dx in r_start..=x_max {
+                let sd = card_sdf(dx as f32 + 0.5, py, &verts, rad);
+                let cov = (0.5 - sd).clamp(0.0, 1.0);
+                if cov <= 0.02 {
+                    continue;
+                }
+                let bt = (sd + bw + 0.5).clamp(0.0, 1.0);
+                let base = if dx < split_x_local {
+                    main_c
+                } else if dx == split_x_local {
+                    div_col
+                } else {
+                    strip_c
+                };
+                ui.cv.fill(R::new(cr.x + dx, cr.y + dy, 1, 1), base.lerp(border_col, bt).fade(cov));
+            }
+        }
+    }
+
+    // 4. Right Sidebar Strip Details: 5 Clickable Yellow Stars + Colored Cartoon Pill
+    let rail_cx = cr.x + split_x_local + 1 + (cr.w - split_x_local - 3) / 2;
+    let star_r = (hf * 0.0155).clamp(3.6, 4.8);
+    let star_top_y = cr.y + ((hf * 0.062).round() as i32).max(16);
+    let star_step = ((hf * 0.052).round() as i32).clamp(13, 16);
+    let gold = crate::gfx::C::hex(0xfacc15);
+    let gold_hi = crate::gfx::C::hex(0xfde047);
+
+    for si in 1..=5_u8 {
+        let sy = star_top_y + (si as i32 - 1) * star_step;
+        let is_lit = si <= star_rating;
+        let is_prev = star_hov.is_some_and(|h| si <= h);
+        let sc = if is_lit {
+            gold.lerp(gold_hi, if is_prev { 0.85 } else { 0.35 * active_k })
+        } else if is_prev {
+            gold_hi.alpha(0.74)
+        } else {
+            white.alpha(0.24 + 0.14 * active_k)
+        };
+        let draw_r = if is_prev && star_hov == Some(si) { star_r + 0.5 } else { star_r };
+        draw_five_star_aa(ui, rail_cx, sy, draw_r, sc);
+    }
+
+    let pill_lift = if smooth {
+        (hov_amt.max(0.0) * if jelly { 6.0_f32 } else { 4.0_f32 }).round() as i32
+    } else if cur || hov_k > 0.5 {
+        3
+    } else {
+        0
+    };
+    draw_rail_cartoon_pill(
+        ui,
+        it,
+        rail_cx,
+        cr.bottom() - 8,
+        strip_w,
+        active_k,
+        pill_lift,
+    );
+
+    // 5. Left Main Panel: Simple Clean Icon + Clean Typography
+    let main_x = cr.x + 2;
+    let main_w = (split_x_local - 2).max(60);
+    let main_cx = main_x + main_w / 2;
+    let div_y = cr.y + div_y_local;
+
+
+    let stage_top = cr.y + (cut_y * 0.52).round() as i32;
+    let stage_h = (div_y - stage_top).max(60);
+    let ic_cx = main_cx;
+    let ic_cy = stage_top + stage_h / 2 - if smooth { (hov_amt * 2.5).round() as i32 } else { 0 };
+    let base_ic = ((main_w.min(stage_h) * 56) / 100).clamp(48, 78);
+    let grow_px = if smooth {
+        let gmax = if jelly { 6.0_f32 } else { 4.0_f32 };
+        ((hov_amt.max(0.0) * gmax / 2.0).round() as i32) * 2
+    } else {
+        0
+    };
+    let draw_sz = (base_ic + grow_px).min(main_w - 20).min(stage_h - 12).max(36);
+
+    match &it.kind {
+        Kind::App(_) | Kind::Win(_) => {
+            ui.app_icon(&it.icon, ic_cx - draw_sz / 2, ic_cy - draw_sz / 2, draw_sz, 1.0);
+        }
+        Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Pin(_) | Kind::Clip(_) | Kind::Folder(_) | Kind::Web(_) | Kind::Yt(_) => {
+            let scale = if draw_sz >= 64 { 6 } else if draw_sz >= 50 { 5 } else if draw_sz >= 38 { 4 } else { 3 };
+            let glyph_px = 7 * scale;
+            ui.cv.icon(
+                if it.icon.is_empty() { "folder" } else { &it.icon },
+                ic_cx - glyph_px / 2,
+                ic_cy - glyph_px / 2,
+                scale,
+                if active_k > 0.35 { t.text_hi } else { t.text },
+            );
+        }
+    }
+
+    let seam_c = if t.light {
+        t.border.alpha(0.45 + 0.25 * active_k)
+    } else {
+        white.alpha(0.10 + 0.14 * active_k)
+    };
+    ui.cv.fill(R::new(main_x + 12, div_y, (main_w - 24).max(12), 1), seam_c);
+
+    let raw = !matches!(it.kind, Kind::Sys(_));
+    let name: &str = if raw { &it.name } else { crate::i18n::tr(&it.name) };
+    let text_w = (main_w - 18).max(48);
+    let foot_h = (cr.bottom() - 8 - div_y).max(46);
+    let info_raw = it.sub.trim();
+    let (l1, l2) = if !info_raw.is_empty() {
+        wrap_cartridge_info(ui, info_raw, text_w)
+    } else {
+        (String::new(), String::new())
+    };
+    let info_lines = (!l1.is_empty()) as i32 + (!l2.is_empty()) as i32;
+    let block_h = 18 + if info_lines > 0 { 6 + info_lines * 14 } else { 0 };
+    let y_name = div_y + ((foot_h - block_h).max(8) / 2);
+
+    let name_elided = ui.f.elide(PX, name, text_w);
+    let nw = ui.f.width(PX, &name_elided).min(text_w);
+    let nx = main_cx - nw / 2;
+    let name_c = if active_k > 0.25 {
+        if t.light { t.text_hi } else { white }
+    } else {
+        t.text_hi.fade(0.90)
+    };
+    ui.cv.text_in(ui.f, PX, R::new(nx, y_name, nw + 2, 16), &name_elided, name_c);
+    if active_k > 0.35 {
+        ui.cv.text_in(ui.f, PX, R::new(nx + 1, y_name, nw + 2, 16), &name_elided, name_c.fade(0.45 * active_k));
+    }
+
+    if info_lines > 0 {
+        let info_c = t.text_dim.lerp(t.text, 0.16 * active_k).fade(0.78 + 0.20 * active_k);
+        let y_l1 = y_name + 21;
+        if !l1.is_empty() && y_l1 + 14 <= cr.bottom() - 8 {
+            let w1 = ui.f.width(PX, &l1).min(text_w);
+            ui.cv.text_in(ui.f, PX, R::new(main_cx - w1 / 2, y_l1, w1 + 2, 14), &l1, info_c);
+        }
+        let y_l2 = y_l1 + 14;
+        if !l2.is_empty() && y_l2 + 14 <= cr.bottom() - 8 {
+            let w2 = ui.f.width(PX, &l2).min(text_w);
+            ui.cv.text_in(ui.f, PX, R::new(main_cx - w2 / 2, y_l2, w2 + 2, 14), &l2, info_c);
+        }
+    }
+}
+
+/// Renders the Finite (Non-Looping) Portrait Card Ribbon (7 visible at once, zero side buttons):
+/// - Clean finite start (`0`) and finite end (`n - 7`): never wraps or loops endlessly
+/// - Removes both left/right `<` `>` buttons for full edge-to-edge card width
+/// - Ready for 1:1 left-click mouse drag-to-slide (`carousel_drag_press/motion/release`) plus
+///   smooth wheel scrolling and interactive bottom scrub bar
+#[allow(clippy::too_many_arguments)]
+fn draw_notch_cards_stage(
+    ui: &mut Ui,
+    st: &State,
+    drawer: R,
+    inner_top: i32,
+    frame_alpha: f32,
+    raw_t: f32,
+    animating: bool,
+    anim_closing: bool,
+    jelly: bool,
+) {
+    let t = ui.t;
+    let l = &st.launcher;
+    let n = l.items.len();
+    if n == 0 {
+        ui.cv.opacity = 1.0;
+        return;
+    }
+
+    let smooth = st.set.smooth_anim();
+    let (active_filter, pill_pos) = FILTER_PILL_STATE.with(|cell| {
+        let mut fs = cell.get();
+        let now = Instant::now();
+        let reset = !fs.init || fs.last_n != n || (!anim_closing && animating && raw_t < 0.08);
+        if !smooth || reset {
+            fs = FilterPillState::initial();
+            fs.last_n = n;
+            fs.last_at = Some(now);
+            fs.init = true;
+            cell.set(fs);
+            return (0usize, 0.0_f32);
+        }
+        let dt = fs
+            .last_at
+            .map(|at| at.elapsed().as_secs_f32().clamp(0.001, 0.045))
+            .unwrap_or(0.016);
+        let speed = st.set.anim_speed.clamp(0.25, 2.5);
+        let tgt = fs.filter_idx as f32;
+        let delta = tgt - fs.pos;
+        if delta.abs() < 0.003 && fs.vel.abs() < 0.01 {
+            fs.pos = tgt;
+            fs.vel = 0.0;
+        } else {
+            let rate = 16.0 / speed;
+            let step = 1.0 - (-rate * dt).exp();
+            fs.pos += delta * step;
+            fs.vel = (delta * rate).clamp(-35.0, 35.0);
+            ui.anim = true;
+        }
+        fs.last_n = n;
+        fs.last_at = Some(now);
+        cell.set(fs);
+        (fs.filter_idx, fs.pos)
+    });
+
+    let filtered_slots: Vec<usize> = (0..n)
+        .filter(|&i| notch_matches_filter(&l.items[i], i, active_filter))
+        .collect();
+    let pool: Vec<usize> = if filtered_slots.is_empty() {
+        (0..n).collect()
+    } else {
+        filtered_slots
+    };
+    let n = pool.len();
+
+    let rail_pill_w = 74_i32;
+    let rail_pill_gap_l = 10_i32;
+
+    // 1. Edge-to-Edge Exact 0.5806 W/H Portrait Card Geometry (uses full left/right drawer width!)
+    const REF_RATIO: f32 = 209.0 / 360.0;
+    let pad_x = 12_i32;
+    let gap_x = 10_i32;
+    let top_y = (inner_top + 4).max(drawer.y + 20);
+    let avail_w = (drawer.w - pad_x * 2 - rail_pill_w - rail_pill_gap_l).max(280);
+    let est_avail_h = (drawer.bottom() - top_y - 22).max(176);
+    let est_max_h = (est_avail_h - 4).clamp(172, 324);
+    let ideal_w = est_max_h as f32 * REF_RATIO;
+    let cols = (((avail_w + gap_x) as f32) / (ideal_w + gap_x as f32))
+        .ceil()
+        .clamp(4.0, (NOTCH_CARD_COLS + 2) as f32) as usize;
+
+    let can_scroll = n > cols;
+    let max_cam = n.saturating_sub(cols) as f32;
+    let track_h = if can_scroll { 16_i32 } else { 8_i32 };
+    let avail_h = (drawer.bottom() - top_y - track_h - 4).max(176);
+    let max_h = (avail_h - 4).clamp(172, 324);
+
+    let max_w_by_cols = ((avail_w - gap_x * (cols as i32 - 1)) / cols as i32).max(104);
+    let mut card_w = max_w_by_cols.min(((max_h as f32) * REF_RATIO).round() as i32);
+    let mut card_h = ((card_w as f32) / REF_RATIO).round() as i32;
+    if card_h > max_h {
+        card_h = max_h;
+        card_w = ((card_h as f32) * REF_RATIO).round() as i32;
+    }
+    let oy = top_y + 4 + (avail_h - 4 - card_h).max(0) / 2;
+    let pitch = (card_w + gap_x) as f32;
+
+    let vis_cnt = n.min(cols);
+    let used_w = vis_cnt as i32 * card_w + (vis_cnt.saturating_sub(1) as i32) * gap_x;
+    let cards_area_w = (drawer.w - pad_x * 2 - rail_pill_w - rail_pill_gap_l).max(used_w);
+    let ox = drawer.x + pad_x + (cards_area_w - used_w) / 2;
+    let stage_r = R::new(ox - 6, oy - 8, used_w + 12, card_h + 16);
+
+    // Sort apps so higher yellow-star cards move UP to the front (5★ -> 4★ -> 3★ -> 2★ -> 1★ -> 0★)
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        card_star_rating(&l.items[pool[b]])
+            .cmp(&card_star_rating(&l.items[pool[a]]))
+            .then_with(|| a.cmp(&b))
+    });
+
+    // Pre-check which card slot the pointer is already hovering (never auto-slide on hover!)
+    let pre_cam = CAROUSEL_CAM.with(|cell| cell.get().pos.clamp(0.0, max_cam));
+    let pre_first = (pre_cam.floor() as isize - 1).max(0) as usize;
+    let pre_last = (pre_cam.ceil() as isize + cols as isize).min(n as isize - 1) as usize;
+    let pre_hov_wide = if !anim_closing {
+        let mut found = None;
+        for disp in pre_first..=pre_last {
+            let slot = order[disp];
+            let vp = disp as f32 - pre_cam;
+            if vp < -0.45 || vp > (vis_cnt as f32 - 0.55) {
+                continue;
+            }
+            let cx = ox + (vp * pitch).round() as i32;
+            if ui.hover(R::new(cx - gap_x / 2, oy - 10, card_w + gap_x, card_h + 20)) {
+                found = Some(slot);
+                break;
+            }
+        }
+        found
+    } else {
+        None
+    };
+
+    // 2. Finite Clamped Momentum Camera (`CAROUSEL_CAM` — strictly bounded `0.0 ..= max_cam`)
+    let (cam, _cam_vel, is_dragging) = CAROUSEL_CAM.with(|cell| {
+        let mut s = cell.get();
+        let now = Instant::now();
+        s.stage_r = stage_r;
+        s.pitch = pitch;
+        s.max_cam = max_cam;
+
+        let reset_now = !s.init || s.last_n != n || (!anim_closing && animating && raw_t < 0.08);
+        if anim_closing {
+            if raw_t >= 0.94 {
+                cell.set(CarouselState::initial());
+            } else {
+                s.pressing = false;
+                s.dragging = false;
+                cell.set(s);
+            }
+            return (s.pos.clamp(0.0, max_cam), 0.0, false);
+        }
+
+        if !smooth || reset_now {
+            let init_pos = if can_scroll {
+                (l.cur as f32).clamp(0.0, max_cam)
+            } else {
+                0.0
+            };
+            s = CarouselState::initial();
+            s.pos = init_pos;
+            s.target = init_pos;
+            s.last_at = Some(now);
+            s.last_n = n;
+            s.last_lcur = l.cur;
+            s.init = true;
+            s.stage_r = stage_r;
+            s.pitch = pitch;
+            s.max_cam = max_cam;
+            cell.set(s);
+            return (s.pos, 0.0, false);
+        }
+
+        // Sync ONLY genuine wheel/keyboard/scrub-bar changes (NEVER auto-slide on mouse hover!)
+        if l.cur != s.last_lcur && !s.dragging {
+            let hover_caused = pre_hov_wide == Some(l.cur);
+            if !hover_caused {
+                let step = l.cur as isize - s.last_lcur as isize;
+                if !can_scroll {
+                    s.target = 0.0;
+                } else if step.abs() == 1 {
+                    let disp_cur = order.iter().position(|&idx| idx == l.cur).unwrap_or(0) as f32;
+                    let win_end = s.target + (cols.saturating_sub(1)) as f32;
+                    if disp_cur < s.target {
+                        s.target = disp_cur.clamp(0.0, max_cam);
+                    } else if disp_cur > win_end {
+                        s.target = (disp_cur - (cols.saturating_sub(1)) as f32).clamp(0.0, max_cam);
+                    }
+                } else if l.cur == 0 {
+                    s.target = 0.0;
+                } else if l.cur + 1 >= n {
+                    s.target = max_cam;
+                } else if step.abs() <= 4 {
+                    s.target = (s.target + step as f32).clamp(0.0, max_cam);
+                } else {
+                    s.target = (l.cur as f32).clamp(0.0, max_cam);
+                }
+            }
+            s.last_lcur = l.cur;
+        }
+
+        if s.dragging {
+            s.last_at = Some(now);
+            cell.set(s);
+            return (s.pos, 0.0, true);
+        }
+
+        let dt = s
+            .last_at
+            .map(|at| at.elapsed().as_secs_f32().clamp(0.001, 0.045))
+            .unwrap_or(0.016);
+        let speed = st.set.anim_speed.clamp(0.25, 2.5);
+        s.target = s.target.clamp(0.0, max_cam);
+        let delta = s.target - s.pos;
+
+        if delta.abs() < 0.002 && s.vel.abs() < 0.008 {
+            s.pos = s.target;
+            s.vel = 0.0;
+        } else {
+            let k = (if jelly { 165.0 } else { 150.0 }) / (speed * speed);
+            let damp = (if jelly { 16.5 } else { 24.5 }) / speed;
+            let acc = k * delta - damp * s.vel;
+            s.vel += acc * dt;
+            s.pos += s.vel * dt;
+            if s.pos < -0.65 {
+                s.pos = -0.65;
+                s.vel = s.vel.max(0.0);
+            } else if s.pos > max_cam + 0.65 {
+                s.pos = max_cam + 0.65;
+                s.vel = s.vel.min(0.0);
+            }
+            ui.anim = true;
+        }
+        s.last_at = Some(now);
+        cell.set(s);
+        (s.pos, s.vel, false)
+    });
+
+    // 3. Collect ONLY valid finite display positions `0..n`
+    let first_disp = (cam.floor() as isize - 1).max(0) as usize;
+    let last_disp = (cam.ceil() as isize + cols as isize).min(n as isize - 1) as usize;
+
+    // 4. Hover hit-testing (using real `slot = order[disp]` so hover stays glued to the right app!)
+    let now_hov = if !anim_closing && !is_dragging {
+        let mut found = None;
+        for disp in first_disp..=last_disp {
+            let vp = disp as f32 - cam;
+            if vp < -0.25 || vp > (vis_cnt as f32 - 0.75) {
+                continue;
+            }
+            let cx = ox + (vp * pitch).round() as i32;
+            if ui.hover(R::new(cx, oy, card_w, card_h)) {
+                found = Some(order[disp]);
+                break;
+            }
+        }
+        found
+    } else {
+        None
+    };
+
+    let (hov_cur, hov_prev, hov_in, hov_out) = if !smooth || anim_closing || is_dragging {
+        DRAWER_HOV.with(|c| c.set((None, None, None)));
+        (None, None, 0.0_f32, 0.0_f32)
+    } else {
+        let (mut hc, mut hp, mut hat) = DRAWER_HOV.with(|c| c.get());
+        if now_hov != hc {
+            hp = hc;
+            hc = now_hov;
+            hat = Some(Instant::now());
+            DRAWER_HOV.with(|c| c.set((hc, hp, hat)));
+        }
+        let dur = (if jelly { 215.0_f32 } else { 135.0_f32 } * st.set.anim_speed.max(0.1)).max(36.0);
+        let ht = hat
+            .map(|at| (at.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0))
+            .unwrap_or(1.0);
+        if ht < 1.0 && (hc.is_some() || hp.is_some()) {
+            ui.anim = true;
+        }
+        let ein = if jelly {
+            crate::render::jelly_spring(ht)
+        } else {
+            ease_out_quart(ht)
+        };
+        let eout = 1.0 - ease_out_quart(ht);
+        (hc, hp, ein, eout)
+    };
+
+    // 5. Render Finite Star-Sorted Portrait Ribbon with non-overlapping 5-star click zones
+    let clip_x = (ox - 6).max(drawer.x + 6);
+    let clip_r = (ox + used_w + 6).min(drawer.right() - 6);
+    let clip_top = (top_y - 12).max(drawer.y + 4);
+    let clip_bot = (drawer.bottom() - track_h + 4).min(drawer.bottom() - 2);
+    ui.cv.push_clip(R::new(
+        clip_x,
+        clip_top,
+        (clip_r - clip_x).max(40),
+        (clip_bot - clip_top).max(40),
+    ));
+
+    let strip_w_hit = ((card_w as f32 * 0.163).round() as i32).clamp(24, 36);
+    let split_x_hit = (card_w - strip_w_hit).max(card_w / 2);
+    let star_top_off = ((card_h as f32 * 0.062).round() as i32).max(16);
+    let star_step_hit = ((card_h as f32 * 0.052).round() as i32).clamp(13, 16);
+
+    for disp in first_disp..=last_disp {
+        let slot = order[disp];
+        let Some(it) = l.items.get(slot) else { continue };
+        let vp = disp as f32 - cam;
+
+        let edge_alpha = if !can_scroll {
+            1.0_f32
+        } else if vp < 0.0 {
+            (1.0 + vp * 1.15).clamp(0.0, 1.0)
+        } else if vp > (cols as f32 - 1.0) {
+            (1.0 - (vp - (cols as f32 - 1.0)) * 1.15).clamp(0.0, 1.0)
+        } else {
+            1.0_f32
+        };
+        if edge_alpha <= 0.02 {
+            continue;
+        }
+
+        let card_p = if !animating {
+            1.0_f32
+        } else if anim_closing {
+            (1.0 - ease_in_cubic((raw_t * 1.15).min(1.0))).clamp(0.0, 1.0)
+        } else {
+            let delay = 0.02 + vp.clamp(0.0, cols as f32) * 0.026;
+            let span = (1.0 - delay).max(0.28);
+            let u = ((raw_t - delay) / span).clamp(0.0, 1.0);
+            if jelly {
+                crate::render::jelly_spring(u)
+            } else {
+                ease_out_quart(u)
+            }
+        };
+        if card_p <= 0.01 {
+            continue;
+        }
+
+        let open_drop = ((1.0 - card_p) * if jelly { 26.0 } else { 18.0 }).round() as i32;
+        let x_pos = ox + (vp * pitch).round() as i32;
+        let base_r = R::new(x_pos, oy + open_drop, card_w, card_h);
+
+        let hov_amt = if !anim_closing && !is_dragging {
+            if hov_cur == Some(slot) {
+                hov_in
+            } else if hov_prev == Some(slot) {
+                hov_out
+            } else {
+                0.0_f32
+            }
+        } else {
+            0.0_f32
+        };
+        let hov_k = hov_amt.clamp(0.0, 1.0);
+        let cur = !is_dragging && hov_cur.is_none() && real_slot == l.cur;
+
+        // Compute exact lifted top Y so star hit zones track the card cleanly on hover
+        let lift_est = if smooth {
+            let amt = if cur && hov_amt <= 0.01 { 0.80_f32 } else { hov_amt };
+            (amt * if jelly { 8.0_f32 } else { 6.0_f32 }).round().clamp(-3.0, 10.0) as i32
+        } else if cur || hov_k > 0.5 {
+            4
+        } else {
+            0
+        };
+        let top_eff = oy - lift_est;
+        let rail_x = x_pos + split_x_hit;
+        let rail_w_z = (card_w - split_x_hit).max(20);
+        let half_step = star_step_hit / 2;
+
+        let mut star_hov: Option<u8> = None;
+        if !anim_closing && !is_dragging && edge_alpha > 0.65 {
+            for si in 1..=5_u8 {
+                let sy = top_eff + star_top_off + (si as i32 - 1) * star_step_hit;
+                let z = R::new(rail_x, sy - half_step, rail_w_z, star_step_hit);
+                if ui.hover(z) {
+                    star_hov = Some(si);
+                    break;
+                }
+            }
+        }
+
+        let rating = card_star_rating(it);
+        ui.cv.opacity = (frame_alpha * edge_alpha * card_p.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        draw_notch_portrait_card(ui, it, base_r, cur, hov_amt, hov_k, smooth, jelly, rating, star_hov);
+
+        if !anim_closing && edge_alpha > 0.65 {
+            // 100% non-overlapping zones: clicking any of the 5 stars NEVER launches the app!
+            let stars_zone_top = (top_eff + star_top_off - half_step).max(top_eff);
+            let stars_zone_bot = top_eff + star_top_off + 4 * star_step_hit + (star_step_hit - half_step);
+            // Left main panel -> launch app
+            ui.zone(R::new(x_pos, oy, split_x_hit, card_h), Act::LRun(real_slot), Cur::Pointer);
+            // Right rail below the 5 stars (including the colored cartoon pill) -> launch app
+            if stars_zone_bot < oy + card_h {
+                ui.zone(
+                    R::new(rail_x, stars_zone_bot, rail_w_z, (oy + card_h - stars_zone_bot).max(8)),
+                    Act::LRun(real_slot),
+                    Cur::Pointer,
+                );
+            }
+            // Individual star click zones 1..=5 -> toggle yellow star & promote card up!
+            for si in 1..=5_u8 {
+                let sy = stars_zone_top + (si as i32 - 1) * star_step_hit;
+                ui.zone(R::new(rail_x, sy, rail_w_z, star_step_hit), Act::LStar(real_slot, si), Cur::Pointer);
+            }
+        }
+    }
+    ui.cv.pop_clip();
+
+    // 6. Clean Minimal Bottom Glide Track ONLY (zero side buttons; maps strictly 0..=max_cam)
+    if can_scroll && !anim_closing {
+        ui.cv.opacity = frame_alpha;
+        let track_w = (used_w * 34 / 100).clamp(160, 360);
+        let track_x = drawer.x + (drawer.w - track_w) / 2;
+        let track_y = drawer.bottom() - 12;
+        CAROUSEL_CAM.with(|cell| {
+            let mut s = cell.get();
+            s.track_r = R::new(track_x, track_y - 8, track_w, 20);
+            cell.set(s);
+        });
+        ui.cv.rounded_fill(R::new(track_x, track_y, track_w, 4), 2, t.border.alpha(0.45));
+
+        let thumb_w = ((track_w as f32) * (cols as f32 / n as f32))
+            .round()
+            .clamp(28.0, (track_w / 2) as f32) as i32;
+        let u_cam = if max_cam > 0.0 {
+            (cam / max_cam).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let thumb_x = track_x + (((track_w - thumb_w) as f32) * u_cam).round() as i32;
+        ui.cv.rounded_fill(
+            R::new(thumb_x, track_y, thumb_w, 4),
+            2,
+            if t.light {
+                t.text_hi.alpha(0.82)
+            } else {
+                crate::gfx::C::hex(0xffffff).alpha(0.84)
+            },
+        );
+
+        let step_cards = page_size(st).max(1);
+        let max_stop = (n.saturating_sub(cols)).div_ceil(step_cards).max(1);
+        let segs = (max_stop + 1).min(20);
+        for s in 0..segs {
+            let sx = track_x + (track_w * s as i32) / segs as i32;
+            let ex = track_x + (track_w * (s as i32 + 1)) / segs as i32;
+            let stop_idx = if segs <= 1 {
+                0
+            } else {
+                (s * max_stop + (segs - 1) / 2) / (segs - 1)
+            };
+            ui.zone(
+                R::new(sx, track_y - 6, (ex - sx).max(6), 16),
+                Act::LPage(stop_idx),
+                Cur::Pointer,
+            );
+        }
+    }
+    ui.cv.opacity = 1.0;
+}
+
+/// Dispatcher between saved Drawer Card layouts (switchable live in Settings -> Look -> Drawer layout):
+/// - `0` = Layout #3: Horizontal Cartridge Rack (15 modules/page)
+/// - `1` = Finite Crack-Free Portrait Card Ribbon (7 visible, drag + scroll ready)
+#[allow(clippy::too_many_arguments)]
+fn draw_card_deck_stage(
+    ui: &mut Ui,
+    st: &State,
+    drawer: R,
+    inner_top: i32,
+    frame_alpha: f32,
+    raw_t: f32,
+    animating: bool,
+    anim_closing: bool,
+    jelly: bool,
+) {
+    if st.set.drawer_layout == 0 {
+        draw_cartridge_rack_stage(
+            ui,
+            st,
+            drawer,
+            inner_top,
+            frame_alpha,
+            raw_t,
+            animating,
+            anim_closing,
+            jelly,
+        );
+    } else {
+        draw_notch_cards_stage(
+            ui,
+            st,
+            drawer,
+            inner_top,
+            frame_alpha,
+            raw_t,
+            animating,
+            anim_closing,
+            jelly,
+        );
+    }
+}
+
 fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let t = ui.t;
     let l = &st.launcher;
@@ -3271,14 +5417,25 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
         0.0_f32
     };
 
+    let cards = st.set.drawer_cards;
+    let cols = drawer_cols(st);
     let rows = drawer_rows(st);
-    let per_page = DRAWER_COLS * rows;
+    let grid_rows = if cards { 1 } else { rows };
+    let per_page = cols * grid_rows;
     let dock_clear = 74;
     let base_w = (w * 86 / 100).clamp(760, 1480).min(w - 48);
-    let target_h = match rows {
-        2 => 256,
-        3 => 348,
-        _ => 436,
+    let target_h = if cards {
+        match rows {
+            2 => 274,
+            3 => 372,
+            _ => 464,
+        }
+    } else {
+        match rows {
+            2 => 256,
+            3 => 348,
+            _ => 436,
+        }
     };
     let base_h = target_h.min(h - dock_clear - 56).max(200);
 
@@ -3388,6 +5545,11 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
         return;
     }
 
+    if cards {
+        draw_card_deck_stage(ui, st, drawer, field.bottom() + 8, frame_alpha, raw_t, animating, anim_closing, jelly);
+        return;
+    }
+
     let pages = n.div_ceil(per_page);
     let page = (l.cur / per_page).min(pages.saturating_sub(1));
     let start = page * per_page;
@@ -3398,28 +5560,32 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let inner_h = (drawer.bottom() - inner_top - pager_h).max(120);
     let inner_w = drawer.w - pad_x * 2;
 
-    let gap_x = 8;
-    let gap_y = 8;
-    let cell_w = ((inner_w - gap_x * (DRAWER_COLS as i32 - 1)) / DRAWER_COLS as i32).max(68);
-    let cell_h = ((inner_h - gap_y * (rows as i32 - 1)) / rows as i32).max(64);
-    let grid_w = cell_w * DRAWER_COLS as i32 + gap_x * (DRAWER_COLS as i32 - 1);
-    let grid_h = cell_h * rows as i32 + gap_y * (rows as i32 - 1);
+    let gap_x = if cards { 16 } else { 8 };
+    let gap_y = if cards { 0 } else { 8 };
+    let min_cw = if cards { 124 } else { 68 };
+    let min_ch = if cards { 160 } else { 64 };
+    let cell_h = ((inner_h - gap_y * (grid_rows as i32 - 1)) / grid_rows as i32).max(min_ch);
+    let avail_w = ((inner_w - gap_x * (cols as i32 - 1)) / cols as i32).max(min_cw);
+    let cell_w = if cards { avail_w.min((cell_h * 90 / 100).max(min_cw)) } else { avail_w };
+    let grid_w = cell_w * cols as i32 + gap_x * (cols as i32 - 1);
+    let grid_h = cell_h * grid_rows as i32 + gap_y * (grid_rows as i32 - 1);
     let ox = drawer.x + (drawer.w - grid_w) / 2;
     let oy = inner_top + ((inner_h - grid_h) / 2).max(0);
     let icon_sz = if cell_h >= 84 { 40 } else { 32 };
+    let _ = &l.counts;
 
     // Clip icon wave inside drawer bounds with extra top headroom so hovered row-0 icons never clip
-    let clip_top = (inner_top - 10).max(drawer.y + 4);
-    ui.cv.push_clip(R::new(drawer.x + 4, clip_top, drawer.w - 8, (drawer.bottom() - clip_top).max(40)));
+    let clip_top = (inner_top - 18).max(drawer.y + 2);
+    ui.cv.push_clip(R::new(drawer.x + 2, clip_top, drawer.w - 4, (drawer.bottom() - clip_top).max(40)));
 
-    // Hover animation state for drawer app icons (smooth lift + 2px-stepped grow; spring bounce in Jelly; static in Legacy)
+    // Hover animation state for drawer tiles/cards (smooth lift + grow; spring bounce in Jelly; static in Legacy)
     let smooth = st.set.smooth_anim();
     let now_hov = if !anim_closing && smooth {
         let mut found = None;
         for (slot, _) in l.items.iter().enumerate().skip(start).take(per_page) {
             let local = slot - start;
-            let col = (local % DRAWER_COLS) as i32;
-            let row = (local / DRAWER_COLS) as i32;
+            let col = (local % cols) as i32;
+            let row = (local / cols) as i32;
             let hit = R::new(ox + col * (cell_w + gap_x), oy + row * (cell_h + gap_y), cell_w, cell_h);
             if ui.hover(hit) {
                 found = Some(slot);
@@ -3452,11 +5618,11 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
         (hc, hp, ein, eout)
     };
 
-    let mid_col = (DRAWER_COLS as f32 - 1.0) * 0.5;
+    let mid_col = (cols as f32 - 1.0) * 0.5;
     for (slot, it) in l.items.iter().enumerate().skip(start).take(per_page) {
         let local = slot - start;
-        let col = (local % DRAWER_COLS) as i32;
-        let row = (local / DRAWER_COLS) as i32;
+        let col = (local % cols) as i32;
+        let row = (local / cols) as i32;
 
         let cell_p = if !animating {
             1.0_f32
@@ -3509,7 +5675,7 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
             ui.cv.pxbox(r, &BoxStyle::new(crate::theme::CLEAR, t.border));
         }
         if !anim_closing {
-            ui.zone(r, Act::LRun(slot), Cur::Pointer);
+            ui.zone(r, Act::LRun(real_slot), Cur::Pointer);
         }
 
         let hov_lift = if smooth {

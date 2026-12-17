@@ -160,6 +160,12 @@ impl App {
             Act::LPin(i) => self.launcher_pin(i),
             Act::LDel(i) => self.launcher_del(i),
             Act::LWipe => self.launcher_wipe(),
+            Act::LStar(slot, stars) => {
+                crate::launcher::toggle_card_star(&self.st, slot + 0usize, stars + 0u8);
+            }
+            Act::LFilter(fidx) => {
+                crate::launcher::select_carousel_filter(fidx);
+            }
             Act::LPage(p) => {
                 let n = self.st.launcher.items.len();
                 if n > 0 {
@@ -435,7 +441,10 @@ impl App {
                 self.st.cal_month += if up { -1 } else { 1 };
                 self.dirty(&SKind::Popup);
             }
-            Act::LRun(_) | Act::LSelect(_) | Act::LFloat(_) | Act::LPage(_) => {
+            Act::LRun(_) | Act::LSelect(_) | Act::LFloat(_) | Act::LStar(_, _) | Act::LFilter(fidx) => {
+     crate::launcher::select_carousel_filter(fidx);
+ }
+ Act::LPage(_) => {
                 if self.st.launcher.open_folder.is_some() {
                     return;
                 }

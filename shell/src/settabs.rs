@@ -656,8 +656,28 @@ pub(crate) fn tab_look(ui: &mut Ui, st: &State, b: R) {
             &format!("{}", s.drawer_rows.clamp(2, 4)),
             Act::SCycle("drawer_rows"),
         );
+        y += 34;
+        ui.toggle(
+            R::new(b.x, y, b.w, 36),
+            "карточки в док-меню",
+            "анимированные карточки приложений с названием и описанием (выкл — значки)",
+            s.drawer_cards,
+            Act::SBool("drawer_cards"),
+        );
+        y += 42;
+        if s.drawer_cards {
+            opt_btn(
+                ui,
+                R::new(b.x, y, b.w, 26),
+                "Drawer layout",
+                if s.drawer_layout == 0 { "Cartridge" } else { "Card" },
+                Act::SCycle("drawer_layout"),
+            );
+            y += 34;
+        }
+    } else {
+        y += 34;
     }
-    y += 34;
     let dim_lbl = if s.launcher_dim <= 0.005 { "Off".to_string() } else { format!("{:.0}%", s.launcher_dim * 100.0) };
     ui.slider(
         R::new(b.x, y, b.w, 40),

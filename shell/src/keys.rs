@@ -43,6 +43,7 @@ pub const CATS: &[(&str, &str, &str)] = &[
     ("ws", "столы", "workspaces"),
     ("shots", "скриншоты", "screenshots"),
     ("media", "система", "media, system"),
+    ("plugins", "плагины", "plugins"),
     ("custom", "свои", "custom"),
     ("layout", "раскладка", "layout"),
 ];
@@ -503,7 +504,9 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
     // колёсико над списком; строки — поверх (зоны рисуются позже)
     ui.zone(list, Act::KeyScroll, Cur::Default);
     let mut ry = list.y - k.scroll;
-    if cat == "custom" {
+    if cat == "plugins" {
+        ry = plugin_rows(ui, st, list, ry);
+    } else if cat == "custom" {
         ry = custom_rows(ui, st, list, ry);
     } else if cat == "layout" {
         ry = layout_rows(ui, st, list, ry);
@@ -559,6 +562,25 @@ fn row(ui: &mut Ui, st: &State, r: R, name: &str, key: &str, id: &str, changed: 
     }
 }
 
+fn plugin_rows(ui: &mut Ui, st: &State, list: R, mut ry: i32) -> i32 {
+    let t = ui.t;
+    let rows = crate::plugmgr::bind_rows(&st.plugmgr.list, &st.set);
+    if rows.is_empty() {
+        ui.text_in(PX, R::new(list.x + 6, list.y + 4, list.w - 12, 22), "плагинов пока нет", t.text_faint);
+        return ry + ROW_H;
+    }
+    for (bind_id, name, def_key, cur_key, _enabled) in rows {
+        let r = R::new(list.x, ry, list.w, ROW_H - 4);
+        ry += ROW_H;
+        if r.y < list.y || r.bottom() > list.bottom() {
+            continue;
+        }
+        let changed = !same_key(&cur_key, &def_key);
+        row(ui, st, r, &name, &cur_key, &bind_id, changed);
+    }
+    ry
+}
+
 fn custom_rows(ui: &mut Ui, st: &State, list: R, mut ry: i32) -> i32 {
     let t = ui.t;
     let inside = |r: R| r.y >= list.y && r.bottom() <= list.bottom();
@@ -599,6 +621,9 @@ impl App {
                 self.st.keys.scroll = 0;
                 self.st.keys.note.clear();
                 self.keys_capture(None);
+                if *c == "plugins" {
+                    self.st.plugmgr.reload();
+                }
             }
             Act::KeyRec(id) => {
                 let same = self.st.keys.capture.as_deref() == Some(id.as_str());
@@ -636,7 +661,13 @@ impl App {
     pub fn keys_wheel(&mut self, d: i32) {
         self.st.keys.scroll = (self.st.keys.scroll + d * ROW_H).clamp(0, 2000);
         let cat = if self.st.keys.cat.is_empty() { "shell" } else { self.st.keys.cat };
-        let n = if cat == "custom" { self.st.set.custom_binds.len() + 3 } else { BINDS.iter().filter(|b| b.cat == cat).count() };
+        let n = if cat == "plugins" {
+            crate::plugmgr::bind_rows(&self.st.plugmgr.list, &self.st.set).len()
+        } else if cat == "custom" {
+            self.st.set.custom_binds.len() + 3
+        } else {
+            BINDS.iter().filter(|b| b.cat == cat).count()
+        };
         // видно строк: высота окна минус шапка, категории и подсказка
         let seen = (crate::settings::size_for(&self.st.set).1 - 64 - 100) / ROW_H;
         let max = (n as i32 - seen).max(0) * ROW_H;
@@ -682,7 +713,25 @@ impl App {
         if !key.is_empty() {
             self.free_key(&key, id);
         }
-        if let Some(i) = id.strip_prefix("custom:").and_then(|n| n.parse::<usize>().ok()) {
+        if let Some(rest) = id.strip_prefix("plug:") {
+            let (pid, is_settings) = match rest.strip_suffix(":settings") {
+                Some(p) => (p, true),
+                None => (rest, false),
+            };
+            let def = self
+                .st
+                .plugmgr
+                .list
+                .iter()
+                .find(|e| e.id == pid)
+                .map(|e| if is_settings { e.manifest.settings_hotkey.trim() } else { e.manifest.hotkey.trim() })
+                .unwrap_or("");
+            if same_key(&key, def) {
+                self.st.set.binds.remove(id);
+            } else {
+                self.st.set.binds.insert(id.to_string(), key);
+            }
+        } else if let Some(i) = id.strip_prefix("custom:").and_then(|n| n.parse::<usize>().ok()) {
             if let Some(c) = self.st.set.custom_binds.get_mut(i) {
                 c.key = key;
             }
@@ -709,6 +758,12 @@ impl App {
             if format!("custom:{i}") != except && same_key(&c.key, key) {
                 c.key.clear();
                 freed.push(c.cmd.clone());
+            }
+        }
+        for (bid, name, _, cur, _) in crate::plugmgr::bind_rows(&self.st.plugmgr.list, &self.st.set) {
+            if bid != except && same_key(&cur, key) {
+                self.st.set.binds.insert(bid, String::new());
+                freed.push(name);
             }
         }
         self.st.keys.note = if freed.is_empty() { String::new() } else { crate::tf!("{key} снято с: {}", "{key} taken from: {}", "{key} removido de: {}", freed.join(", ")) };

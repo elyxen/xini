@@ -1226,4 +1226,6 @@ const PT_BR: &[(&str, &str)] = &[
     ("empty + Enter restores default", "vazio + Enter restaura o padrão"),
     ("workspace animation", "animação de espaços"),
     ("taskbar animation", "animação da barra de tarefas"),
+    ("drawer cards", "cartões na gaveta"),
+    ("animated app cards with icon, name & info (off — icons)", "cartões animados com ícone, nome e info (desligado — ícones)"),
 ];

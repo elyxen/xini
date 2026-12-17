@@ -102,6 +102,11 @@ impl App {
             PointerEventKind::Motion { .. } => {
                 let before = self.ptr.and_then(|p| if p.0 == sid { self.zone_at(sid, p.1, p.2) } else { None });
                 self.ptr = Some((sid, x, y));
+                if crate::launcher::carousel_drag_motion(&self.st, x as f32) {
+                    self.set_cursor(Cur::Grab);
+                    self.mark(sid);
+                    return;
+                }
                 if self.press.is_some() {
                     self.on_drag(x, y);
                     return;
@@ -118,6 +123,11 @@ impl App {
             }
             PointerEventKind::Press { button, .. } => {
                 self.ptr = Some((sid, x, y));
+                if button == 0x110 && matches!(self.surf_kind(sid), Some(SKind::Modal)) {
+                    if crate::launcher::carousel_drag_press(&self.st, x as f32, y as f32) {
+                        self.mark(sid);
+                    }
+                }
                 let z = self.zone_at(sid, x, y);
                 let (sx, sy) = self.surfs.get(&sid).map(|s| s.applied).unwrap_or((0, 0));
                 if let Some(z) = z {
@@ -137,9 +147,24 @@ impl App {
                         // щелчок мимо мастера не закрывает его: сначала вопрос
                         Some(SKind::Dim) if self.st.welcome.is_some() => self.welcome_ask(),
                         Some(SKind::Dim) if self.st.modal == Some(Modal::Settings) => {
-                            if self.st.srail_open.is_some() {
-                                self.st.srail_open = None;
-                                self.dirty(&SKind::Modal);
+                            let near = self
+                                .surfs
+                                .iter()
+                                .find(|(_, s)| s.kind == SKind::Modal && !s.closing)
+                                .map(|(&msid, ms)| {
+                                    let (ow, oh) = self.output_size(&ms.output);
+                                    let (mx, my) = self
+                                        .modal_at
+                                        .filter(|m| m.0 == msid)
+                                        .map(|m| m.1)
+                                        .unwrap_or(((ow - ms.w) / 2, (oh - ms.h) / 2));
+                                    let rise = crate::render::rise_of(&SKind::Modal, &self.st.set);
+                                    let mh = (ms.h - rise).max(1);
+                                    crate::settings::in_safe_click_radius(&self.st, ms.w, mh, x - mx as f64, y - my as f64)
+                                })
+                                .unwrap_or(false);
+                            if !near {
+                                self.close_modal();
                             }
                         }
                         Some(SKind::Dim) => self.close_modal(),
@@ -153,6 +178,12 @@ impl App {
                 self.mark(sid);
             }
             PointerEventKind::Release { button, .. } => {
+                if button == 0x110 && crate::launcher::carousel_drag_release(&self.st) {
+                    self.press = None;
+                    self.set_cursor(Cur::Default);
+                    self.mark(sid);
+                    return;
+                }
                 let p = self.press.take();
                 self.mark(sid);
                 if let Some(p) = p {

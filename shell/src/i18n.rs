@@ -1088,4 +1088,6 @@ const PAIRS: &[(&str, &str)] = &[
     ("пусто + Enter — вернуть по умолчанию", "empty + Enter restores default"),
     ("анимация столов", "workspace animation"),
     ("анимация задач", "taskbar animation"),
+    ("карточки в док-меню", "drawer cards"),
+    ("анимированные карточки приложений с названием и описанием (выкл — значки)", "animated app cards with icon, name & info (off — icons)"),
 ];

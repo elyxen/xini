@@ -1239,6 +1239,71 @@ fn modern_frame_rect(set: &crate::config::Settings, w: i32, h: i32) -> (i32, R) 
     (drop_pad, R::new(fr_x, 0, fr_w, (h - 6).max(320)))
 }
 
+/// Returns true if `(lx, ly)` (relative to the Settings modal surface top-left) lies inside
+/// the Settings frame, within a generous safe radius around the left rail buttons (72px left,
+/// 56px top/bottom), around an open drop-left submenu (36px), or within a 24px frame edge halo.
+/// Clicks outside this region are considered "far outside" and close Settings cleanly.
+pub fn in_safe_click_radius(st: &State, w: i32, h: i32, lx: f64, ly: f64) -> bool {
+    if !st.set.settings_modern {
+        return lx >= -24.0 && lx <= (w + 24) as f64 && ly >= -24.0 && ly <= (h + 24) as f64;
+    }
+    let s = &st.set;
+    let (drop_pad, fr) = modern_frame_rect(s, w, h);
+    let pad_frame = 24.0;
+    if lx >= fr.x as f64 - pad_frame
+        && lx <= fr.right() as f64 + pad_frame
+        && ly >= fr.y as f64 - pad_frame
+        && ly <= fr.bottom() as f64 + pad_frame
+    {
+        return true;
+    }
+    let home_h = 54;
+    let home_sep = 12;
+    let tab_h = 80;
+    let tab_gap = 8;
+    let cats_h = GROUPS.len() as i32 * tab_h + (GROUPS.len().saturating_sub(1) as i32) * tab_gap;
+    let total_rail_h = home_h + home_sep + cats_h;
+    let rail_y0 = fr.y + ((fr.h - total_rail_h) / 2).max(20);
+    let rail_r_x = 72.0;
+    let rail_r_y = 56.0;
+    if lx >= drop_pad as f64 - rail_r_x
+        && lx <= fr.x as f64 + 16.0
+        && ly >= rail_y0 as f64 - rail_r_y
+        && ly <= (rail_y0 + total_rail_h) as f64 + rail_r_y
+    {
+        return true;
+    }
+    if s.settings_tabs_mode == "left" && drop_pad >= 120 {
+        if let Some((lgi, _)) = st.srail_open {
+            let items = group_tabs(st, lgi);
+            if !items.is_empty() {
+                let row_h = 34;
+                let row_gap = 6;
+                let hdr_h = 32;
+                let pad_y = 10;
+                let full_list_h = items.len() as i32 * row_h + items.len().saturating_sub(1) as i32 * row_gap;
+                let max_panel_h = (fr.h - 48).min(254).max(150);
+                let panel_h = (hdr_h + pad_y * 2 + full_list_h).min(max_panel_h).max(tab_h);
+                let full_w = (drop_pad - 10).clamp(152, 188);
+                let menu_right = (drop_pad - 4).max(full_w + 2);
+                let px = (menu_right - full_w).max(2);
+                let tab_y0 = rail_y0 + home_h + home_sep;
+                let btn_cy = tab_y0 + lgi as i32 * (tab_h + tab_gap) + tab_h / 2;
+                let py = (btn_cy - panel_h / 2).clamp(fr.y + 16, (fr.bottom() - panel_h - 16).max(fr.y + 16));
+                let sub_r = 36.0;
+                if lx >= px as f64 - sub_r
+                    && lx <= (drop_pad + 16) as f64
+                    && ly >= py as f64 - sub_r
+                    && ly <= (py + panel_h) as f64 + sub_r
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// где рисовать содержимое (видимая часть) — общее для рисования и колеса
 fn body_rect_for(set: &crate::config::Settings, w: i32, h: i32, sw: i32, show_subtabs: bool, push_w: i32) -> R {
     if set.settings_modern {
@@ -1309,7 +1374,7 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
     ui.header(R::new(1, 1, fr.w - 2, 30), "gear", "настройки", &sub);
     // за заголовок окно двигается (крестик зарегистрирован позже — он сверху)
     ui.zone(R::new(1, 1, fr.w - 2, 30), Act::MDrag, Cur::Default);
-    ui.ghost(R::new(fr.right() - 28, 5, 24, 22), "close", Act::CloseModal);
+    // No close icon button on the Settings window frame (close via clicking far outside or Esc)
     // вкладки группами; список длиннее окна — листается колесом
     let sw = side_w(ui, st);
     let side = side_rect(h, sw);
@@ -1366,13 +1431,8 @@ fn draw_modern(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let s = &st.set;
     let tabs_mode = s.settings_tabs_mode.as_str();
 
-    // Outer gutters: clicking outside collapses an open rail submenu and never accidentally closes Settings
-    let gutter_act = if st.srail_open.is_some() {
-        Act::SCycle("srail_close")
-    } else {
-        Act::Block
-    };
-    ui.zone(R::new(0, 0, w, h), gutter_act, Cur::Default);
+    // Transparent outer gutters — clicking far outside closes Settings
+    ui.zone(R::new(0, 0, w, h), Act::CloseModal, Cur::Default);
 
     // Main Settings window frame (pixel-locked to horizontal center across inline / drop-left / drop-right)
     let (drop_pad, fr) = modern_frame_rect(s, w, h);
@@ -1385,6 +1445,12 @@ fn draw_modern(ui: &mut Ui, st: &State, w: i32, h: i32) {
         ui.cv.rounded_outline(fr, 6, 1, t.border);
         ui.zone(fr, Act::Block, Cur::Default);
     }
+    // Safe 24px outer halo around the Settings frame so edge misses don't close it
+    ui.zone(
+        R::new((fr.x - 24).max(0), (fr.y - 24).max(0), (fr.w + 48).min(w), (fr.h + 48).min(h)),
+        Act::Block,
+        Cur::Default,
+    );
 
     // ── Left-Center Aligned Floating Rail (Home Gate + Category Buttons 01..04, Strictly Clipped Outside fr) ─
     let is_home = st.stab == "home";
@@ -1406,8 +1472,13 @@ fn draw_modern(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let rail_right = (fr.x - rail_gap).max(drop_pad + 36);
     let rail_base_left = drop_pad + 6;
 
-    // Safety pad behind left rail & inter-button gaps so a slight miss never collapses or closes anything
-    ui.zone(R::new(drop_pad, (rail_y0 - 8).max(0), (fr.x - drop_pad + 2).max(0), total_rail_h + 16), Act::Block, Cur::Default);
+    // Safe click radius around left rail buttons (72px left, 56px above/below):
+    // slight misses stay inside Settings, while clicking far outside closes it.
+    let rail_safe_x = (drop_pad - 72).max(0);
+    let rail_safe_y = (rail_y0 - 56).max(0);
+    let rail_safe_w = (fr.x + 16 - rail_safe_x).max(0);
+    let rail_safe_h = ((rail_y0 + total_rail_h + 56).min(h) - rail_safe_y).max(0);
+    ui.zone(R::new(rail_safe_x, rail_safe_y, rail_safe_w, rail_safe_h), Act::Block, Cur::Default);
     ui.cv.push_clip(R::new(drop_pad, 0, (fr.x - drop_pad - 2).max(0), h));
     // Home gate button at top of left-center rail
     {
@@ -1557,9 +1628,7 @@ fn draw_modern(ui: &mut Ui, st: &State, w: i32, h: i32) {
         ui.cv.text_in(ui.f, PX, R::new(sep_x + 52 + tw, head.y, 175, head.h - 1), &sub, t.text_faint);
     }
 
-    // Right: clean tactile Close button (search lives inside the Space overlay)
-    let close_r = R::new(head.right() - 38, head.y + 10, 26, 26);
-    ui.button(close_r, "", "close", Tone::Plain, false, true, Act::CloseModal);
+    // No close icon button on the Settings window frame (close via clicking far outside or Esc)
 
     // ── Compute Drop-Right Push Width (Zero Overlap with Content Sheet) ─────
     let sheet = R::new(fr.x + 1, head.bottom(), fr.w - 2, fr.bottom() - head.bottom() - 1);
@@ -1894,9 +1963,12 @@ fn draw_modern(ui: &mut Ui, st: &State, w: i32, h: i32) {
                 // Accent anchor tab on the right edge facing the clicked left-center button
                 let tab_y = (btn_cy - 10).clamp(pr.y + 8, (pr.bottom() - 28).max(pr.y + 8));
                 ui.cv.rounded_fill(R::new(pr.right() - 4, tab_y, 3, 20), 1, t.red);
-                // Bridge the small seam between drop-left menu and the left rail buttons
-                let seam_w = ((drop_pad + 8) - pr.x).max(pr.w);
-                ui.zone(R::new(pr.x, pr.y, seam_w, pr.h), Act::Block, Cur::Default);
+                // Safe 36px halo around drop-left submenu + bridge to the left rail buttons
+                let sub_x = (pr.x - 36).max(0);
+                let sub_y = (pr.y - 36).max(0);
+                let sub_w = ((drop_pad + 16) - sub_x).max(pr.w + 36);
+                let sub_h = ((pr.bottom() + 36).min(h) - sub_y).max(pr.h);
+                ui.zone(R::new(sub_x, sub_y, sub_w, sub_h), Act::Block, Cur::Default);
 
                 if cur_w >= 48 {
                     let inner_x = pr.x + 10;
@@ -3534,6 +3606,7 @@ impl App {
             "login" => self.st.login_probe = crate::login::probe(),
             "look" if self.st.sets.is_none() => self.sets_load(),
             "home" => self.settings_home_load(false),
+            "keys" => self.st.plugmgr.reload(),
             "plugins" => {
                 self.st.plugmgr.reload();
                 self.st.plugmgr.selected = None;
