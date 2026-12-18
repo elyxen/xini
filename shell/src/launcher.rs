@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const SIZE: (i32, i32) = (648, 478);
-pub const QUICK_SIZE: (i32, i32) = (832, 508);
+pub const QUICK_SIZE: (i32, i32) = (1392, 508);
 pub const GRID_SIZE: (i32, i32) = (780, 560);
 pub const GRID_COLS: usize = 8;
 pub const GRID_ROWS: usize = 4;
@@ -559,7 +559,7 @@ impl LState {
             }
         }
         /* quick_tab_filter */
-        if self.quick && !self.clip && self.quick_tab != 0 {
+        if self.quick && !self.clip && self.quick_tab != 0 && !self.is_web_list() {
             let fidx = self.quick_tab.min(QUICK_PILL_COUNT - 1);
             out = out
                 .into_iter()
@@ -1001,6 +1001,87 @@ fn collect_yt_videos(v: &serde_json::Value, out: &mut Vec<YtHit>, music_hint: bo
     }
 }
 
+/// Strip solid near-black letterbox/pillarbox bars (e.g. YouTube `hqdefault.jpg` 4:3 padding)
+/// before aspect-preserving scaling so thumbnails never show ugly black bars or cropped titles.
+fn trim_letterbox_bars(d: &image::DynamicImage) -> image::DynamicImage {
+    let rgba = d.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w < 32 || h < 32 {
+        return d.clone();
+    }
+    let is_dark_row = |y: u32| -> bool {
+        let mut dark = 0u32;
+        let step = (w / 40).max(1);
+        let mut cnt = 0u32;
+        let mut x = 0u32;
+        while x < w {
+            let p = rgba.get_pixel(x, y).0;
+            if p[0] <= 20 && p[1] <= 20 && p[2] <= 20 {
+                dark += 1;
+            }
+            cnt += 1;
+            x += step;
+        }
+        cnt > 0 && dark * 100 >= cnt * 94
+    };
+    let is_dark_col = |x: u32, y0: u32, y1: u32| -> bool {
+        let mut dark = 0u32;
+        let span = y1.saturating_sub(y0);
+        let step = (span / 32).max(1);
+        let mut cnt = 0u32;
+        let mut y = y0;
+        while y < y1 {
+            let p = rgba.get_pixel(x, y).0;
+            if p[0] <= 20 && p[1] <= 20 && p[2] <= 20 {
+                dark += 1;
+            }
+            cnt += 1;
+            y += step;
+        }
+        cnt > 0 && dark * 100 >= cnt * 94
+    };
+
+    let max_v = (h as f32 * 0.28) as u32;
+    let mut top = 0u32;
+    while top < max_v && is_dark_row(top) {
+        top += 1;
+    }
+    let mut bot = h;
+    while bot > h - max_v && is_dark_row(bot - 1) {
+        bot -= 1;
+    }
+    if bot <= top + 24 {
+        top = 0;
+        bot = h;
+    }
+
+    let max_h = (w as f32 * 0.28) as u32;
+    let mut left = 0u32;
+    while left < max_h && is_dark_col(left, top, bot) {
+        left += 1;
+    }
+    let mut right = w;
+    while right > w - max_h && is_dark_col(right - 1, top, bot) {
+        right -= 1;
+    }
+    if right <= left + 24 {
+        left = 0;
+        right = w;
+    }
+
+    // Trim 2px safety margin on detected bars to kill JPEG ringing at bar borders
+    if top > 0 && top + 2 < bot { top += 2; }
+    if bot < h && bot > top + 2 { bot -= 2; }
+    if left > 0 && left + 2 < right { left += 2; }
+    if right < w && right > left + 2 { right -= 2; }
+
+    if top > 0 || bot < h || left > 0 || right < w {
+        d.crop_imm(left, top, right - left, bot - top)
+    } else {
+        d.clone()
+    }
+}
+
 /// Security-first YouTube search + RAM-only thumbnail loader.
 pub fn search_youtube(tx: Sender<Msg>, gen: Arc<AtomicU64>, q: String, music_only: bool) {
     let my = gen.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1084,8 +1165,8 @@ pub fn search_youtube(tx: Sender<Msg>, gen: Arc<AtomicU64>, q: String, music_onl
                 .then(|| crate::icons::decode(&data, crate::icons::MAX_DECODE))
                 .flatten()
                 .map(|d| {
-                    let (x, y, cw, ch) = crate::wall::cover_rect(d.width(), d.height(), PREV_TW as u32, PREV_TH as u32);
-                    crate::icons::from_rgba(&d.crop_imm(x, y, cw, ch).thumbnail_exact(PREV_TW as u32, PREV_TH as u32).to_rgba8())
+                    let clean = trim_letterbox_bars(&d);
+                    crate::icons::from_rgba(&clean.thumbnail(PREV_TW as u32, PREV_TH as u32).to_rgba8())
                 });
             drop(data);
             if tx.send(Msg::ClipThumb(format!("yt:{id}"), img)).is_err() {
@@ -1578,8 +1659,8 @@ pub fn fetch_rich_preview(
                     .then(|| crate::icons::decode(&data, crate::icons::MAX_DECODE))
                     .flatten()
                     .map(|d| {
-                        let (x, y, cw, ch) = crate::wall::cover_rect(d.width(), d.height(), PREV_TW as u32, PREV_TH as u32);
-                        crate::icons::from_rgba(&d.crop_imm(x, y, cw, ch).thumbnail_exact(PREV_TW as u32, PREV_TH as u32).to_rgba8())
+                        let clean = trim_letterbox_bars(&d);
+                        crate::icons::from_rgba(&clean.thumbnail(PREV_TW as u32, PREV_TH as u32).to_rgba8())
                     });
                 drop(data);
                 if gen.load(Ordering::Relaxed) == my {
@@ -2419,6 +2500,17 @@ impl App {
             self.dirty(&SKind::Modal);
             return;
         }
+        if !self.st.launcher.clip && self.st.launcher.is_yt_list() {
+            let pkey = crate::keys::preview_key(&self.st.set);
+            if crate::keys::matches_event(e, &self.mods, &pkey) {
+                if let Some(Item { kind: Kind::Yt(id), .. }) = self.st.launcher.items.get(self.st.launcher.cur).cloned() {
+                    let music = matches!(split_keyword(&self.st.launcher.field.text), Some(("ytm", _)));
+                    let _ = toggle_yt_audio_preview(&id, music);
+                    self.dirty(&SKind::Modal);
+                }
+                return;
+            }
+        }
         let grid = is_grid(&self.st) && !self.st.launcher.is_web_list();
         let cols = grid_cols(&self.st);
         let per = page_size(&self.st);
@@ -2446,14 +2538,6 @@ impl App {
                     crate::xini_sound::play_yt_in_sonora(&id, &name, &ch, music);
                     self.close_modal();
                 }
-            }
-            Keysym::space if self.mods.alt && !l.clip && l.is_yt_list() => {
-                if let Some(Item { kind: Kind::Yt(id), .. }) = l.items.get(l.cur).cloned() {
-                    let music = matches!(split_keyword(&l.field.text), Some(("ytm", _)));
-                    let _ = toggle_yt_audio_preview(&id, music);
-                    self.dirty(&SKind::Modal);
-                }
-                return;
             }
             /* quick_tab_keys */
             Keysym::Right if l.quick && l.field.text.is_empty() => {
@@ -6154,6 +6238,10 @@ struct QuickAnimState {
     sb_top: f32,
     sb_h: f32,
     sb_vis: usize,
+    prev_open: f32,
+    prev_vel: f32,
+    pills_vis: f32,
+    pills_vis_vel: f32,
     open_at: Option<Instant>,
     tab_at: Option<Instant>,
     last_at: Option<Instant>,
@@ -6178,6 +6266,10 @@ impl QuickAnimState {
             sb_top: 0.0,
             sb_h: 0.0,
             sb_vis: 6,
+            prev_open: 0.0,
+            prev_vel: 0.0,
+            pills_vis: 1.0,
+            pills_vis_vel: 0.0,
             open_at: None,
             tab_at: None,
             last_at: None,
@@ -6764,8 +6856,10 @@ fn draw_ql_fitted_icon(
         }
         let py = py_i as f32 + 0.5;
         let dy = py - cy_box;
-        let v = dy / icon_sz + 0.5;
-        if v < -0.05 || v > 1.05 {
+        let aspect = (iw.max(1) as f32) / (ih.max(1) as f32);
+        let (u_scale, v_scale) = if aspect > 1.0 { (1.0 / aspect, 1.0) } else { (1.0, aspect) };
+        let v = (dy / icon_sz) * v_scale + 0.5;
+        if dy.abs() > half + 1.0 {
             continue;
         }
         let row_off = (dst_y * buf_w) as usize;
@@ -6784,7 +6878,7 @@ fn draw_ql_fitted_icon(
             if mask <= 0.02 {
                 continue;
             }
-            let u = dx / icon_sz + 0.5;
+            let u = (dx / icon_sz) * u_scale + 0.5;
             let p = bilerp_premul(u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
             if (p >> 24) == 0 {
                 continue;
@@ -6846,6 +6940,344 @@ fn draw_ql_slant_pill(
                 ui.cv.fill(R::new(px_i, py_i, 1, 1), ql_from_lin(cr_l, cg_l, cb_l, eff_a));
             }
         }
+    }
+}
+
+/// Draw an image fitted into an upright rounded rectangle (`r`, corner radius `corner_r`)
+/// with smooth bilinear downscaling and Gaussian SDF edge masking.
+fn draw_ql_rounded_img(ui: &mut Ui, img: &Img, r: R, corner_r: f32) {
+    if img.w <= 0 || img.h <= 0 || r.w <= 2 || r.h <= 2 {
+        return;
+    }
+    let clip = ui.cv.clip_rect();
+    if clip.empty() {
+        return;
+    }
+    let op = ui.cv.opacity.clamp(0.0, 1.0);
+    if op <= 0.01 {
+        return;
+    }
+    let cx = r.x as f32 + r.w as f32 * 0.5;
+    let cy = r.y as f32 + r.h as f32 * 0.5;
+    let hw = r.w as f32 * 0.5;
+    let hh = r.h as f32 * 0.5;
+    let cr = corner_r.min(hw).min(hh);
+    let ox = ui.cv.ox;
+    let oy = ui.cv.oy;
+    let buf_w = ui.cv.w;
+    let buf_h = ui.cv.h;
+    let iw = img.w;
+    let ih = img.h;
+
+    let sample_px = |sx: i32, sy: i32| -> u32 {
+        let cx_i = sx.clamp(0, iw - 1);
+        let cy_i = sy.clamp(0, ih - 1);
+        img.px[(cy_i * iw + cx_i) as usize]
+    };
+    let bilerp_premul = |u: f32, v: f32| -> u32 {
+        let fx = (u * iw as f32 - 0.5).clamp(0.0, (iw - 1) as f32);
+        let fy = (v * ih as f32 - 0.5).clamp(0.0, (ih - 1) as f32);
+        let x0 = fx.floor() as i32;
+        let y0i = fy.floor() as i32;
+        let x1 = (x0 + 1).min(iw - 1);
+        let y1i = (y0i + 1).min(ih - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0i as f32;
+        let p00 = sample_px(x0, y0i);
+        let p10 = sample_px(x1, y0i);
+        let p01 = sample_px(x0, y1i);
+        let p11 = sample_px(x1, y1i);
+        let mix = |sh: u32| -> u32 {
+            let c00 = ((p00 >> sh) & 255) as f32;
+            let c10 = ((p10 >> sh) & 255) as f32;
+            let c01 = ((p01 >> sh) & 255) as f32;
+            let c11 = ((p11 >> sh) & 255) as f32;
+            let top = c00 + (c10 - c00) * tx;
+            let bot = c01 + (c11 - c01) * tx;
+            (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u32
+        };
+        mix(24) << 24 | mix(16) << 16 | mix(8) << 8 | mix(0)
+    };
+
+    let py_start = (r.y - 1).max(clip.y - oy);
+    let py_end = (r.bottom() + 1).min(clip.bottom() - oy);
+    let px_start = (r.x - 1).max(clip.x - ox);
+    let px_end = (r.right() + 1).min(clip.right() - ox);
+
+    for py_i in py_start..py_end {
+        let dst_y = py_i + oy;
+        if dst_y < 0 || dst_y >= buf_h {
+            continue;
+        }
+        let py = py_i as f32 + 0.5;
+        let dy = py - cy;
+        let v = ((py - r.y as f32) / r.h as f32).clamp(0.0, 1.0);
+        let row_off = (dst_y * buf_w) as usize;
+        for px_i in px_start..px_end {
+            let dst_x = px_i + ox;
+            if dst_x < 0 || dst_x >= buf_w {
+                continue;
+            }
+            let px = px_i as f32 + 0.5;
+            let dx = px - cx;
+            let qx = dx.abs() - (hw - cr);
+            let qy = dy.abs() - (hh - cr);
+            let sd_rr = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - cr;
+            let mask = ql_gauss_cdf(-sd_rr);
+            if mask <= 0.02 {
+                continue;
+            }
+            let u = ((px - r.x as f32) / r.w as f32).clamp(0.0, 1.0);
+            let p = bilerp_premul(u, v);
+            if (p >> 24) == 0 {
+                continue;
+            }
+            let eff_k = op * mask;
+            let src_px = if eff_k >= 0.995 { p } else { crate::gfx::scale_premul(p, eff_k) };
+            let idx = row_off + dst_x as usize;
+            ui.cv.buf[idx] = crate::gfx::over(ui.cv.buf[idx], src_px);
+        }
+    }
+}
+
+/// Right-hand small-medium slanted preview card beside the Quick Launcher bottom box
+/// for aspect-correct album artwork (`yt`/`ytm`/`ms`), webpage/Wikipedia previews (`wb`/`wk`),
+/// and clipboard images.
+#[allow(clippy::too_many_arguments)]
+fn draw_ql_preview_card(
+    ui: &mut Ui,
+    st: &State,
+    prev_x: f32,
+    prev_y: i32,
+    prev_w: f32,
+    prev_h: i32,
+    slope: f32,
+    active_kw: &str,
+    bg_card: crate::gfx::C,
+    bg_deep: crate::gfx::C,
+    bg_tag: crate::gfx::C,
+    frame_outer: crate::gfx::C,
+    glint_phase: f32,
+    glint_c: crate::gfx::C,
+    acc_hi: crate::gfx::C,
+    active_pill_bg: crate::gfx::C,
+    active_pill_fg: crate::gfx::C,
+    pure_white: crate::gfx::C,
+    muted_txt: crate::gfx::C,
+    border_dim: crate::gfx::C,
+    ql_blur: bool,
+    enter_t: f32,
+    prev_open: f32,
+) {
+    let l = &st.launcher;
+    let Some(it) = l.items.get(l.cur) else {
+        return;
+    };
+
+    if ql_blur && enter_t >= 0.20 && prev_open >= 0.25 {
+        push_ql_slant_blur(ui, prev_x, prev_y, prev_w, prev_h, slope);
+    }
+    draw_ql_sdf_card(
+        ui,
+        prev_x,
+        prev_y,
+        prev_w,
+        prev_h,
+        slope,
+        bg_card,
+        frame_outer,
+        glint_phase,
+        glint_c,
+    );
+
+    // Only capture pointer clicks once the card has emerged clear of the bottom box
+    if prev_open >= 0.75 {
+        let mid_x = (prev_x - (prev_h as f32 * 0.5) * slope).round() as i32;
+        ui.zone(R::new(mid_x, prev_y, prev_w.round() as i32, prev_h), Act::Block, Cur::Default);
+    }
+
+    // Helper: horizontal text bounds strictly inside the slanted card at vertical coordinate `y`
+    let line_rect = |y: i32, h: i32| -> R {
+        let lx = prev_x - (y - prev_y) as f32 * slope + 20.0;
+        R::new(lx.round() as i32, y, (prev_w - 40.0).max(80.0).round() as i32, h)
+    };
+    let bottom_limit = prev_y + prev_h - 14;
+
+    // Helper: compute centered upright aspect-preserving image frame inside the slanted card
+    let fit_art_rect = |img: &Img, y_top: i32, max_w: f32, max_h: f32| -> R {
+        let aspect = (img.w.max(1) as f32) / (img.h.max(1) as f32);
+        let (dw, dh) = if aspect >= 1.0 {
+            let w = max_w.min(max_h * aspect);
+            (w, w / aspect)
+        } else {
+            let h = max_h.min(max_w / aspect);
+            (h * aspect, h)
+        };
+        let iw = dw.round().max(48.0) as i32;
+        let ih = dh.round().max(48.0) as i32;
+        let lw_top = prev_x - (y_top - prev_y) as f32 * slope;
+        let rw_bot = prev_x + prev_w - (y_top + ih - prev_y) as f32 * slope;
+        let ix = ((lw_top + rw_bot - iw as f32) * 0.5).round() as i32;
+        R::new(ix, y_top, iw, ih)
+    };
+
+    match &it.kind {
+        Kind::Yt(id) => {
+            let img_y = prev_y + 18;
+            let tk = format!("yt:{id}");
+            let art_r = if let Some(Some(img)) = l.thumbs.get(&tk) {
+                let r = fit_art_rect(img, img_y, 218.0, 176.0);
+                ui.cv.rounded_fill(r, 10, bg_deep);
+                draw_ql_rounded_img(ui, img, r.inset(2), 8.0);
+                ui.cv.rounded_outline(r, 10, 1, acc_hi.alpha(0.72));
+                r
+            } else {
+                let iw = 212_i32;
+                let ih = 124_i32;
+                let lw_top = prev_x - (img_y - prev_y) as f32 * slope;
+                let rw_bot = prev_x + prev_w - (img_y + ih - prev_y) as f32 * slope;
+                let ix = ((lw_top + rw_bot - iw as f32) * 0.5).round() as i32;
+                let r = R::new(ix, img_y, iw, ih);
+                ui.cv.rounded_fill(r, 10, bg_deep);
+                draw_yt_icon(ui, r.x + r.w / 2 - 11, r.cy() - 8);
+                ui.cv.text_center(
+                    ui.f,
+                    PX,
+                    R::new(r.x + 8, r.cy() + 14, r.w - 16, 14),
+                    "Loading cover…",
+                    muted_txt,
+                );
+                ui.cv.rounded_outline(r, 10, 1, acc_hi.alpha(0.62));
+                r
+            };
+
+            let mut ty = art_r.bottom() + 14;
+            let lr0 = line_rect(ty, 16);
+            for line in ui.f.wrap(PX, &it.name, lr0.w, 3) {
+                if ty + 16 > bottom_limit - 56 {
+                    break;
+                }
+                ui.cv.text_in(ui.f, PX, line_rect(ty, 16), &line, pure_white);
+                ty += 17;
+            }
+            if !it.sub.is_empty() && ty + 15 <= bottom_limit - 38 {
+                ui.cv.text_in(ui.f, PX, line_rect(ty + 3, 15), &it.sub, acc_hi.alpha(0.90));
+            }
+
+            // Clickable audio preview pill button showing the live configured keybind
+            let playing = preview_audio_mtx().lock().unwrap().playing_id.as_deref() == Some(id.as_str());
+            let pkey = crate::keys::preview_key(&st.set);
+            let lbl = if playing {
+                if pkey.is_empty() { "■ Stop Preview".to_string() } else { format!("■ Stop ({pkey})") }
+            } else if pkey.is_empty() {
+                "▶ Audio Preview".to_string()
+            } else {
+                format!("▶ Preview ({pkey})")
+            };
+            let btn_h = 28_i32;
+            let btn_y = prev_y + prev_h - btn_h - 14;
+            let btn_r = line_rect(btn_y, btn_h);
+            let hov = prev_open >= 0.75 && ui.hover(btn_r);
+            let btn_rad = btn_h / 2;
+            if playing {
+                ui.cv.rounded_fill(btn_r, btn_rad, active_pill_bg);
+                ui.cv.rounded_outline(btn_r, btn_rad, 1, frame_outer.alpha(0.95));
+                ui.cv.text_center(ui.f, PX, btn_r, &lbl, active_pill_fg);
+            } else {
+                ui.cv.rounded_fill(btn_r, btn_rad, if hov { bg_tag } else { bg_deep });
+                ui.cv.rounded_outline(
+                    btn_r,
+                    btn_rad,
+                    1,
+                    if hov { acc_hi.alpha(0.95) } else { border_dim.alpha(0.85) },
+                );
+                ui.cv.text_center(ui.f, PX, btn_r, &lbl, pure_white);
+            }
+            if prev_open >= 0.75 {
+                ui.zone(btn_r, Act::LPrevPlay, Cur::Pointer);
+            }
+        }
+        Kind::Web(url) => {
+            let key = format!("{active_kw}|{}|{url}", it.name);
+            let det = l.previews.get(&key);
+            let pthumb_k = format!("prev:{key}");
+            let mut ty = prev_y + 18;
+
+            if let Some(Some(img)) = l.thumbs.get(&pthumb_k) {
+                let art_r = fit_art_rect(img, ty, 212.0, 156.0);
+                ui.cv.rounded_fill(art_r, 10, bg_deep);
+                draw_ql_rounded_img(ui, img, art_r.inset(2), 8.0);
+                ui.cv.rounded_outline(art_r, 10, 1, acc_hi.alpha(0.72));
+                ty = art_r.bottom() + 12;
+            } else {
+                let hr = line_rect(ty, 36);
+                let badge = R::new(hr.x, ty, 36, 36);
+                ui.cv.rounded_fill(badge, 8, bg_deep);
+                ui.cv.rounded_outline(badge, 8, 1, acc_hi.alpha(0.60));
+                match it.icon.as_str() {
+                    "ddg" => draw_ddg_icon(ui, badge.x + 8, badge.cy()),
+                    "wk" => draw_wiki_icon(ui, badge.x + 8, badge.cy()),
+                    _ => draw_yt_icon(ui, badge.x + 7, badge.cy()),
+                }
+                let h_txt = det.map(|d| d.title.as_str()).unwrap_or(&it.name);
+                let tw = (hr.w - 44).max(60);
+                let mut h_ty = ty + 2;
+                for line in ui.f.wrap(PX, h_txt, tw, 2) {
+                    ui.cv.text_in(ui.f, PX, R::new(badge.right() + 10, h_ty, tw, 16), &line, pure_white);
+                    h_ty += 17;
+                }
+                ty += 46;
+            }
+
+            if let Some(d) = det {
+                if pthumb_k_has_img(l, &pthumb_k) {
+                    let lr0 = line_rect(ty, 16);
+                    for line in ui.f.wrap(PX, &d.title, lr0.w, 2) {
+                        if ty + 16 > bottom_limit {
+                            break;
+                        }
+                        ui.cv.text_in(ui.f, PX, line_rect(ty, 16), &line, pure_white);
+                        ty += 17;
+                    }
+                }
+                if !d.subtitle.is_empty() && ty + 15 <= bottom_limit {
+                    ui.cv.text_in(ui.f, PX, line_rect(ty + 1, 15), &d.subtitle, acc_hi.alpha(0.92));
+                    ty += 20;
+                }
+                if !d.extract.is_empty() && ty + 15 <= bottom_limit {
+                    let avail = (bottom_limit - ty).max(0);
+                    let max_lines = (avail / 16).clamp(1, 9) as usize;
+                    let lr0 = line_rect(ty, 15);
+                    for line in ui.f.wrap(PX, &d.extract, lr0.w, max_lines) {
+                        if ty + 15 > bottom_limit {
+                            break;
+                        }
+                        ui.cv.text_in(ui.f, PX, line_rect(ty, 15), &line, pure_white.fade(0.84));
+                        ty += 16;
+                    }
+                } else if ty + 15 <= bottom_limit {
+                    ui.cv.text_in(ui.f, PX, line_rect(ty, 15), &it.sub, muted_txt);
+                }
+            } else if ty + 16 <= bottom_limit {
+                ui.cv.text_in(ui.f, PX, line_rect(ty, 16), &it.sub, muted_txt);
+                if ty + 38 <= bottom_limit {
+                    ui.cv.text_in(ui.f, PX, line_rect(ty + 22, 16), "Loading preview…", acc_hi.alpha(0.75));
+                }
+            }
+        }
+        Kind::Clip(_) | Kind::Pin(_) => {
+            if let Some(Some(img)) = thumb_key(l, &it.kind).and_then(|tk| l.thumbs.get(&tk)) {
+                let art_r = fit_art_rect(img, prev_y + 22, 212.0, 212.0);
+                ui.cv.rounded_fill(art_r, 10, bg_deep);
+                draw_ql_rounded_img(ui, img, art_r.inset(2), 8.0);
+                ui.cv.rounded_outline(art_r, 10, 1, acc_hi.alpha(0.72));
+                let ty = art_r.bottom() + 14;
+                if ty + 16 <= bottom_limit {
+                    ui.cv.text_in(ui.f, PX, line_rect(ty, 16), &it.name, pure_white);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -6936,21 +7368,74 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
     // Clicking transparent space closes Quick Launcher
     ui.zone(R::new(0, 0, w, h), Act::CloseModal, Cur::Default);
 
+    let active_kw = split_keyword(&l.field.text).map(|(k, _)| k).unwrap_or("wb");
+    let live_preview = !l.clip && (
+        l.is_web_list()
+        || l.items.get(l.cur).is_some_and(|it| matches!(it.kind, Kind::Yt(_) | Kind::Web(_)))
+        || l.items.get(l.cur).and_then(|it| thumb_key(l, &it.kind)).is_some_and(|tk| matches!(l.thumbs.get(&tk), Some(Some(_))))
+    );
+    let hide_pills = !l.clip && is_prefixed_query(&l.field.text);
+    let (prev_open, pills_vis) = QUICK_ANIM.with(|cell| {
+        let mut qs = cell.get();
+        let prev_tgt = if live_preview { 1.0_f32 } else { 0.0_f32 };
+        let pills_tgt = if hide_pills { 0.0_f32 } else { 1.0_f32 };
+        if !anim_on || !qs.init {
+            qs.prev_open = prev_tgt;
+            qs.prev_vel = 0.0;
+            qs.pills_vis = pills_tgt;
+            qs.pills_vis_vel = 0.0;
+        } else {
+            let dt = qs.last_at.map(|at| at.elapsed().as_secs_f32().clamp(0.001, 0.045)).unwrap_or(0.016);
+            // 1) Side preview card spring with gentle ~3% card-draw settle
+            let delta = prev_tgt - qs.prev_open;
+            if delta.abs() < 0.0015 && qs.prev_vel.abs() < 0.006 {
+                qs.prev_open = prev_tgt;
+                qs.prev_vel = 0.0;
+            } else {
+                let pk = 300.0 / (speed * speed);
+                let pd = 21.0 / speed;
+                let acc = pk * delta - pd * qs.prev_vel;
+                qs.prev_vel += acc * dt;
+                qs.prev_open = (qs.prev_open + qs.prev_vel * dt).clamp(0.0, 1.06);
+            }
+            // 2) Smooth critically-damped top-box pill hide/reveal spring (hides pills on keywords)
+            let p_delta = pills_tgt - qs.pills_vis;
+            if p_delta.abs() < 0.0015 && qs.pills_vis_vel.abs() < 0.006 {
+                qs.pills_vis = pills_tgt;
+                qs.pills_vis_vel = 0.0;
+            } else {
+                let hk = 320.0 / (speed * speed);
+                let hd = 35.0 / speed;
+                let hacc = hk * p_delta - hd * qs.pills_vis_vel;
+                qs.pills_vis_vel += hacc * dt;
+                qs.pills_vis = (qs.pills_vis + qs.pills_vis_vel * dt).clamp(0.0, 1.0);
+            }
+        }
+        cell.set(qs);
+        (qs.prev_open, qs.pills_vis)
+    });
+
     // ── Symmetrical Slant Geometry (Wider Below Box: top=640px, bottom=688px) ──
     let box_w = (w as f32 - 192.0).clamp(540.0, 640.0);
     let bot_w = (box_w + 48.0).min((w as f32 - 144.0).max(box_w));
-    let top_y_base = 16_i32;
-    let top_h = 112_i32;
-    let bot_y_base = top_y_base + top_h + 12;
+    let top_h_full = 112_i32;
+    let top_h_compact = 66_i32;
+    let top_h = (top_h_compact as f32 + (top_h_full - top_h_compact) as f32 * pills_vis).round() as i32;
+    let top_ref_y = 16_i32;
+    let bot_y_base = top_ref_y + top_h_full + 12;
+    let top_y_base = bot_y_base - 12 - top_h;
     let bot_h = (h - bot_y_base - 28).clamp(220, 340);
-    let total_h = (bot_y_base + bot_h - top_y_base) as f32;
+    let total_h = (bot_y_base + bot_h - top_ref_y) as f32;
 
-    let bot_tr_rel = bot_w * 0.5 - (bot_y_base - top_y_base) as f32 * SLANT;
+    let bot_tr_rel = bot_w * 0.5 - (bot_y_base - top_ref_y) as f32 * SLANT;
     let right_rel = (box_w * 0.5).max(bot_tr_rel);
     let left_rel = -(total_h * SLANT + bot_w * 0.5);
     let axis_top_x = w as f32 * 0.5 - (left_rel + right_rel) * 0.5;
-    let base_top_x = axis_top_x - box_w * 0.5;
-    let base_bot_x = axis_top_x - (bot_y_base - top_y_base) as f32 * SLANT - bot_w * 0.5;
+    let prev_w = 276.0_f32;
+    let prev_gap = 14.0_f32;
+    // Slide top box down the exact continuous 0.18 slant rail when pills collapse (bottom box stays rock-steady!)
+    let base_top_x = axis_top_x - (top_y_base - top_ref_y) as f32 * SLANT - box_w * 0.5;
+    let base_bot_x = axis_top_x - (bot_y_base - top_ref_y) as f32 * SLANT - bot_w * 0.5;
 
     // Smooth counter-gliding slanted entrance / exit animation
     let top_slide = (1.0 - enter_t) * 32.0;
@@ -6981,20 +7466,21 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
     );
 
     // Dual 3-dot rails INSIDE the left & right slanted walls of the above box
-    // Simple fixed circles (no rings/size anim) with monochrome highlight stepping 1 -> 2 -> 3 -> loop
-    let dot_ys = [top_y + 28, top_y + 56, top_y + 84];
+    // Smoothly adapts vertical spacing & dot size as the top box collapses/expands with pills_vis
+    let dot_mid = top_y as f32 + top_h as f32 * 0.5;
+    let dot_sp = 14.0 + 14.0 * pills_vis;
+    let dot_ys = [dot_mid - dot_sp, dot_mid, dot_mid + dot_sp];
     let active_dot = ((elapsed / 0.45).floor() as usize) % 3;
     let dot_idle = crate::gfx::C::hex(0x3e4250).alpha(0.88);
-    let dot_r = 4.2_f32;
-    for (di, &dy_pos) in dot_ys.iter().enumerate() {
-        let dy_f = (dy_pos - top_y) as f32;
+    let dot_r = 3.2_f32 + 1.0_f32 * pills_vis;
+    for (di, &cy_f) in dot_ys.iter().enumerate() {
+        let dy_f = cy_f - top_y as f32;
         let lx_wall = top_x - dy_f * SLANT;
         let rx_wall = lx_wall + box_w;
 
         let dot_col = if di == active_dot { active_dot_col } else { dot_idle };
         let l_cx = lx_wall + 22.0;
         let r_cx = rx_wall - 22.0;
-        let cy_f = dy_pos as f32;
 
         draw_ql_dot(ui, l_cx, cy_f, dot_r, dot_col);
         draw_ql_dot(ui, r_cx, cy_f, dot_r, dot_col);
@@ -7052,7 +7538,7 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
     ui.zone(R::new(s_mid_x, search_y, search_w.round() as i32, search_h), Act::Block, Cur::Text);
 
     // ── Scrollable 6-Pill Filter Bar (exact same 6 pills as the Drawer!) ────
-    let pill_y = search_y + search_h + 12;
+    let pill_y = search_y + search_h + 12 - ((1.0 - pills_vis) * 14.0).round() as i32;
     let pill_vp_w = (box_w - top_side_pad * 2.0).round() as i32;
     let pill_vp_x = (top_x - (pill_y + QUICK_PILL_H / 2 - top_y) as f32 * SLANT + top_side_pad).round() as i32;
     let pill_clip_r = R::new(pill_vp_x, pill_y, pill_vp_w, QUICK_PILL_H);
@@ -7074,7 +7560,7 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let (sel_y, pill_pos, pill_scroll) = QUICK_ANIM.with(|cell| {
         let mut qs = cell.get();
         let now = Instant::now();
-        qs.pill_clip_r = pill_clip_r;
+        qs.pill_clip_r = if pills_vis > 0.55 { pill_clip_r } else { R::new(0, 0, 0, 0) };
         qs.pill_max_scroll = max_pill_scroll;
         qs.list_r = cur_list_r;
         qs.sb_top = list_top as f32;
@@ -7169,106 +7655,145 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
         (qs.sel_y, qs.pill_pos, qs.pill_scroll)
     });
 
-    // Draw the clipped horizontal scrollable capsule pill strip
-    let content_x = if max_pill_scroll <= 0.0 {
-        pill_clip_r.x + (pill_clip_r.w - total_pill_w).max(0) / 2
-    } else {
-        pill_clip_r.x - pill_scroll.round() as i32
-    };
-    let pill_rad = QUICK_PILL_H / 2;
-
-    ui.cv.push_clip(pill_clip_r);
-
-    // 1) Inactive capsule pills (clean monochrome; subtle skwd-wall hover outline if enabled)
-    for (fi, &_label) in QUICK_PILL_LABELS.iter().enumerate() {
-        let px = content_x + fi as i32 * QUICK_PILL_STEP;
-        let p_right = px + QUICK_PILL_W;
-        if p_right < pill_clip_r.x - 4 || px > pill_clip_r.right() + 4 {
-            continue;
-        }
-        let vis_l = px.max(pill_clip_r.x);
-        let vis_r = p_right.min(pill_clip_r.right());
-        let vis_w = (vis_r - vis_l).max(0);
-        let edge_k = (vis_w as f32 / (QUICK_PILL_W as f32 * 0.45)).clamp(0.16, 1.0);
-
-        let is_act = fi == qtab;
-        let hit_r = R::new(vis_l, pill_clip_r.y, vis_w.max(1), QUICK_PILL_H);
-        let is_hov = !is_act && vis_w >= 16 && ui.hover(hit_r);
-        let pr = R::new(px, pill_clip_r.y, QUICK_PILL_W, QUICK_PILL_H);
-
-        ui.cv.opacity = (base_alpha * edge_k).clamp(0.0, 1.0);
-        if !is_act {
-            ui.cv.rounded_fill(pr, pill_rad, if is_hov { bg_tag } else { bg_tab });
-            ui.cv.rounded_outline(
-                pr,
-                pill_rad,
-                1,
-                if is_hov { acc_hi.alpha(0.90) } else { border_dim.alpha(0.85) },
-            );
-        }
-        if vis_w >= 14 {
-            ui.zone(hit_r, Act::LFilter(fi), Cur::Pointer);
-        }
-    }
-
-    // 2) Spring-gliding active capsule pill (pure white monochrome, or skwd-wall accent when enabled)
-    let act_px = content_x + (pill_pos * QUICK_PILL_STEP as f32).round() as i32;
-    let act_pr = R::new(act_px, pill_clip_r.y, QUICK_PILL_W, QUICK_PILL_H);
-    ui.cv.opacity = base_alpha;
-    ui.cv.rounded_fill(
-        R::new(act_pr.x + 2, act_pr.y + 2, act_pr.w, act_pr.h),
-        pill_rad,
-        ink_dark.alpha(0.55),
-    );
-    ui.cv.rounded_fill(act_pr, pill_rad, active_pill_bg);
-    ui.cv.rounded_outline(
-        act_pr,
-        pill_rad,
-        1,
-        if acc_col.is_some() { ink_dark.alpha(0.85) } else { mono_hi.alpha(0.95) },
-    );
-
-    // 3) Crisp labels on top of both inactive & gliding active capsules
-    for (fi, &label) in QUICK_PILL_LABELS.iter().enumerate() {
-        let px = content_x + fi as i32 * QUICK_PILL_STEP;
-        let p_right = px + QUICK_PILL_W;
-        if p_right < pill_clip_r.x - 4 || px > pill_clip_r.right() + 4 {
-            continue;
-        }
-        let vis_l = px.max(pill_clip_r.x);
-        let vis_r = p_right.min(pill_clip_r.right());
-        let vis_w = (vis_r - vis_l).max(0);
-        let edge_k = (vis_w as f32 / (QUICK_PILL_W as f32 * 0.45)).clamp(0.16, 1.0);
-        let is_act = (pill_pos - fi as f32).abs() < 0.48;
-        let hit_r = R::new(vis_l, pill_clip_r.y, vis_w.max(1), QUICK_PILL_H);
-        let is_hov = !is_act && vis_w >= 16 && ui.hover(hit_r);
-        let pr = R::new(px, pill_clip_r.y, QUICK_PILL_W, QUICK_PILL_H);
-
-        ui.cv.opacity = (base_alpha * edge_k).clamp(0.0, 1.0);
-        let txt_c = if is_act {
-            active_pill_fg
-        } else if is_hov {
-            pure_white
+    // Draw the clipped horizontal scrollable capsule pill strip (smoothly hides when using keywords)
+    let pill_alpha = (base_alpha * pills_vis.powf(1.45)).clamp(0.0, 1.0);
+    let pills_avail_h = (top_y + top_h - 6 - pill_clip_r.y).max(0);
+    let pill_draw_clip = R::new(pill_clip_r.x, pill_clip_r.y, pill_clip_r.w, QUICK_PILL_H.min(pills_avail_h));
+    if pills_vis > 0.04 && pill_draw_clip.h > 2 {
+        let content_x = if max_pill_scroll <= 0.0 {
+            pill_clip_r.x + (pill_clip_r.w - total_pill_w).max(0) / 2
         } else {
-            pure_white.fade(0.80)
+            pill_clip_r.x - pill_scroll.round() as i32
         };
-        ui.cv.text_center(ui.f, PX, pr, label, txt_c);
+        let pill_rad = QUICK_PILL_H / 2;
+
+        ui.cv.push_clip(pill_draw_clip);
+
+        // 1) Inactive capsule pills (clean monochrome; subtle skwd-wall hover outline if enabled)
+        for (fi, &_label) in QUICK_PILL_LABELS.iter().enumerate() {
+            let px = content_x + fi as i32 * QUICK_PILL_STEP;
+            let p_right = px + QUICK_PILL_W;
+            if p_right < pill_clip_r.x - 4 || px > pill_clip_r.right() + 4 {
+                continue;
+            }
+            let vis_l = px.max(pill_clip_r.x);
+            let vis_r = p_right.min(pill_clip_r.right());
+            let vis_w = (vis_r - vis_l).max(0);
+            let edge_k = (vis_w as f32 / (QUICK_PILL_W as f32 * 0.45)).clamp(0.16, 1.0);
+
+            let is_act = fi == qtab;
+            let hit_r = R::new(vis_l, pill_clip_r.y, vis_w.max(1), QUICK_PILL_H);
+            let is_hov = !is_act && pills_vis > 0.65 && vis_w >= 16 && ui.hover(hit_r);
+            let pr = R::new(px, pill_clip_r.y, QUICK_PILL_W, QUICK_PILL_H);
+
+            ui.cv.opacity = (pill_alpha * edge_k).clamp(0.0, 1.0);
+            if !is_act {
+                ui.cv.rounded_fill(pr, pill_rad, if is_hov { bg_tag } else { bg_tab });
+                ui.cv.rounded_outline(
+                    pr,
+                    pill_rad,
+                    1,
+                    if is_hov { acc_hi.alpha(0.90) } else { border_dim.alpha(0.85) },
+                );
+            }
+            if pills_vis > 0.65 && vis_w >= 14 {
+                ui.zone(hit_r, Act::LFilter(fi), Cur::Pointer);
+            }
+        }
+
+        // 2) Spring-gliding active capsule pill (pure white monochrome, or skwd-wall accent when enabled)
+        let act_px = content_x + (pill_pos * QUICK_PILL_STEP as f32).round() as i32;
+        let act_pr = R::new(act_px, pill_clip_r.y, QUICK_PILL_W, QUICK_PILL_H);
+        ui.cv.opacity = pill_alpha;
+        ui.cv.rounded_fill(
+            R::new(act_pr.x + 2, act_pr.y + 2, act_pr.w, act_pr.h),
+            pill_rad,
+            ink_dark.alpha(0.55),
+        );
+        ui.cv.rounded_fill(act_pr, pill_rad, active_pill_bg);
+        ui.cv.rounded_outline(
+            act_pr,
+            pill_rad,
+            1,
+            if acc_col.is_some() { ink_dark.alpha(0.85) } else { mono_hi.alpha(0.95) },
+        );
+
+        // 3) Crisp labels on top of both inactive & gliding active capsules
+        for (fi, &label) in QUICK_PILL_LABELS.iter().enumerate() {
+            let px = content_x + fi as i32 * QUICK_PILL_STEP;
+            let p_right = px + QUICK_PILL_W;
+            if p_right < pill_clip_r.x - 4 || px > pill_clip_r.right() + 4 {
+                continue;
+            }
+            let vis_l = px.max(pill_clip_r.x);
+            let vis_r = p_right.min(pill_clip_r.right());
+            let vis_w = (vis_r - vis_l).max(0);
+            let edge_k = (vis_w as f32 / (QUICK_PILL_W as f32 * 0.45)).clamp(0.16, 1.0);
+            let is_act = (pill_pos - fi as f32).abs() < 0.48;
+            let hit_r = R::new(vis_l, pill_clip_r.y, vis_w.max(1), QUICK_PILL_H);
+            let is_hov = !is_act && pills_vis > 0.65 && vis_w >= 16 && ui.hover(hit_r);
+            let pr = R::new(px, pill_clip_r.y, QUICK_PILL_W, QUICK_PILL_H);
+
+            ui.cv.opacity = (pill_alpha * edge_k).clamp(0.0, 1.0);
+            let txt_c = if is_act {
+                active_pill_fg
+            } else if is_hov {
+                pure_white
+            } else {
+                pure_white.fade(0.80)
+            };
+            ui.cv.text_center(ui.f, PX, pr, label, txt_c);
+        }
+
+        ui.cv.pop_clip();
+
+        // Subtle horizontal scroll track directly under the pill strip
+        let tr_y = pill_clip_r.bottom() + 6;
+        if max_pill_scroll > 1.0 && tr_y + 3 <= top_y + top_h - 4 {
+            ui.cv.opacity = pill_alpha * 0.88;
+            let tr_w = (pill_clip_r.w - 40).max(60);
+            let tr_x = pill_clip_r.x + (pill_clip_r.w - tr_w) / 2;
+            ui.cv.rounded_fill(R::new(tr_x, tr_y, tr_w, 3), 2, border_dim.alpha(0.50));
+            let thumb_w = ((tr_w as f32 * (pill_clip_r.w as f32 / total_pill_w as f32)).round() as i32)
+                .clamp(36, tr_w);
+            let frac = (pill_scroll / max_pill_scroll).clamp(0.0, 1.0);
+            let thumb_x = tr_x + ((tr_w - thumb_w) as f32 * frac).round() as i32;
+            ui.cv.rounded_fill(R::new(thumb_x, tr_y, thumb_w, 3), 2, acc_hi.alpha(0.95));
+        }
     }
 
-    ui.cv.pop_clip();
-
-    // Subtle horizontal scroll track directly under the pill strip
-    if max_pill_scroll > 1.0 {
-        ui.cv.opacity = base_alpha * 0.88;
-        let tr_w = (pill_clip_r.w - 40).max(60);
-        let tr_x = pill_clip_r.x + (pill_clip_r.w - tr_w) / 2;
-        let tr_y = pill_clip_r.bottom() + 6;
-        ui.cv.rounded_fill(R::new(tr_x, tr_y, tr_w, 3), 2, border_dim.alpha(0.50));
-        let thumb_w = ((tr_w as f32 * (pill_clip_r.w as f32 / total_pill_w as f32)).round() as i32)
-            .clamp(36, tr_w);
-        let frac = (pill_scroll / max_pill_scroll).clamp(0.0, 1.0);
-        let thumb_x = tr_x + ((tr_w - thumb_w) as f32 * frac).round() as i32;
-        ui.cv.rounded_fill(R::new(thumb_x, tr_y, thumb_w, 3), 2, acc_hi.alpha(0.95));
+    // ── 1b. Right-Side Slanted Card (slides smoothly from behind bottom box; main launcher stays centered) ──
+    if prev_open > 0.03 && !l.items.is_empty() {
+        let p_alpha = prev_open.clamp(0.0, 1.0).powf(0.70);
+        let slide_from_behind = (1.0 - prev_open) * 124.0;
+        let lift_y = ((1.0 - prev_open.clamp(0.0, 1.0)) * 10.0).round() as i32;
+        let prev_x = bot_x + bot_w + prev_gap - slide_from_behind;
+        ui.cv.opacity = (base_alpha * p_alpha).clamp(0.0, 1.0);
+        draw_ql_preview_card(
+            ui,
+            st,
+            prev_x,
+            bot_y + lift_y,
+            prev_w,
+            bot_h,
+            SLANT,
+            active_kw,
+            bg_card,
+            bg_deep,
+            bg_tag,
+            frame_outer,
+            (elapsed * 0.22 + 0.25).rem_euclid(1.0),
+            glint_c,
+            acc_hi,
+            active_pill_bg,
+            active_pill_fg,
+            pure_white,
+            muted_txt,
+            border_dim,
+            ql_blur,
+            enter_t,
+            prev_open,
+        );
     }
 
     // ── 2. Below Slanted Box (Equal Width — Dedicated to 4 Separated Rows) ──
@@ -7379,14 +7904,46 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
                     draw_ql_fitted_icon(ui, &img, ico_tx, ry, ico_box_w, ROW_H, SLANT, b_in);
                 }
             }
+            Kind::Yt(id) => {
+                let tk = format!("yt:{id}");
+                if let Some(Some(img)) = l.thumbs.get(&tk) {
+                    let b_in = if is_cur { 1.85 } else { 1.50 };
+                    draw_ql_fitted_icon(ui, img, ico_tx, ry, ico_box_w, ROW_H, SLANT, b_in);
+                } else {
+                    draw_yt_icon(ui, ico_cx - 11, cy);
+                }
+            }
+            Kind::Web(url) => {
+                let pk = format!("prev:{active_kw}|{}|{url}", it.name);
+                if let Some(Some(img)) = l.thumbs.get(&pk) {
+                    let b_in = if is_cur { 1.85 } else { 1.50 };
+                    draw_ql_fitted_icon(ui, img, ico_tx, ry, ico_box_w, ROW_H, SLANT, b_in);
+                } else {
+                    match it.icon.as_str() {
+                        "ddg" => draw_ddg_icon(ui, ico_cx - 10, cy),
+                        "wk" => draw_wiki_icon(ui, ico_cx - 10, cy),
+                        _ => draw_yt_icon(ui, ico_cx - 11, cy),
+                    }
+                }
+            }
             Kind::Pin(_) => {
-                ui.cv.icon("pin", ico_cx - 10, cy - 10, 3, sym_col);
+                if let Some(Some(img)) = thumb_key(l, &it.kind).and_then(|tk| l.thumbs.get(&tk)) {
+                    let b_in = if is_cur { 1.85 } else { 1.50 };
+                    draw_ql_fitted_icon(ui, img, ico_tx, ry, ico_box_w, ROW_H, SLANT, b_in);
+                } else {
+                    ui.cv.icon("pin", ico_cx - 10, cy - 10, 3, sym_col);
+                }
+            }
+            Kind::Clip(_) => {
+                if let Some(Some(img)) = thumb_key(l, &it.kind).and_then(|tk| l.thumbs.get(&tk)) {
+                    let b_in = if is_cur { 1.85 } else { 1.50 };
+                    draw_ql_fitted_icon(ui, img, ico_tx, ry, ico_box_w, ROW_H, SLANT, b_in);
+                } else {
+                    ui.cv.icon("search", ico_cx - 10, cy - 10, 3, sym_col);
+                }
             }
             Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Folder(_) => {
                 ui.cv.icon(&it.icon, ico_cx - 10, cy - 10, 3, sym_col);
-            }
-            Kind::Web(_) | Kind::Yt(_) | Kind::Clip(_) => {
-                ui.cv.icon("search", ico_cx - 10, cy - 10, 3, sym_col);
             }
         }
 
@@ -7436,7 +7993,8 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
             if is_cur { ink_dark } else { pure_white },
         );
 
-        ui.zone(hit_r, Act::LRun(vi), Cur::Pointer);
+        let row_act = if matches!(it.kind, Kind::Yt(_) | Kind::Web(_)) { Act::LSelect(vi) } else { Act::LRun(vi) };
+        ui.zone(hit_r, row_act, Cur::Pointer);
     }
 
     // ── 3. Slanted Pill Scrollbar (tracks selected app `l.cur` + click & drag) ──

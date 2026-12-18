@@ -46,6 +46,7 @@ pub const CATS: &[(&str, &str, &str)] = &[
     ("plugins", "плагины", "plugins"),
     ("custom", "свои", "custom"),
     ("layout", "раскладка", "layout"),
+    ("keywords", "ключи", "keywords"),
 ];
 
 /// сочетания переключения раскладки (опции xkb); Super+Space занят меню программ
@@ -137,6 +138,7 @@ pub const BINDS: &[Bind] = &[
     b("terminal", "shell", "Mod+T", "", r#"spawn "kitty";"#, "терминал", "Terminal", true),
     b("launcher", "shell", "Mod+Space", NR, r#"spawn "yami-shell" "msg" "launcher";"#, "меню программ", "App launcher", true),
     b("quick-launcher", "shell", "Alt+Space", NR, r#"spawn "yami-shell" "msg" "quick-launcher";"#, "быстрый запуск", "Quick Launcher", true),
+    b("launcher-preview", "shell", "Shift+Space", "", "", "предпросмотр песни (лаунчер)", "Song audio preview (launcher)", false),
     b("launcher-2", "shell", "Mod+D", NR, r#"spawn "yami-shell" "msg" "launcher";"#, "меню программ (второе)", "App launcher (second)", false),
     // без yami-files — файловый менеджер по умолчанию (kdl подменяет действие)
     b("files", "shell", "Mod+E", "", r#"spawn "yami-files";"#, "файлы", "Files", true),
@@ -274,6 +276,23 @@ pub fn key_of(set: &crate::config::Settings, b: &Bind) -> String {
     set.binds.get(b.id).cloned().unwrap_or_else(|| b.key.to_string())
 }
 
+/// Current user-configured keybind for in-launcher song audio preview (default `Shift+Space`).
+pub fn preview_key(set: &crate::config::Settings) -> String {
+    BINDS
+        .iter()
+        .find(|b| b.id == "launcher-preview")
+        .map(|b| key_of(set, b))
+        .unwrap_or_else(|| "Shift+Space".to_string())
+}
+
+/// True if a live key event + modifiers matches a configured keybind string (e.g. `Shift+Space`, `Ctrl+P`).
+pub fn matches_event(e: &KeyEvent, mods: &Modifiers, bind: &str) -> bool {
+    if bind.is_empty() {
+        return false;
+    }
+    key_name(e).is_some_and(|kn| same_key(&combo(mods, &kn), bind))
+}
+
 /// сочетание годится в KDL как есть: только буквы, цифры, «+» и «_» (Mod+Shift+Return,
 /// XF86AudioRaiseVolume). Из файла настроек или чужого импорта может прийти что угодно — с
 /// кавычками и скобками строка дописала бы в binds свои команды
@@ -310,6 +329,9 @@ pub fn kdl(set: &crate::config::Settings) -> String {
     let mut used: Vec<String> = vec![];
     for b in BINDS {
         if b.id == "quick-launcher" && !set.quick_launcher {
+            continue;
+        }
+        if b.act.is_empty() {
             continue;
         }
         let key = key_of(set, b);
@@ -497,6 +519,8 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
         "нажми сочетание… Esc — отмена, Backspace — снять"
     } else if !k.note.is_empty() {
         k.note.as_str()
+    } else if cat == "keywords" {
+        "Type prefixes in Launcher/Quick Launcher · click song preview key to rebind"
     } else {
         "щелчок по сочетанию — записать новое, стрелка справа — как было"
     };
@@ -514,6 +538,8 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
         ry = custom_rows(ui, st, list, ry);
     } else if cat == "layout" {
         ry = layout_rows(ui, st, list, ry);
+    } else if cat == "keywords" {
+        ry = keyword_rows(ui, st, list, ry);
     } else {
         for bind in BINDS.iter().filter(|x| x.cat == cat) {
             let r = R::new(list.x, ry, list.w, ROW_H - 4);
@@ -564,6 +590,49 @@ fn row(ui: &mut Ui, st: &State, r: R, name: &str, key: &str, id: &str, changed: 
     if changed {
         ui.ghost(R::new(r.right() - 28, r.y + 1, 24, r.h - 2), "reboot", Act::KeyReset(id.to_string()));
     }
+}
+
+/// Quick reference list of all Launcher & Quick Launcher keywords, prefixes, and media shortcuts.
+pub const KEYWORDS_CHEAT: &[(&str, &str)] = &[
+    ("wb <query>", "DuckDuckGo web search + live webpage preview"),
+    ("wk <query>", "Wikipedia search + article summary & photo (alias: wiki)"),
+    ("yt <query>", "YouTube video search + live thumbnails & preview"),
+    ("ytm <query>", "YouTube Music tracks & album covers (alias: ms)"),
+    ("= <expr>", "Instant calculator (Enter copies result)"),
+    ("> <cmd>", "Run shell command inside your terminal"),
+    ("/ <name>", "Search local files & folders"),
+    ("? <tab>", "Jump straight to any Settings tab"),
+    ("Ctrl+Space", "Send selected YouTube track straight to Sonora"),
+    ("Left / Right", "Switch Quick Launcher category pills (or Ctrl+1..6)"),
+];
+
+fn keyword_rows(ui: &mut Ui, st: &State, list: R, mut ry: i32) -> i32 {
+    let t = ui.t;
+    // Editable song audio preview keybind right at the top of Keywords too (also in Keys -> shell)
+    let pr = R::new(list.x, ry, list.w, ROW_H - 4);
+    ry += ROW_H;
+    if pr.y >= list.y && pr.bottom() <= list.bottom() {
+        let pkey = preview_key(&st.set);
+        let changed = !same_key(&pkey, "Shift+Space");
+        row(ui, st, pr, "Song audio preview (click key to rebind)", &pkey, "launcher-preview", changed);
+    }
+    for &(kw, desc) in KEYWORDS_CHEAT {
+        let r = R::new(list.x, ry, list.w, ROW_H - 4);
+        ry += ROW_H;
+        if r.y < list.y || r.bottom() > list.bottom() {
+            continue;
+        }
+        if ui.hover(r) {
+            ui.cv.fill(r, t.surface.alpha(0.5));
+        }
+        let chip_w = 138;
+        let chip = R::new(r.x + 4, r.y + 2, chip_w, r.h - 4);
+        ui.cv.pxbox(chip, &BoxStyle::new(t.surface, t.red.alpha(0.75)).bevel(true));
+        ui.cv.text_center(ui.f, PX, chip, kw, t.text_hi);
+        let dx = chip.right() + 12;
+        ui.cv.text_in(ui.f, PX, R::new(dx, r.y, (r.right() - dx - 6).max(60), r.h), desc, t.text_dim);
+    }
+    ry
 }
 
 fn plugin_rows(ui: &mut Ui, st: &State, list: R, mut ry: i32) -> i32 {
@@ -669,6 +738,8 @@ impl App {
             crate::plugmgr::bind_rows(&self.st.plugmgr.list, &self.st.set).len()
         } else if cat == "custom" {
             self.st.set.custom_binds.len() + 3
+        } else if cat == "keywords" {
+            KEYWORDS_CHEAT.len() + 1
         } else {
             BINDS.iter().filter(|b| b.cat == cat).count()
         };
