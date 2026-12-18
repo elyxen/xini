@@ -12,7 +12,7 @@ use crate::widgets;
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
 
 /// виды всплывашек: `popup KIND`, `yami open KIND`, shot
-pub const KINDS: &[&str] = &["cal", "sound", "media", "net", "bt", "sys", "profile", "tray", "weather", "privacy", "control"];
+pub const KINDS: &[&str] = &["cal", "sound", "media", "net", "bt", "sys", "profile", "tray", "weather", "privacy", "control", "gpuproc"];
 
 impl State {
     /// открыта всплывашка этого вида
@@ -61,6 +61,7 @@ pub fn size(kind: &str, st: &State) -> (i32, i32) {
             (420, 44 + 24 + st.net.active.len().max(1) as i32 * 22 + 130 + wifi + 50)
         }
         "privacy" => (380, crate::privacy::popup_h(st)),
+        "gpuproc" => (380, crate::gpuproc::popup_h(st)),
         "control" => crate::control::size(st),
         "bt" => (380, 44 + 40 + if st.bt.msg.is_empty() { 0 } else { 24 } + if st.bt.powered { st.bt.devices.len().clamp(1, 8) as i32 * 34 } else { 30 } + 50),
         "sys" => (440, 44 + 4 * 74 + 40 + 50),
@@ -86,13 +87,58 @@ pub fn draw_closing(ui: &mut Ui, st: &State, w: i32, h: i32) {
     ui.zones.clear();
 }
 
+thread_local! {
+    static NET_ANIM_H: std::cell::Cell<(f32, f32, std::time::Instant, bool)> =
+        std::cell::Cell::new((0.0, 0.0, std::time::Instant::now(), false));
+}
+
+pub fn reset_net_anim(h: i32) {
+    NET_ANIM_H.with(|c| c.set((h as f32, 0.0, std::time::Instant::now(), true)));
+}
+
 fn draw_inner(ui: &mut Ui, st: &State, kind: &'static str, w: i32, h: i32) {
-    let fr = R::new(0, 0, w - 6, h - 6);
+    let (fy, anim_h) = if kind == "net" && st.set.animations && !st.set.lite {
+        let cur = NET_ANIM_H.with(|c| {
+            let (mut ch, mut vel, last, init) = c.get();
+            let now = std::time::Instant::now();
+            let tgt = h as f32;
+            if !init || ch <= 0.0 {
+                ch = tgt;
+                vel = 0.0;
+            } else {
+                let dt = last.elapsed().as_secs_f32().clamp(0.001, 0.045);
+                let delta = tgt - ch;
+                if delta.abs() < 0.6 && vel.abs() < 2.0 {
+                    ch = tgt;
+                    vel = 0.0;
+                } else {
+                    let sp = st.set.anim_speed.clamp(0.25, 2.5);
+                    let k = 280.0 / (sp * sp);
+                    let d = 32.0 / sp;
+                    vel += (k * delta - d * vel) * dt;
+                    ch = (ch + vel * dt).clamp(120.0, tgt.max(ch));
+                    ui.anim = true;
+                }
+            }
+            c.set((ch, vel, now, true));
+            ch.round() as i32
+        });
+        let ah = cur.clamp(120, h);
+        let y0 = if st.set.bar_pos == "bottom" { (h - ah).max(0) } else { 0 };
+        (y0, ah)
+    } else {
+        (0, h)
+    };
+    let fr = R::new(0, fy, w - 6, (anim_h - 6).max(40));
     ui.frame(fr, true);
     // «язычок» к модулю бара
     let t = ui.t;
-    ui.cv.fill(R::new(2, 0, fr.w - 4, 2), t.red);
-    let body = R::new(16, 12, fr.w - 32, fr.h - 24);
+    ui.cv.fill(R::new(2, fy, fr.w - 4, 2), t.red);
+    let clip_r = R::new(16, fy + 12, fr.w - 32, (fr.h - 24).max(0));
+    let body = R::new(16, fy + 12, fr.w - 32, (h - 30).max(0));
+    if kind == "net" && anim_h < h {
+        ui.cv.push_clip(clip_r);
+    }
     match kind {
         "cal" => cal(ui, st, body),
         "sound" => crate::xini_sound::draw(ui, st, body),
@@ -100,12 +146,16 @@ fn draw_inner(ui: &mut Ui, st: &State, kind: &'static str, w: i32, h: i32) {
         "net" => net(ui, st, body),
         "bt" => bt(ui, st, body),
         "privacy" => crate::privacy::popup(ui, st, body),
+        "gpuproc" => crate::gpuproc::popup(ui, st, body),
         "control" => crate::control::draw(ui, st, body),
         "sys" => sys(ui, st, body),
         "profile" => profile(ui, st, body),
         "tray" => tray(ui, st, body),
         "weather" => weather(ui, st, body),
         _ => {}
+    }
+    if kind == "net" && anim_h < h {
+        ui.cv.pop_clip();
     }
 }
 

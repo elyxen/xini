@@ -173,6 +173,7 @@ impl App {
             Act::LPage(p) => {
                 if self.st.launcher.quick {
                     crate::launcher::quick_scrollbar_jump(&mut self.st, p);
+                    self.st.launcher.sync_preview(self.tx.clone());
                     self.dirty(&SKind::Modal);
                 } else {
                     let n = self.st.launcher.items.len();

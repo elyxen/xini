@@ -5647,16 +5647,8 @@ fn draw_mixer_panel(ui: &mut Ui, st: &State, r: R, f_sm: crate::font::Face, p: P
                 if s.muted { p.danger } else { p.accent },
             );
 
-            let plus_r = R::new(pct_r.x - 28, rr.y + 4, 24, 22);
-            let pfg = flat_btn_frame(ui, plus_r, false, false, Act::XiniStreamStep(s.idx, 10), p);
-            ui.cv.text_center(ui.f, PX, plus_r, "+", pfg);
-
-            let minus_x = mr.right() + 190;
-            let minus_r = R::new(minus_x, rr.y + 4, 24, 22);
-            let mfg = flat_btn_frame(ui, minus_r, false, false, Act::XiniStreamStep(s.idx, -10), p);
-            ui.cv.text_center(ui.f, PX, minus_r, "-", mfg);
-
-            let bar_r = R::new(minus_r.right() + 8, rr.y + 6, (plus_r.x - 8 - (minus_r.right() + 8)).max(40), 18);
+            let bar_x = mr.right() + 190;
+            let bar_r = R::new(bar_x, rr.y + 6, (pct_r.x - 10 - bar_x).max(40), 18);
             draw_orb_slider(
                 ui,
                 bar_r,

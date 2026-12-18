@@ -516,6 +516,7 @@ fn module(ui: &mut Ui, st: &State, out: &str, m: &str, x: i32, measure: bool) ->
             w
         }
         "privacy" => crate::privacy::bar(ui, st, x, H, measure),
+        "gpuproc" => crate::gpuproc::bar(ui, st, x, H, measure),
         "bt" => {
             if !st.bt.present {
                 return 0;
@@ -1153,6 +1154,7 @@ fn vmodule(ui: &mut Ui, st: &State, out: &str, m: &str, y: i32, measure: bool) -
             30
         }
         "privacy" => crate::privacy::vbar(ui, st, x0, W, y, measure),
+        "gpuproc" => crate::gpuproc::vbar(ui, st, x0, W, y, measure),
         "bt" => {
             if !st.bt.present {
                 return 0;

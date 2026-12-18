@@ -127,6 +127,19 @@ impl App {
                 } else {
                     st.modal == Some(Modal::Launcher) && crate::launcher::is_drawer(st)
                 };
+            let is_float_modal = s.kind == SKind::Modal
+                && !is_quick_modal
+                && !is_drawer_modal
+                && s.w > crate::launcher::SIZE.0 + 180
+                && s.h > crate::launcher::SIZE.1 + 100
+                && st.set.launcher_layout == "float"
+                && !st.launcher.clip
+                && if s.closing {
+                    st.closing_modal == Some(Modal::Launcher)
+                } else {
+                    st.modal == Some(Modal::Launcher)
+                };
+            let rise = if is_float_modal { 0 } else { rise };
 
             let (k, raw_t, finished) = if smooth {
                 match s.kind {
@@ -203,6 +216,22 @@ impl App {
                 };
                 ui.cv.opacity = 1.0;
                 ui.cv.oy = 0;
+            } else if is_float_modal {
+                crate::launcher::set_drawer_anim(1.0, false);
+                panel_alpha = if !st.set.animations || st.set.lite {
+                    1.0
+                } else if s.closing {
+                    (1.0 - raw_t * raw_t).clamp(0.0, 1.0)
+                } else {
+                    let a = (raw_t * 1.45).min(1.0);
+                    0.25 + 0.75 * (1.0 - (1.0 - a).powi(3))
+                };
+                ui.cv.opacity = panel_alpha;
+                ui.cv.oy = if moves && st.set.animations && !st.set.lite {
+                    ((1.0 - k) * 18.0).round().max(0.0) as i32
+                } else {
+                    0
+                };
             } else if smooth && s.kind == SKind::Popup {
                 // Bar-edge curtain unfurl/retract at full glass tint (opacity = 1.0):
                 // in Jelly mode, bounces cleanly into the 18px overshoot headroom without clipping or bar overlap!

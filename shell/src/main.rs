@@ -22,6 +22,7 @@ mod bttab;
 mod sleep;
 mod camera;
 mod privacy;
+mod gpuproc;
 mod catalog;
 mod bundle;
 mod calc;

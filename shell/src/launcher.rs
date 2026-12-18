@@ -118,6 +118,7 @@ pub struct AppFolder {
 #[derive(Clone, Debug)]
 pub struct LDrag {
     pub from_folder: bool,
+    pub is_folder: bool,
     pub index: usize,
     pub icon: String,
     pub name: String,
@@ -201,6 +202,7 @@ pub struct LState {
     /// папки приложений (только в режиме Floating)
     pub use_folders: bool,
     pub folders: Vec<AppFolder>,
+    pub float_order: Vec<String>,
     pub open_folder: Option<String>,
     pub folder_cur: usize,
     pub folder_name: Field,
@@ -274,6 +276,146 @@ fn save_folders(folders: &[AppFolder]) {
     );
 }
 
+fn order_path() -> std::path::PathBuf {
+    config::config_dir().join("yami/launcher-order.json")
+}
+
+fn load_float_order() -> Vec<String> {
+    std::fs::read_to_string(order_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_float_order(order: &[String]) {
+    let _ = config::write_atomic(
+        &order_path(),
+        &(serde_json::to_string_pretty(order).unwrap_or_default() + "\n"),
+    );
+}
+
+fn float_item_key(it: &Item, apps: &[DApp], folders: &[AppFolder]) -> Option<String> {
+    match it.kind {
+        Kind::Folder(fi) => folders.get(fi).map(|f| format!("f:{}", f.id)),
+        Kind::App(ai) => apps.get(ai).map(|a| format!("a:{}", a.id)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FloatDropTarget {
+    /// Insert before `insert_at` (0..=items.len()) with vertical visual indicator bar (surface coords)
+    Insert { insert_at: usize, bar_x: i32, bar_y: i32, bar_h: i32 },
+    /// Drop an App onto the center of another App or Folder at `slot`
+    Group(usize),
+}
+
+thread_local! {
+    static FOLDER_TILE_RECTS: std::cell::RefCell<Vec<(usize, R)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn resolve_slot_insert(rects: &[(usize, R)], src_idx: usize, dx: f64, dy: f64) -> Option<(usize, i32, i32, i32)> {
+    if rects.is_empty() {
+        return None;
+    }
+    // 1) Directly inside a tile
+    for &(slot, r) in rects {
+        if r.contains(dx, dy) {
+            if slot == src_idx {
+                return None;
+            }
+            let u = ((dx - r.x as f64) / r.w.max(1) as f64).clamp(0.0, 1.0);
+            let (ins, bx) = if u < 0.5 {
+                (slot, r.x - 6)
+            } else {
+                (slot + 1, r.right() + 2)
+            };
+            if ins == src_idx || ins == src_idx + 1 {
+                return None;
+            }
+            return Some((ins, bx, r.y + 8, (r.h - 16).max(24)));
+        }
+    }
+    // 2) Gap between tiles or empty area on the current page/folder: snap to nearest row, then nearest tile
+    let min_top = rects.iter().map(|(_, r)| r.y).min().unwrap_or(0) as f64;
+    let max_bot = rects.iter().map(|(_, r)| r.bottom()).max().unwrap_or(0) as f64;
+    let avg_h = rects[0].1.h.max(40) as f64;
+    if dy < min_top - avg_h * 0.65 || dy > max_bot + avg_h * 0.65 {
+        return None;
+    }
+    let min_dy = rects
+        .iter()
+        .map(|(_, r)| (dy - (r.y as f64 + r.h as f64 * 0.5)).abs())
+        .fold(f64::INFINITY, f64::min);
+    let best = rects
+        .iter()
+        .filter(|(_, r)| (dy - (r.y as f64 + r.h as f64 * 0.5)).abs() <= min_dy + avg_h * 0.5)
+        .min_by(|(_, a), (_, b)| {
+            let da = (dx - (a.x as f64 + a.w as f64 * 0.5)).abs();
+            let db = (dx - (b.x as f64 + b.w as f64 * 0.5)).abs();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .copied()?;
+    let (slot, r) = best;
+    let cx = r.x as f64 + r.w as f64 * 0.5;
+    let (ins, bx) = if dx < cx {
+        (slot, r.x - 6)
+    } else {
+        (slot + 1, r.right() + 2)
+    };
+    if ins == src_idx || ins == src_idx + 1 {
+        return None;
+    }
+    Some((ins, bx, r.y + 8, (r.h - 16).max(24)))
+}
+
+/// Unified drop resolver for Floating grid: center 52% of a tile groups an App into a folder;
+/// tile edges, gaps, empty areas, and all Folder drags insert/rearrange anywhere.
+fn resolve_float_drop(l: &LState, d: &LDrag) -> Option<FloatDropTarget> {
+    let rects = l.tile_rects.borrow();
+    if rects.is_empty() {
+        return None;
+    }
+    for &(slot, r) in rects.iter() {
+        if r.contains(d.x, d.y) {
+            if slot == d.index {
+                return None;
+            }
+            let u = ((d.x - r.x as f64) / r.w.max(1) as f64).clamp(0.0, 1.0);
+            if !d.is_folder
+                && u >= 0.24
+                && u <= 0.76
+                && matches!(l.items.get(slot).map(|it| &it.kind), Some(Kind::App(_) | Kind::Folder(_)))
+            {
+                return Some(FloatDropTarget::Group(slot));
+            }
+            let (ins, bx) = if u < 0.5 {
+                (slot, r.x - 6)
+            } else {
+                (slot + 1, r.right() + 2)
+            };
+            if ins == d.index || ins == d.index + 1 {
+                return None;
+            }
+            return Some(FloatDropTarget::Insert {
+                insert_at: ins,
+                bar_x: bx,
+                bar_y: r.y + 8,
+                bar_h: (r.h - 16).max(24),
+            });
+        }
+    }
+    resolve_slot_insert(&rects, d.index, d.x, d.y).map(|(insert_at, bar_x, bar_y, bar_h)| {
+        FloatDropTarget::Insert {
+            insert_at,
+            bar_x,
+            bar_y,
+            bar_h,
+        }
+    })
+}
+
 fn folder_app_indices(st: &State, fid: &str) -> Vec<usize> {
     let Some(f) = st.launcher.folders.iter().find(|f| f.id == fid) else { return vec![] };
     f.apps
@@ -325,6 +467,7 @@ impl LState {
         self.confirm_wipe = None;
         self.counts = std::fs::read_to_string(config::state_dir().join("launch.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         self.folders = load_folders();
+        self.float_order = load_float_order();
         self.open_folder = None;
         self.folder_cur = 0;
         self.editing_folder_name = false;
@@ -530,6 +673,22 @@ impl LState {
             };
             for (_, i) in primary.into_iter().take(160) {
                 push_app(&mut out, i);
+            }
+            if group_folders && !self.float_order.is_empty() {
+                let mut pool: Vec<(Option<String>, Item)> = out
+                    .into_iter()
+                    .map(|it| (float_item_key(&it, apps, &self.folders), it))
+                    .collect();
+                let mut ordered: Vec<Item> = Vec::with_capacity(pool.len());
+                for key in &self.float_order {
+                    if let Some(idx) = pool.iter().position(|(k, _)| k.as_deref() == Some(key.as_str())) {
+                        ordered.push(pool.remove(idx).1);
+                    }
+                }
+                for (_, it) in pool {
+                    ordered.push(it);
+                }
+                out = ordered;
             }
             if !q.is_empty() {
                 for (id, name, icon) in SYS {
@@ -1783,14 +1942,15 @@ fn draw_floating_yt_showcase(ui: &mut Ui, st: &State, inner: R) {
         let b_next = R::new(bi.right() - bw, by, bw, bh);
         let b_play = R::new(b_next.x - bw - 6, by, bw, bh);
         let b_prev = R::new(b_play.x - bw - 6, by, bw, bh);
-        for (br, lbl, act) in [
-            (b_prev, "⏮", Act::MediaPrev),
-            (b_play, if st.media.playing() { "⏸" } else { "▶" }, Act::MediaPlay),
-            (b_next, "⏭", Act::MediaNext),
+        for (br, ic, act) in [
+            (b_prev, "prev", Act::MediaPrev),
+            (b_play, if st.media.playing() { "pause" } else { "play" }, Act::MediaPlay),
+            (b_next, "next", Act::MediaNext),
         ] {
             let hv = ui.hover(br);
-            ui.cv.pxbox(br, &BoxStyle::new(if hv { t.selection } else { t.bg.alpha(0.65) }, if hv { pink } else { t.border }).bevel(hv));
-            ui.cv.text_center(ui.f, PX, br, lbl, if hv { t.text_hi } else { t.text });
+            ui.cv.pxbox(br, &BoxStyle::new(if hv { t.selection } else { t.surface.alpha(0.85) }, if hv { pink } else { t.border }).bevel(hv));
+            let col = if hv { t.text_hi } else { t.text };
+            ui.cv.icon(ic, br.x + (br.w - 14) / 2, br.y + (br.h - 14) / 2, 2, col);
             ui.zone(br, act, Cur::Pointer);
         }
 
@@ -1820,14 +1980,16 @@ fn draw_floating_yt_showcase(ui: &mut Ui, st: &State, inner: R) {
         let tx = cov_r.right() + 12;
         let right_lim = if eq_r.x > cov_r.right() + 140 { eq_r.x - 12 } else { b_prev.x - 12 };
         let tw = (right_lim - tx).max(80);
+        let pkey = crate::keys::preview_key(&st.set);
+        let pkey_s = if pkey.is_empty() { "Preview" } else { pkey.as_str() };
         if !st.media.title.is_empty() {
             let status_dot = if st.media.playing() { "● NOW PLAYING" } else { "○ PAUSED" };
             ui.cv.text_in(ui.f, PX, R::new(tx, bi.y + 2, tw, 15), &format!("{status_dot}  ·  {}", st.media.title), t.text_hi);
-            let sub = if st.media.artist.is_empty() { "Ctrl+Space: play selected in Sonora · Alt+Space: preview".to_string() } else { format!("{}  ·  Ctrl+Space plays in Sonora", st.media.artist) };
+            let sub = if st.media.artist.is_empty() { format!("Ctrl+Space: play selected in Sonora · {pkey_s}: preview") } else { format!("{}  ·  Ctrl+Space plays in Sonora", st.media.artist) };
             ui.cv.text_in(ui.f, PX, R::new(tx, bi.y + 20, tw, 15), &sub, t.text_dim);
         } else {
             ui.cv.text_in(ui.f, PX, R::new(tx, bi.y + 2, tw, 15), "♪ Your music companion is ready", t.text_hi);
-            ui.cv.text_in(ui.f, PX, R::new(tx, bi.y + 20, tw, 15), "Ctrl+Space — play in Sonora  ·  Alt+Space — audio preview  ·  Scroll — browse more", t.text_dim);
+            ui.cv.text_in(ui.f, PX, R::new(tx, bi.y + 20, tw, 15), &format!("Ctrl+Space — play in Sonora  ·  {pkey_s} — audio preview  ·  Scroll — browse more"), t.text_dim);
         }
     }
 
@@ -1929,7 +2091,9 @@ fn draw_detail_pane(ui: &mut Ui, st: &State, pane: R, active_kw: &str) {
             if is_prev_playing {
                 let badge_r = R::new(inner.x, ty + 4, inner.w, 24);
                 ui.cv.pxbox(badge_r, &BoxStyle::new(t.selection, t.ember).bevel(true));
-                ui.cv.text_center(ui.f, PX, badge_r, "■ PLAYING PREVIEW · Alt+Space stop", t.text_hi);
+                let pkey = crate::keys::preview_key(&st.set);
+                let stop_lbl = if pkey.is_empty() { "■ PLAYING PREVIEW".to_string() } else { format!("■ PLAYING PREVIEW · {pkey} stop") };
+                ui.cv.text_center(ui.f, PX, badge_r, &stop_lbl, t.text_hi);
             }
         }
         Kind::Web(url) => {
@@ -2138,7 +2302,7 @@ impl App {
         self.close_modal();
     }
 
-    fn launch_app_index(&mut self, ai: usize) {
+    pub fn launch_app_index(&mut self, ai: usize) {
         if let Some(a) = self.st.apps.get(ai).cloned() {
             *self.st.launcher.counts.entry(a.id.clone()).or_insert(0) += 1;
             let _ = config::write_atomic(
@@ -2199,8 +2363,40 @@ impl App {
         }
     }
 
+    fn sync_float_order(&mut self) {
+        let keys: Vec<String> = self
+            .st
+            .launcher
+            .items
+            .iter()
+            .filter_map(|it| float_item_key(it, &self.st.apps, &self.st.launcher.folders))
+            .collect();
+        if !keys.is_empty() {
+            self.st.launcher.float_order = keys;
+        }
+    }
+
     pub fn launcher_folder_ungroup(&mut self) {
         let Some(fid) = self.st.launcher.open_folder.take() else { return };
+        self.sync_float_order();
+        let app_keys: Vec<String> = self
+            .st
+            .launcher
+            .folders
+            .iter()
+            .find(|f| f.id == fid)
+            .map(|f| f.apps.iter().map(|id| format!("a:{id}")).collect())
+            .unwrap_or_default();
+        let fkey = format!("f:{fid}");
+        if let Some(pos) = self.st.launcher.float_order.iter().position(|k| k == &fkey) {
+            self.st.launcher.float_order.remove(pos);
+            for (offset, ak) in app_keys.into_iter().enumerate() {
+                if !self.st.launcher.float_order.contains(&ak) {
+                    self.st.launcher.float_order.insert(pos + offset, ak);
+                }
+            }
+            save_float_order(&self.st.launcher.float_order);
+        }
         self.st.launcher.editing_folder_name = false;
         self.st.launcher.drag = None;
         self.st.launcher.folders.retain(|f| f.id != fid);
@@ -2221,10 +2417,22 @@ impl App {
         let list = folder_app_indices(&self.st, &fid);
         let Some(&ai) = list.get(idx) else { return };
         let app_id = self.st.apps[ai].id.clone();
+        self.sync_float_order();
         let mut empty = false;
         if let Some(f) = self.st.launcher.folders.iter_mut().find(|f| f.id == fid) {
             f.apps.retain(|id| id != &app_id);
             empty = f.apps.is_empty();
+        }
+        let fkey = format!("f:{fid}");
+        let akey = format!("a:{app_id}");
+        self.st.launcher.float_order.retain(|k| k != &akey);
+        if let Some(pos) = self.st.launcher.float_order.iter().position(|k| k == &fkey) {
+            if empty {
+                self.st.launcher.float_order[pos] = akey;
+            } else {
+                self.st.launcher.float_order.insert(pos + 1, akey);
+            }
+            save_float_order(&self.st.launcher.float_order);
         }
         if empty {
             self.st.launcher.folders.retain(|f| f.id != fid);
@@ -2244,7 +2452,7 @@ impl App {
         }
         let dist = (x - sx).abs() + (y - sy).abs();
         let already = self.st.launcher.drag.as_ref().is_some_and(|d| d.active);
-        if !already && dist < 10.0 {
+        if !already && dist < 8.0 {
             return;
         }
         if let Some(d) = self.st.launcher.drag.as_mut() {
@@ -2259,17 +2467,19 @@ impl App {
                 let list = folder_app_indices(&self.st, fid);
                 let &ai = list.get(index)?;
                 let a = self.st.apps.get(ai)?;
-                Some((a.icon.clone(), a.name.clone()))
+                Some((a.icon.clone(), a.name.clone(), false))
             })
         } else {
             self.st.launcher.items.get(index).and_then(|it| match it.kind {
-                Kind::App(_) => Some((it.icon.clone(), it.name.clone())),
+                Kind::App(_) => Some((it.icon.clone(), it.name.clone(), false)),
+                Kind::Folder(_) => Some((String::new(), it.name.clone(), true)),
                 _ => None,
             })
         };
-        if let Some((icon, name)) = meta {
+        if let Some((icon, name, is_folder)) = meta {
             self.st.launcher.drag = Some(LDrag {
                 from_folder,
+                is_folder,
                 index,
                 icon,
                 name,
@@ -2283,8 +2493,14 @@ impl App {
 
     pub fn launcher_drag_end(&mut self, from_folder: bool, index: usize, moved: bool, button: u32, zone: R) {
         let drag = self.st.launcher.drag.take();
+        FLOAT_CAM.with(|cell| {
+            let mut s = cell.get();
+            s.drag_edge_dir = 0;
+            s.drag_edge_at = None;
+            cell.set(s);
+        });
         let Some(d) = drag.filter(|d| d.active) else {
-            // Small micro-jiggle (<10px) during click: treat as a normal LMB click
+            // Small micro-jiggle (<8px) during click: treat as a normal LMB click
             if moved && button == 0x110 {
                 if self.ptr.is_some_and(|(_, px, py)| zone.contains(px, py)) {
                     if from_folder {
@@ -2297,75 +2513,153 @@ impl App {
             self.dirty(&SKind::Modal);
             return;
         };
+        // 1) Dragging inside an open folder: drop outside removes app; drop inside reorders folder apps!
         if d.from_folder {
             let fr = self.st.launcher.folder_rect.get();
             if !fr.contains(d.x, d.y) {
                 self.launcher_folder_remove(d.index);
+            } else if let Some(fid) = self.st.launcher.open_folder.clone() {
+                let ins_opt = FOLDER_TILE_RECTS.with(|r| resolve_slot_insert(&r.borrow(), d.index, d.x, d.y));
+                if let Some((insert_at, ..)) = ins_opt {
+                    let list = folder_app_indices(&self.st, &fid);
+                    if let Some(&src_ai) = list.get(d.index) {
+                        let src_id = self.st.apps[src_ai].id.clone();
+                        let mut ordered_ids: Vec<String> = list
+                            .iter()
+                            .filter_map(|&ai| self.st.apps.get(ai).map(|a| a.id.clone()))
+                            .collect();
+                        if d.index < ordered_ids.len() {
+                            ordered_ids.remove(d.index);
+                            let dst = if d.index < insert_at {
+                                insert_at.saturating_sub(1)
+                            } else {
+                                insert_at
+                            }
+                            .min(ordered_ids.len());
+                            ordered_ids.insert(dst, src_id);
+                            if let Some(f) = self.st.launcher.folders.iter_mut().find(|f| f.id == fid) {
+                                // Preserve any temporarily uninstalled app IDs at the end
+                                for id in &f.apps {
+                                    if !ordered_ids.contains(id) {
+                                        ordered_ids.push(id.clone());
+                                    }
+                                }
+                                f.apps = ordered_ids;
+                            }
+                            self.st.launcher.folder_cur = dst;
+                            save_folders(&self.st.launcher.folders);
+                            self.lrefresh();
+                            return;
+                        }
+                    }
+                }
+                self.dirty(&SKind::Modal);
             } else {
                 self.dirty(&SKind::Modal);
             }
             return;
         }
-        let target = self
-            .st
-            .launcher
-            .tile_rects
-            .borrow()
-            .iter()
-            .find(|(slot, r)| *slot != d.index && r.contains(d.x, d.y))
-            .map(|(slot, _)| *slot);
-        let Some(dst_slot) = target else {
+
+        // 2) Dragging an App or Folder anywhere on the Floating grid (rearrange or create/add folder)
+        let Some(drop_tgt) = resolve_float_drop(&self.st.launcher, &d) else {
             self.dirty(&SKind::Modal);
             return;
         };
-        let src_app = match self.st.launcher.items.get(d.index).map(|it| &it.kind) {
-            Some(Kind::App(ai)) => self.st.apps.get(*ai).map(|a| a.id.clone()),
-            _ => None,
-        };
-        let Some(src_id) = src_app else {
-            self.dirty(&SKind::Modal);
-            return;
-        };
-        match self.st.launcher.items.get(dst_slot).map(|it| &it.kind).cloned() {
-            Some(Kind::Folder(fi)) => {
-                if let Some(f) = self.st.launcher.folders.get_mut(fi) {
-                    if !f.apps.contains(&src_id) {
-                        f.apps.push(src_id);
+
+        match drop_tgt {
+            FloatDropTarget::Insert { insert_at, .. } => {
+                self.sync_float_order();
+                let src = d.index;
+                let order = &mut self.st.launcher.float_order;
+                if src < order.len() {
+                    let key = order.remove(src);
+                    let dst = if src < insert_at {
+                        insert_at.saturating_sub(1)
+                    } else {
+                        insert_at
                     }
-                    save_folders(&self.st.launcher.folders);
+                    .min(order.len());
+                    order.insert(dst, key);
+                    save_float_order(order);
+                    let new_page = dst / GRID_PAGE;
+                    self.st.launcher.cur = dst;
+                    FLOAT_CAM.with(|cell| {
+                        let mut s = cell.get();
+                        s.target = new_page as f32;
+                        s.last_page = new_page;
+                        cell.set(s);
+                    });
                     self.lrefresh();
+                } else {
+                    self.dirty(&SKind::Modal);
                 }
             }
-            Some(Kind::App(bi)) => {
-                if let Some(dst_id) = self.st.apps.get(bi).map(|a| a.id.clone()) {
-                    if dst_id != src_id {
-                        let base_name = "Folder";
-                        let mut name = base_name.to_string();
-                        let mut k = 2usize;
-                        while self.st.launcher.folders.iter().any(|f| f.name == name) {
-                            name = format!("{base_name} {k}");
-                            k += 1;
+            FloatDropTarget::Group(dst_slot) => {
+                let src_app = match self.st.launcher.items.get(d.index).map(|it| &it.kind) {
+                    Some(Kind::App(ai)) => self.st.apps.get(*ai).map(|a| a.id.clone()),
+                    _ => None,
+                };
+                let Some(src_id) = src_app else {
+                    self.dirty(&SKind::Modal);
+                    return;
+                };
+                match self.st.launcher.items.get(dst_slot).map(|it| &it.kind).cloned() {
+                    Some(Kind::Folder(fi)) => {
+                        self.sync_float_order();
+                        let src_key = format!("a:{src_id}");
+                        if let Some(f) = self.st.launcher.folders.get_mut(fi) {
+                            if !f.apps.contains(&src_id) {
+                                f.apps.push(src_id);
+                            }
+                            self.st.launcher.float_order.retain(|k| k != &src_key);
+                            save_float_order(&self.st.launcher.float_order);
+                            save_folders(&self.st.launcher.folders);
+                            self.lrefresh();
                         }
-                        let mut fid = format!("f-{}-{}", crate::clock::unix_now(), self.st.launcher.folders.len());
-                        while self.st.launcher.folders.iter().any(|f| f.id == fid) {
-                            fid.push_str("x");
-                        }
-                        self.st.launcher.folders.push(AppFolder {
-                            id: fid.clone(),
-                            name: name.clone(),
-                            apps: vec![dst_id, src_id],
-                        });
-                        save_folders(&self.st.launcher.folders);
-                        self.st.launcher.open_folder = Some(fid);
-                        self.st.launcher.folder_cur = 0;
-                        self.st.launcher.folder_name.set(&name);
-                        self.st.launcher.folder_name.select_all();
-                        self.st.launcher.editing_folder_name = true;
-                        self.lrefresh();
                     }
+                    Some(Kind::App(bi)) => {
+                        if let Some(dst_id) = self.st.apps.get(bi).map(|a| a.id.clone()) {
+                            if dst_id != src_id {
+                                self.sync_float_order();
+                                let base_name = "Folder";
+                                let mut name = base_name.to_string();
+                                let mut k = 2usize;
+                                while self.st.launcher.folders.iter().any(|f| f.name == name) {
+                                    name = format!("{base_name} {k}");
+                                    k += 1;
+                                }
+                                let mut fid = format!("f-{}-{}", crate::clock::unix_now(), self.st.launcher.folders.len());
+                                while self.st.launcher.folders.iter().any(|f| f.id == fid) {
+                                    fid.push_str("x");
+                                }
+                                self.st.launcher.folders.push(AppFolder {
+                                    id: fid.clone(),
+                                    name: name.clone(),
+                                    apps: vec![dst_id.clone(), src_id.clone()],
+                                });
+                                let dst_key = format!("a:{dst_id}");
+                                let src_key = format!("a:{src_id}");
+                                let fkey = format!("f:{fid}");
+                                if let Some(pos) = self.st.launcher.float_order.iter().position(|k| k == &dst_key) {
+                                    self.st.launcher.float_order[pos] = fkey;
+                                } else {
+                                    self.st.launcher.float_order.push(fkey);
+                                }
+                                self.st.launcher.float_order.retain(|k| k != &src_key);
+                                save_float_order(&self.st.launcher.float_order);
+                                save_folders(&self.st.launcher.folders);
+                                self.st.launcher.open_folder = Some(fid);
+                                self.st.launcher.folder_cur = 0;
+                                self.st.launcher.folder_name.set(&name);
+                                self.st.launcher.folder_name.select_all();
+                                self.st.launcher.editing_folder_name = true;
+                                self.lrefresh();
+                            }
+                        }
+                    }
+                    _ => self.dirty(&SKind::Modal),
                 }
             }
-            _ => self.dirty(&SKind::Modal),
         }
     }
 
@@ -3144,6 +3438,8 @@ struct FloatCamState {
     wheel_accum: f32,
     last_wheel_at: Option<Instant>,
     wheel_cooldown_at: Option<Instant>,
+    drag_edge_dir: i8,
+    drag_edge_at: Option<Instant>,
     last_at: Option<Instant>,
     init: bool,
 }
@@ -3171,6 +3467,8 @@ impl FloatCamState {
             wheel_accum: 0.0,
             last_wheel_at: None,
             wheel_cooldown_at: None,
+            drag_edge_dir: 0,
+            drag_edge_at: None,
             last_at: None,
             init: false,
         }
@@ -3184,6 +3482,7 @@ thread_local! {
 
 pub fn reset_float_cam() {
     FLOAT_CAM.with(|cell| cell.set(FloatCamState::initial()));
+    reset_float_hover();
 }
 
 /// Begin tracking a potential left-click drag-to-slide gesture on the fullscreen Floating grid.
@@ -3207,10 +3506,11 @@ pub fn float_drag_press(st: &State, mx: f32, my: f32) -> bool {
         let on_app_tile = can_folder
             && st.launcher.tile_rects.borrow().iter().any(|(slot, r)| {
                 r.contains(mx as f64, my as f64)
-                    && st.launcher.items.get(*slot).is_some_and(|it| matches!(it.kind, Kind::App(_)))
+                    && st.launcher.items.get(*slot).is_some_and(|it| matches!(it.kind, Kind::App(_) | Kind::Folder(_)))
             });
-        // Single-page grid + pressing an app tile: let folder drag-and-drop own it immediately
-        if s.pages <= 1 && on_app_tile {
+        // Pressing directly on an App or Folder tile: let tile drag rearrange / group immediately!
+        // Dragging any empty space, gap, or margin slides pages 1:1.
+        if on_app_tile {
             return false;
         }
         let now = Instant::now();
@@ -3442,6 +3742,32 @@ pub fn float_wheel_scroll(st: &mut State, mx: f32, my: f32, dv: f32, dh: f32, di
     handled
 }
 
+#[derive(Clone, Copy)]
+struct FloatHoverState {
+    cur_slot: Option<usize>,
+    prev_slot: Option<usize>,
+    changed_at: Option<Instant>,
+}
+
+impl FloatHoverState {
+    const fn initial() -> Self {
+        Self {
+            cur_slot: None,
+            prev_slot: None,
+            changed_at: None,
+        }
+    }
+}
+
+thread_local! {
+    static FLOAT_HOV: std::cell::Cell<FloatHoverState> =
+        const { std::cell::Cell::new(FloatHoverState::initial()) };
+}
+
+fn reset_float_hover() {
+    FLOAT_HOV.with(|c| c.set(FloatHoverState::initial()));
+}
+
 fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let t = ui.t;
     let l = &st.launcher;
@@ -3458,7 +3784,7 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let search_w = (w * 34 / 100).clamp(360, 560).min(w - 48);
     let search_h = 36;
     let search_x = (w - search_w) / 2;
-    let search_y = (h * 4 / 100).clamp(20, 44);
+    let search_y = (h * 3 / 100).clamp(18, 32);
     let kw_active = if !l.clip { split_keyword(&l.field.text).map(|(k, _)| k) } else { None };
     let field = if let Some(kw) = kw_active {
         let badge = R::new(search_x, search_y, 38, search_h);
@@ -3478,9 +3804,9 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let real_bottom_dock = st.set.dock && st.set.dock_hide == "never" && st.set.dock_side == "bottom";
     let embed_dock = !real_bottom_dock;
     let dock_clear = if embed_dock {
-        (st.set.dock_size + 24 + crate::dock::MARGIN + 14).max(76)
+        (st.set.dock_size + 24 + crate::dock::MARGIN + 12).max(74)
     } else {
-        18
+        14
     };
 
     if kw_active.is_some() {
@@ -3508,27 +3834,28 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let pages = n.div_ceil(GRID_PAGE);
     let page = (l.cur / GRID_PAGE).min(pages.saturating_sub(1));
 
-    let pager_h = if pages > 1 { 30 } else { 0 };
-    let top_pad = (h * 3 / 100).clamp(18, 34);
+    let pager_h = if pages > 1 { 28 } else { 0 };
+    let top_pad = (h * 2 / 100).clamp(18, 30);
     let stage_top = field.bottom() + top_pad;
-    let stage_bot = h - dock_clear - pager_h - 10;
+    let stage_bot = h - dock_clear - pager_h - 14;
     let stage_h = (stage_bot - stage_top).max(200);
 
     let side_pad = (w * 5 / 100).clamp(28, 108);
     let avail_w = (w - side_pad * 2).min(1660).max(640);
 
     let gap_x = (avail_w / 76).clamp(14, 24);
-    let gap_y = (stage_h / 36).clamp(14, 24);
+    let gap_y = (stage_h / 28).clamp(16, 28);
     let cell_w = ((avail_w - gap_x * (GRID_COLS as i32 - 1)) / GRID_COLS as i32).clamp(110, 176);
-    let cell_h = ((stage_h - gap_y * (GRID_ROWS as i32 - 1)) / GRID_ROWS as i32).clamp(102, 148);
+    let cell_h = ((stage_h - gap_y * (GRID_ROWS as i32 - 1)) / GRID_ROWS as i32).clamp(106, 172);
 
     let page_stride = (avail_w as f32 + 120.0).max(w as f32 * 0.88);
-    let stage_r = R::new(0, field.bottom() + 4, w, (h - dock_clear - (field.bottom() + 4)).max(40));
+    let stage_r = R::new(0, field.bottom() + 4, w, (h - dock_clear - 4 - (field.bottom() + 4)).max(40));
     let anim_on = st.set.animations && !st.set.lite;
     let speed = st.set.anim_speed.clamp(0.25, 2.5);
 
-    // Step smooth spring camera for drag-to-slide, mouse-wheel, pager click, and keyboard transitions
-    let (cam_pos, is_sliding) = FLOAT_CAM.with(|cell| {
+    let active_drag = l.drag.as_ref().filter(|d| d.active && !d.from_folder);
+    // Step smooth spring camera for drag-to-slide, mouse-wheel, pager click, keyboard & drag edge-flip
+    let (cam_pos, is_sliding, active_page, edge_hint) = FLOAT_CAM.with(|cell| {
         let mut s = cell.get();
         let now = Instant::now();
         s.pages = pages;
@@ -3541,14 +3868,47 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
             s.target = page as f32;
             s.vel = 0.0;
             s.last_page = page;
+            s.drag_edge_dir = 0;
+            s.drag_edge_at = None;
             s.last_at = Some(now);
             s.init = true;
             cell.set(s);
-            return (s.pos, s.dragging);
+            return (s.pos, s.dragging, page, 0_i8);
+        }
+
+        // While holding a dragged App or Folder near left/right edge, auto-flip pages cleanly
+        let mut edge_dir: i8 = 0;
+        if let Some(d) = active_drag {
+            if pages > 1 {
+                let cur_tp = s.target.round().clamp(0.0, max_p) as usize;
+                let dx_local = d.x - ui.cv.ox as f64;
+                if dx_local < 76.0 && cur_tp > 0 {
+                    edge_dir = -1;
+                } else if dx_local > (w as f64 - 76.0) && cur_tp + 1 < pages {
+                    edge_dir = 1;
+                }
+                if edge_dir != 0 {
+                    if s.drag_edge_dir != edge_dir || s.drag_edge_at.is_none() {
+                        s.drag_edge_dir = edge_dir;
+                        s.drag_edge_at = Some(now);
+                    } else if s.drag_edge_at.is_some_and(|t| t.elapsed().as_millis() >= 360) {
+                        let next_tp = (cur_tp as isize + edge_dir as isize).clamp(0, pages.saturating_sub(1) as isize) as usize;
+                        s.target = next_tp as f32;
+                        s.vel = (s.vel + edge_dir as f32 * 3.0).clamp(-11.0, 11.0);
+                        s.drag_edge_at = Some(now + std::time::Duration::from_millis(240));
+                    }
+                } else {
+                    s.drag_edge_dir = 0;
+                    s.drag_edge_at = None;
+                }
+            }
+        } else {
+            s.drag_edge_dir = 0;
+            s.drag_edge_at = None;
         }
 
         if !s.dragging {
-            if page != s.last_page {
+            if active_drag.is_none() && page != s.last_page {
                 let dir = if page > s.last_page { 1.0_f32 } else { -1.0_f32 };
                 s.target = page as f32;
                 s.last_page = page;
@@ -3573,9 +3933,10 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
             }
         }
         s.last_at = Some(now);
-        let moving = s.dragging || (s.pos - s.target).abs() > 0.0012 || s.vel.abs() > 0.006;
+        let moving = s.dragging || edge_dir != 0 || (s.pos - s.target).abs() > 0.0012 || s.vel.abs() > 0.006;
+        let ap = if active_drag.is_some() { s.target.round().clamp(0.0, max_p) as usize } else { page };
         cell.set(s);
-        (s.pos, moving)
+        (s.pos, moving, ap, edge_dir)
     });
     if is_sliding {
         ui.anim = true;
@@ -3589,7 +3950,6 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
         44
     };
 
-    let active_drag = l.drag.as_ref().filter(|d| d.active && !d.from_folder);
     let base_opacity = ui.cv.opacity;
     let p_lo = (cam_pos.floor() as isize).clamp(0, pages.saturating_sub(1) as isize) as usize;
     let p_hi = (cam_pos.ceil() as isize).clamp(0, pages.saturating_sub(1) as isize) as usize;
@@ -3599,6 +3959,61 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
 
     let full_grid_h = cell_h * GRID_ROWS as i32 + gap_y * (GRID_ROWS as i32 - 1);
     let mut last_grid_bottom = stage_top + ((stage_h - full_grid_h) / 2).max(0) + full_grid_h;
+
+    // Pre-scan which tile on the active page is hovered for smooth icon lift/settle (no gliding box/blur)
+    let mut hovered_slot: Option<usize> = None;
+    if !folder_open && !is_sliding && active_drag.is_none() {
+        let start = active_page * GRID_PAGE;
+        let on_page = n.saturating_sub(start).min(GRID_PAGE);
+        if on_page > 0 {
+            let used_cols = if pages == 1 && on_page < GRID_COLS { on_page } else { GRID_COLS };
+            let used_rows = if pages == 1 { on_page.div_ceil(GRID_COLS).max(1) } else { GRID_ROWS };
+            let grid_w = cell_w * used_cols as i32 + gap_x * (used_cols as i32 - 1).max(0);
+            let grid_h = cell_h * used_rows as i32 + gap_y * (used_rows as i32 - 1).max(0);
+            let rel = active_page as f32 - cam_pos;
+            if rel.abs() < 0.15 {
+                let page_dx = (rel * page_stride).round() as i32;
+                let ox = (w - grid_w) / 2 + page_dx;
+                let oy = stage_top + ((stage_h - grid_h) / 2).max(0);
+                for local in 0..on_page {
+                    let col = (local % GRID_COLS) as i32;
+                    let row = (local / GRID_COLS) as i32;
+                    let r = R::new(ox + col * (cell_w + gap_x), oy + row * (cell_h + gap_y), cell_w, cell_h);
+                    if ui.hover(r) {
+                        hovered_slot = Some(start + local);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let (hov_cur, hov_prev, hov_lift_ease, hov_anim) = FLOAT_HOV.with(|cell| {
+        let mut hs = cell.get();
+        if hovered_slot != hs.cur_slot {
+            hs.prev_slot = hs.cur_slot;
+            hs.cur_slot = hovered_slot;
+            hs.changed_at = Some(Instant::now());
+        }
+        let mut anim = false;
+        let lift_dur = if anim_on { 210.0 * speed } else { 0.0 };
+        let lift_k = if lift_dur <= 0.0 {
+            1.0_f32
+        } else if let Some(at) = hs.changed_at {
+            let u = (at.elapsed().as_secs_f32() * 1000.0 / lift_dur).clamp(0.0, 1.0);
+            if u < 1.0 {
+                anim = true;
+            }
+            1.0 - (1.0 - u).powi(3)
+        } else {
+            1.0
+        };
+        cell.set(hs);
+        (hs.cur_slot, hs.prev_slot, lift_k, anim)
+    });
+    if hov_anim {
+        ui.anim = true;
+    }
 
     for p_idx in p_lo..=p_hi {
         let start = p_idx * GRID_PAGE;
@@ -3620,7 +4035,7 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
 
         let page_alpha = (1.0 - rel.abs() * 0.72).clamp(0.12, 1.0);
         ui.cv.opacity = (base_opacity * page_alpha).clamp(0.0, 1.0);
-        let interactive_page = !folder_open && p_idx == page && rel.abs() < 0.15;
+        let interactive_page = !folder_open && p_idx == active_page && rel.abs() < 0.15;
 
         for (slot, it) in l.items.iter().enumerate().skip(start).take(GRID_PAGE) {
             let local = slot - start;
@@ -3637,30 +4052,50 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
 
             let is_drag_src = interactive_page && active_drag.is_some_and(|d| d.index == slot);
             let is_drop_target = interactive_page && active_drag.is_some_and(|d| {
-                d.index != slot && surf_r.contains(d.x, d.y) && matches!(it.kind, Kind::App(_) | Kind::Folder(_))
+                if d.is_folder || d.index == slot || !surf_r.contains(d.x, d.y) || !matches!(it.kind, Kind::App(_) | Kind::Folder(_)) {
+                    return false;
+                }
+                let u = ((d.x - surf_r.x as f64) / surf_r.w.max(1) as f64).clamp(0.0, 1.0);
+                u >= 0.24 && u <= 0.76
             });
 
             let cur = !folder_open && slot == l.cur;
-            let hov = interactive_page && !is_sliding && ui.hover(r);
+            let hov = interactive_page && !is_sliding && hov_cur == Some(slot);
+            let hov_k = if !interactive_page || is_drag_src || active_drag.is_some() {
+                0.0_f32
+            } else if hov_cur == Some(slot) {
+                hov_lift_ease
+            } else if hov_prev == Some(slot) {
+                1.0 - hov_lift_ease
+            } else {
+                0.0
+            };
+            let lift_px = if is_drag_src || active_drag.is_some() {
+                0
+            } else if cur {
+                (2.0 + hov_k * 5.0).round() as i32
+            } else {
+                (hov_k * 7.0).round() as i32
+            };
+            let iy_base = r.y + ((cell_h - icon_sz - 34) / 2).clamp(12, 28);
+            let iy = iy_base - lift_px;
 
             if is_drop_target {
-                ui.cv.pxbox(r, &BoxStyle::new(t.selection.alpha(0.75), t.ember).bevel(true));
-                ui.cv.outline(r, t.ember, 2);
+                ui.cv.rounded_fill(r, 14, t.selection.alpha(0.75));
+                ui.cv.rounded_outline(r, 14, 2, t.ember);
                 let badge = if matches!(it.kind, Kind::Folder(_)) { "+ add" } else { "+ folder" };
-                ui.cv.text_center(ui.f, PX, R::new(r.x, r.y + 3, r.w, 14), badge, t.text_hi);
-            } else if (cur || hov) && !is_drag_src && active_drag.is_none() {
-                let bg = if cur { t.selection.alpha(0.88) } else { t.glass_panel() };
-                let bd = if cur { t.red } else { t.border };
-                ui.cv.pxbox(r, &BoxStyle::new(bg, bd).bevel(cur));
-                if cur {
-                    ui.cv.fill(R::new(r.x + 2, r.y + 1, r.w - 4, 2), t.ember);
-                }
+                ui.cv.text_center(ui.f, PX, R::new(r.x, r.y + 4, r.w, 14), badge, t.text_hi);
+            } else if cur && !is_drag_src && active_drag.is_none() {
+                // Clean subtle rounded keyboard-focus ring (keeps the gliding hover spotlight clear & distinct)
+                let card_r = r.inset(4);
+                ui.cv.rounded_fill(card_r, 14, t.surface.alpha(0.42));
+                ui.cv.rounded_outline(card_r, 14, 1, t.red.alpha(0.78));
+                let pill_w = 24_i32;
+                ui.cv.rounded_fill(R::new(card_r.x + (card_r.w - pill_w) / 2, card_r.bottom() - 5, pill_w, 3), 2, t.ember);
             }
             if interactive_page {
                 ui.zone(r, if can_folder { Act::LFloat(slot) } else { Act::LRun(slot) }, Cur::Pointer);
             }
-
-            let iy = r.y + ((cell_h - icon_sz - 34) / 2).clamp(12, 28);
             let alpha = if is_drag_src { 0.25 } else { 1.0 };
             match &it.kind {
                 Kind::Folder(fi) => {
@@ -3682,7 +4117,7 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
                             if let Some(a) = st.apps.iter().find(|a| &a.id == aid) {
                                 let mc = (drawn % 2) as i32;
                                 let mr = (drawn / 2) as i32;
-                                ui.app_icon(&a.icon, fr.x + pad + mc * (mini + mg), fr.y + pad + mr * (mini + mg), mini, 1.0);
+                                ui.app_icon(&a.icon, fr.x + pad + mc * (mini + mg), fr.y + pad + mr * (mini + mg), mini, alpha);
                                 drawn += 1;
                             }
                         }
@@ -3704,10 +4139,10 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
             let raw = !matches!(it.kind, Kind::Sys(_));
             let name: &str = if raw { &it.name } else { crate::i18n::tr(&it.name) };
             let pad_x = 10;
-            let label_y = iy + icon_sz + 10;
+            let label_y = iy_base + icon_sz + 10;
             let label_h = (r.bottom() - label_y - 6).max(16);
             let label_w = (r.w - pad_x * 2).max(24);
-            let nc = if is_drag_src { t.text_faint } else if cur { t.text_hi } else { t.text };
+            let nc = if is_drag_src { t.text_faint } else if cur || hov_k > 0.55 { t.text_hi } else { t.text };
 
             let lines = ui.f.wrap(PX, name, label_w, 2);
             let lh = 14;
@@ -3728,6 +4163,21 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
 
     ui.cv.pop_clip();
     ui.cv.opacity = base_opacity;
+    if let Some(d) = active_drag {
+        if let Some(FloatDropTarget::Insert { bar_x, bar_y, bar_h, .. }) = resolve_float_drop(l, d) {
+            let bx = bar_x - ui.cv.ox;
+            let by = bar_y - ui.cv.oy;
+            ui.cv.rounded_fill(R::new(bx - 1, by - 2, 6, bar_h + 4), 3, t.red.alpha(0.32));
+            ui.cv.rounded_fill(R::new(bx, by, 4, bar_h), 2, t.ember);
+        }
+        if edge_hint != 0 {
+            let ex = if edge_hint < 0 { 16 } else { w - 52 };
+            let er = R::new(ex, stage_top + stage_h / 2 - 36, 36, 72);
+            ui.cv.rounded_fill(er, 12, t.selection.alpha(0.82));
+            ui.cv.rounded_outline(er, 12, 1, t.ember);
+            ui.cv.text_center(ui.f, PX, er, if edge_hint < 0 { "<" } else { ">" }, t.text_hi);
+        }
+    }
 
     if pages > 1 {
         let dot_w = 24;
@@ -3735,7 +4185,7 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
         let step_px = dot_w + dot_gap;
         let strip_w = pages as i32 * dot_w + (pages as i32 - 1) * dot_gap;
         let sx = (w - strip_w) / 2;
-        let py = (last_grid_bottom + 18).min(h - dock_clear - 18);
+        let py = (last_grid_bottom + 16).min(h - dock_clear - 20);
 
         for p in 0..pages {
             let dr = R::new(sx + p as i32 * step_px, py, dot_w, 16);
@@ -3769,7 +4219,32 @@ fn draw_fullscreen_grid(ui: &mut Ui, st: &State, w: i32, h: i32) {
         let outside = d.from_folder && !l.folder_rect.get().contains(d.x, d.y);
         let bd = if outside { t.warn } else { t.ember };
         ui.cv.pxbox(gr, &BoxStyle::new(t.surface_hi.alpha(0.94), bd).bevel(true).shadow(4));
-        ui.app_icon(&d.icon, gr.x + (gw - 44) / 2, gr.y + 10, 44, 1.0);
+        if d.is_folder {
+            let box_sz = 46;
+            let fr = R::new(gr.x + (gw - box_sz) / 2, gr.y + 9, box_sz, box_sz);
+            ui.cv.pxbox(fr, &BoxStyle::new(t.surface.alpha(0.88), t.ember).bevel(true));
+            if let Some(Kind::Folder(fi)) = l.items.get(d.index).map(|it| &it.kind) {
+                if let Some(folder) = l.folders.get(*fi) {
+                    let pad = 4;
+                    let mg = 3;
+                    let mini = ((box_sz - pad * 2 - mg) / 2).max(14);
+                    let mut drawn = 0usize;
+                    for aid in &folder.apps {
+                        if drawn >= 4 {
+                            break;
+                        }
+                        if let Some(a) = st.apps.iter().find(|a| &a.id == aid) {
+                            let mc = (drawn % 2) as i32;
+                            let mr = (drawn / 2) as i32;
+                            ui.app_icon(&a.icon, fr.x + pad + mc * (mini + mg), fr.y + pad + mr * (mini + mg), mini, 1.0);
+                            drawn += 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            ui.app_icon(&d.icon, gr.x + (gw - 44) / 2, gr.y + 10, 44, 1.0);
+        }
         let lbl = if outside { "Remove" } else { &d.name };
         let lw = ui.f.width(PX, lbl).min(gw - 12);
         ui.cv.text_in(ui.f, PX, R::new(gr.x + (gw - lw) / 2, gr.y + 62, lw + 2, 16), lbl, t.text_hi);
@@ -3807,6 +4282,7 @@ fn draw_folder_overlay(ui: &mut Ui, st: &State, w: i32, h: i32, fid: &str) {
     let cell_w = (card.w - pad_x * 2 - (cols as i32 - 1) * gap) / cols as i32;
     let start_y = card.y + 68;
     let icon_sz = 48;
+    FOLDER_TILE_RECTS.with(|v| v.borrow_mut().clear());
     let fdrag = l.drag.as_ref().filter(|d| d.active && d.from_folder);
 
     for (idx, &ai) in apps.iter().enumerate().take(12) {
@@ -3814,6 +4290,7 @@ fn draw_folder_overlay(ui: &mut Ui, st: &State, w: i32, h: i32, fid: &str) {
         let col = (idx % cols) as i32;
         let row = (idx / cols) as i32;
         let r = R::new(card.x + pad_x + col * (cell_w + gap), start_y + row * (cell_h + gap), cell_w, cell_h);
+        FOLDER_TILE_RECTS.with(|v| v.borrow_mut().push((idx, R::new(r.x + ui.cv.ox, r.y + ui.cv.oy, r.w, r.h))));
 
         let is_drag_src = fdrag.is_some_and(|d| d.index == idx);
         let cur = !l.editing_folder_name && idx == l.folder_cur;
@@ -3843,6 +4320,16 @@ fn draw_folder_overlay(ui: &mut Ui, st: &State, w: i32, h: i32, fid: &str) {
                 ui.cv.text_in(ui.f, PX, R::new(r.x + (r.w - lw) / 2, ty, lw + 2, lh), line, nc);
             } else {
                 ui.cv.text_in(ui.f, PX, R::new(r.x + 6, ty, label_w, lh), line, nc);
+            }
+        }
+    }
+    if let Some(d) = fdrag {
+        if l.folder_rect.get().contains(d.x, d.y) {
+            if let Some((_, bar_x, bar_y, bar_h)) = FOLDER_TILE_RECTS.with(|v| resolve_slot_insert(&v.borrow(), d.index, d.x, d.y)) {
+                let bx = bar_x - ui.cv.ox;
+                let by = bar_y - ui.cv.oy;
+                ui.cv.rounded_fill(R::new(bx - 1, by - 2, 6, bar_h + 4), 3, t.red.alpha(0.32));
+                ui.cv.rounded_fill(R::new(bx, by, 4, bar_h), 2, t.ember);
             }
         }
     }
@@ -7922,26 +8409,16 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
         frame_outer.alpha(0.92),
     );
 
-    let placeholder = match qtab {
-        1 => "search recent apps...",
-        2 => "search games, or type a title...",
-        3 => "search media apps, yt <query>...",
-        4 => "search system tools & settings...",
-        5 => "search utilities, browsers, wb <query>...",
-        _ => "type to search apps, wb <query> for web...",
-    };
+    let placeholder = "Search";
 
     let s_mid_x = (search_tx - (search_h as f32 * 0.5) * SLANT).round() as i32;
     let s_tx = s_mid_x + 16;
     let s_ty = search_y + (search_h - 14) / 2;
-    let count_str = format!("{}", l.items.len());
-    let cnt_w = ui.f.width(PX, &count_str).max(16);
     let s_right = s_mid_x + search_w.round() as i32 - 14;
-    ui.cv.text_right(ui.f, PX, R::new(s_right - cnt_w, s_ty, cnt_w, 14), &count_str, acc_hi.alpha(0.90));
 
     let caret_pulse = 0.40 + 0.60 * ((elapsed * 4.2).sin() * 0.5 + 0.5);
     let caret_c = acc_col.unwrap_or(pure_white).alpha(caret_pulse);
-    let s_tw = (s_right - cnt_w - 14 - s_tx).max(80);
+    let s_tw = (s_right - s_tx).max(80);
     if l.field.text.is_empty() {
         ui.cv.fill(R::new(s_tx, s_ty - 2, 2, 18), caret_c);
         ui.cv.text_in(ui.f, PX, R::new(s_tx + 7, s_ty, s_tw - 7, 14), placeholder, muted_txt);

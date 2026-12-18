@@ -272,6 +272,7 @@ impl App {
         self.dirty(&SKind::Bar);
         match kind {
             "net" => net::refresh_wifi(self.tx.clone()),
+            "gpuproc" => crate::gpuproc::maybe_scan(true),
             "bt" => net::refresh_bt(self.tx.clone()),
             "profile" => crate::profile::refresh(None, self.tx.clone()),
             "cal" => self.st.cal_month = 0,
@@ -279,6 +280,9 @@ impl App {
         }
         self.viz_sync();
         let (w, h) = popups::size(kind, &self.st);
+        if kind == "net" {
+            popups::reset_net_anim(h);
+        }
         self.mk_catcher(out);
         let (x, top) = self.popup_place(out, at, w, h);
         let rise = crate::render::rise_of(&SKind::Popup, &self.st.set);
