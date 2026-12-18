@@ -104,6 +104,43 @@ fn hex(v: &Value, k: &str) -> Option<u32> {
 }
 
 /// colors.json → акцент (primary) и светлая ли тема (по яркости фона)
+/// Live primary accent color from `skwd-wall`'s `colors.json` (used by Quick Launcher
+/// even if `wall_skwd` isn't driving the entire shell palette; cached by mtime).
+pub fn live_accent(st: &State) -> Option<u32> {
+    if let Some((a, _)) = st.skwd.colors {
+        return Some(a);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<(Option<PathBuf>, Option<SystemTime>, Option<u32>, Option<Instant>)> =
+            const { std::cell::RefCell::new((None, None, None, None)) };
+    }
+    CACHE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        let now = Instant::now();
+        if c.3.is_some_and(|t| t.elapsed().as_millis() < 1500) {
+            return c.2;
+        }
+        c.3 = Some(now);
+        let p = match &c.0 {
+            Some(p) if p.is_file() => p.clone(),
+            _ => {
+                let p = colors_dir().join("colors.json");
+                c.0 = Some(p.clone());
+                p
+            }
+        };
+        let mt = mtime(&p);
+        if mt != c.1 {
+            c.1 = mt;
+            c.2 = std::fs::read_to_string(&p)
+                .ok()
+                .and_then(|t| parse_colors(&t))
+                .map(|(a, _)| a);
+        }
+        c.2
+    })
+}
+
 pub fn parse_colors(text: &str) -> Option<(u32, bool)> {
     let v: Value = serde_json::from_str(text).ok()?;
     let accent = hex(&v, "primary")?;

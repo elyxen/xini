@@ -110,7 +110,15 @@ impl App {
             let moves = st.set.anims.get(group).map_or(true, |a| a.motion);
             if s.kind == SKind::Modal && !s.closing {
                 crate::launcher::set_was_drawer(st.modal == Some(Modal::Launcher) && crate::launcher::is_drawer(st));
+                crate::launcher::set_was_quick(st.modal == Some(Modal::Launcher) && crate::launcher::is_quick(st));
             }
+            let is_quick_modal = s.kind == SKind::Modal
+                && if s.closing {
+                    (st.closing_modal == Some(Modal::Launcher) && crate::launcher::is_quick(st))
+                        || (st.closing_modal.is_none() && crate::launcher::was_quick())
+                } else {
+                    st.modal == Some(Modal::Launcher) && crate::launcher::is_quick(st)
+                };
             let is_drawer_modal = smooth
                 && s.kind == SKind::Modal
                 && if s.closing {
@@ -142,7 +150,30 @@ impl App {
             }
 
             let panel_alpha: f32;
-            if is_drawer_modal {
+            if is_quick_modal {
+                let q_t = if !st.set.animations {
+                    1.0_f32
+                } else {
+                    let base_ms = if s.closing { 190.0_f32 } else { 300.0_f32 };
+                    let dur = (base_ms * st.set.anim_speed.max(0.1)).max(40.0);
+                    (s.born.elapsed().as_secs_f32() * 1000.0 / dur).min(1.0)
+                };
+                if q_t < 1.0 {
+                    ui.anim = true;
+                    done_closing = false;
+                } else if s.closing {
+                    done_closing = true;
+                    crate::launcher::set_was_quick(false);
+                }
+                crate::launcher::set_quick_anim(q_t, s.closing);
+                panel_alpha = if s.closing {
+                    (1.0 - q_t * q_t).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                ui.cv.opacity = panel_alpha;
+                ui.cv.oy = 0;
+            } else if is_drawer_modal {
                 let d_t = if !moves {
                     1.0_f32
                 } else {
@@ -297,7 +328,7 @@ impl App {
                         Some(Modal::Settings) => crate::settings::draw(&mut ui, st, w, h),
                         Some(Modal::Reply) => crate::reply::draw(&mut ui, st, w, h),
                         Some(Modal::Walls) => crate::walls::draw(&mut ui, st, w, h),
-                        None if is_drawer_modal => crate::launcher::draw(&mut ui, st, w, h),
+                        None if is_drawer_modal || is_quick_modal => crate::launcher::draw(&mut ui, st, w, h),
                         None => {}
                     }
                     if s.closing {
@@ -349,14 +380,25 @@ impl App {
                 ui.cv.scanlines(if st.t.light { 0.06 } else { 0.22 });
             }
             // Узоры проявления (dither/scan/noise/wipe/blocks) — строго только в Legacy-режиме
-            if !smooth && k < 1.0 && !matches!(s.kind, SKind::Dim | SKind::Catcher) {
+            if !smooth && !is_quick_modal && k < 1.0 && !matches!(s.kind, SKind::Dim | SKind::Catcher) {
                 ui.cv.dissolve_as(k, 2, style, st.set.reveal_grain);
             }
             // В новом плавном режиме размытие движется вместе с панелью от 1-го кадра открытия
             // и остаётся на ней во время закрытия, пока панель видима (panel_alpha >= 0.20),
             // исчезая лишь в самом конце затухания — без рывка и без висячего пятна.
-            let blur_ok = if smooth { panel_alpha >= 0.20 } else { k >= 0.35 };
-            let mut raw_blur = if !st.set.blur_on() || !blur_ok {
+            let blur_ok = if is_quick_modal {
+                panel_alpha >= 0.20
+            } else if smooth {
+                panel_alpha >= 0.20
+            } else {
+                k >= 0.35
+            };
+            let allow_blur = if is_quick_modal {
+                st.set.quick_blur_on()
+            } else {
+                st.set.blur_on()
+            };
+            let mut raw_blur = if !allow_blur || !blur_ok {
                 vec![]
             } else if let SKind::Title(_) = s.kind {
                 s.input.clone().unwrap_or_else(|| vec![R::new(0, 0, s.w, s.h)])

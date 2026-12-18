@@ -164,14 +164,23 @@ impl App {
                 crate::launcher::toggle_card_star(&self.st, slot + 0usize, stars + 0u8);
             }
             Act::LFilter(fidx) => {
-                crate::launcher::select_carousel_filter(fidx);
+                if self.st.launcher.quick {
+                    crate::launcher::select_quick_pill(&mut self.st, fidx);
+                } else {
+                    crate::launcher::select_carousel_filter(fidx);
+                }
             }
             Act::LPage(p) => {
-                let n = self.st.launcher.items.len();
-                if n > 0 {
-                    let per = crate::launcher::page_size(&self.st);
-                    self.st.launcher.cur = (p * per).min(n - 1);
+                if self.st.launcher.quick {
+                    crate::launcher::quick_scrollbar_jump(&mut self.st, p);
                     self.dirty(&SKind::Modal);
+                } else {
+                    let n = self.st.launcher.items.len();
+                    if n > 0 {
+                        let per = crate::launcher::page_size(&self.st);
+                        self.st.launcher.cur = (p * per).min(n - 1);
+                        self.dirty(&SKind::Modal);
+                    }
                 }
             }
             Act::LFloat(i) => {
@@ -441,10 +450,7 @@ impl App {
                 self.st.cal_month += if up { -1 } else { 1 };
                 self.dirty(&SKind::Popup);
             }
-            Act::LRun(_) | Act::LSelect(_) | Act::LFloat(_) | Act::LStar(_, _) | Act::LFilter(fidx) => {
-     crate::launcher::select_carousel_filter(fidx);
- }
- Act::LPage(_) => {
+            Act::LRun(_) | Act::LSelect(_) | Act::LFloat(_) | Act::LStar(_, _) | Act::LFilter(_) | Act::LPage(_) => {
                 if self.st.launcher.open_folder.is_some() {
                     return;
                 }

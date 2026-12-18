@@ -136,6 +136,7 @@ pub fn layouts(set: &crate::config::Settings) -> String {
 pub const BINDS: &[Bind] = &[
     b("terminal", "shell", "Mod+T", "", r#"spawn "kitty";"#, "терминал", "Terminal", true),
     b("launcher", "shell", "Mod+Space", NR, r#"spawn "yami-shell" "msg" "launcher";"#, "меню программ", "App launcher", true),
+    b("quick-launcher", "shell", "Alt+Space", NR, r#"spawn "yami-shell" "msg" "quick-launcher";"#, "быстрый запуск", "Quick Launcher", true),
     b("launcher-2", "shell", "Mod+D", NR, r#"spawn "yami-shell" "msg" "launcher";"#, "меню программ (второе)", "App launcher (second)", false),
     // без yami-files — файловый менеджер по умолчанию (kdl подменяет действие)
     b("files", "shell", "Mod+E", "", r#"spawn "yami-files";"#, "файлы", "Files", true),
@@ -308,6 +309,9 @@ pub fn kdl(set: &crate::config::Settings) -> String {
     ];
     let mut used: Vec<String> = vec![];
     for b in BINDS {
+        if b.id == "quick-launcher" && !set.quick_launcher {
+            continue;
+        }
         let key = key_of(set, b);
         if !key_ok(&key) || used.iter().any(|u| same_key(u, &key)) {
             continue;

@@ -27,12 +27,45 @@ impl App {
         self.dirty(&SKind::Modal);
     }
 
+    pub fn toggle_quick_launcher(&mut self) {
+        if self.st.locked || !self.st.set.quick_launcher {
+            return;
+        }
+        let same = self.st.modal == Some(Modal::Launcher) && self.st.launcher.quick;
+        self.close_all();
+        if same {
+            return;
+        }
+        let stale: Vec<u32> = self
+            .surfs
+            .iter()
+            .filter(|(_, s)| matches!(s.kind, SKind::Modal | SKind::Dim))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in stale {
+            self.destroy(id);
+        }
+        self.st.closing_modal = None;
+        crate::launcher::set_was_drawer(false);
+        crate::launcher::set_was_quick(false);
+        let out = self.focus_out();
+        let (w, h) = crate::launcher::QUICK_SIZE;
+        self.st.modal = Some(Modal::Launcher);
+        self.st.apps = icons::load_apps();
+        self.st.launcher.quick = true;
+        self.st.launcher.use_folders = false;
+        self.st.launcher.open(false, &self.st.apps, &self.st.niri.wins);
+        let r = crate::render::rise_of(&SKind::Modal, &self.st.set);
+        self.mk(SKind::Dim, &out, Layer::Overlay, "yami-dim", Anchor::all(), (0, 0), (0, 0, 0, 0), -1, KeyboardInteractivity::None);
+        self.mk(SKind::Modal, &out, Layer::Overlay, "yami-quick-launcher", Anchor::empty(), (w, h + r), (0, 0, 0, 0), -1, KeyboardInteractivity::Exclusive);
+    }
+
     pub fn toggle_modal(&mut self, m: Modal, clip: bool) {
         if self.st.locked {
             return;
         }
-        let same = self.st.modal == Some(m) && (m != Modal::Launcher || self.st.launcher.clip == clip);
-        if self.st.modal.is_some() && !same && m == Modal::Launcher && self.st.modal == Some(Modal::Launcher) {
+        let same = self.st.modal == Some(m) && (m != Modal::Launcher || (self.st.launcher.clip == clip && !self.st.launcher.quick));
+        if self.st.modal.is_some() && !same && m == Modal::Launcher && self.st.modal == Some(Modal::Launcher) && !self.st.launcher.quick {
             // переключение программы ↔ буфер без закрытия
             self.st.launcher.use_folders = self.st.set.launcher_layout == "float";
             self.st.launcher.set_mode(clip, &self.st.apps, &self.st.niri.wins);
@@ -51,6 +84,18 @@ impl App {
         if same {
             return;
         }
+        let stale: Vec<u32> = self
+            .surfs
+            .iter()
+            .filter(|(_, s)| matches!(s.kind, SKind::Modal | SKind::Dim))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in stale {
+            self.destroy(id);
+        }
+        self.st.closing_modal = None;
+        crate::launcher::set_was_drawer(false);
+        crate::launcher::set_was_quick(false);
         let out = self.focus_out();
         let (w, h) = match m {
             Modal::Launcher => launcher::size_for(&self.st.set, clip),
@@ -66,6 +111,7 @@ impl App {
         match m {
             Modal::Launcher => {
                 self.st.apps = icons::load_apps();
+                self.st.launcher.quick = false;
                 self.st.launcher.use_folders = self.st.set.launcher_layout == "float";
                 self.st.launcher.open(clip, &self.st.apps, &self.st.niri.wins);
                 if clip {

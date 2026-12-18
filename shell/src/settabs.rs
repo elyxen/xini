@@ -678,7 +678,47 @@ pub(crate) fn tab_look(ui: &mut Ui, st: &State, b: R) {
     } else {
         y += 34;
     }
-    let dim_lbl = if s.launcher_dim <= 0.005 { "Off".to_string() } else { format!("{:.0}%", s.launcher_dim * 100.0) };
+    ui.toggle(
+        R::new(b.x, y, b.w, 36),
+        "Quick Launcher",
+        "Keyboard-first slanted launcher bar (default Alt+Space)",
+        s.quick_launcher,
+        Act::SBool("quick_launcher"),
+    );
+    y += 42;
+    if s.quick_launcher {
+        let ql_key = crate::keys::BINDS
+            .iter()
+            .find(|kb| kb.id == "quick-launcher")
+            .map(|kb| crate::keys::key_of(s, kb))
+            .unwrap_or_else(|| "Alt+Space".to_string());
+        let ql_val = if ql_key.is_empty() { "None" } else { ql_key.as_str() };
+        opt_btn(
+            ui,
+            R::new(b.x, y, b.w, 26),
+            "Quick Launcher key",
+            ql_val,
+            Act::KeyRec("quick-launcher".to_string()),
+        );
+        y += 34;
+        ui.toggle(
+            R::new(b.x, y, b.w, 36),
+            "Quick Launcher blur",
+            "Frosted glass blur behind the slanted Quick Launcher panels",
+            s.quick_launcher_blur,
+            Act::SBool("quick_launcher_blur"),
+        );
+        y += 42;
+        ui.toggle(
+            R::new(b.x, y, b.w, 36),
+            "Quick Launcher skwd accent",
+            "Tint Quick Launcher accents with live skwd-wall color (off = monochrome)",
+            s.quick_launcher_accent,
+            Act::SBool("quick_launcher_accent"),
+        );
+        y += 42;
+    }
+        let dim_lbl = if s.launcher_dim <= 0.005 { "Off".to_string() } else { format!("{:.0}%", s.launcher_dim * 100.0) };
     ui.slider(
         R::new(b.x, y, b.w, 40),
         "Launcher dim",

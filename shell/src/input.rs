@@ -206,6 +206,19 @@ impl App {
                 if d.abs() < 0.01 {
                     return;
                 }
+                if matches!(self.surf_kind(sid), Some(SKind::Modal)) {
+                    let step = if d > 0.0 { 1 } else { -1 };
+                    if crate::launcher::quick_wheel_scroll(&mut self.st, x as f32, y as f32, step) {
+                        self.mark(sid);
+                        return;
+                    }
+                    if crate::launcher::filter_pill_scroll(&self.st, x as f32, y as f32, step)
+                        || crate::launcher::carousel_wheel_scroll(&self.st, x as f32, y as f32, step)
+                    {
+                        self.mark(sid);
+                        return;
+                    }
+                }
                 if let Some(z) = self.zone_at(sid, x, y) {
                     let d = if d > 0.0 { 1 } else { -1 };
                     // окно настроек: колесо листает вкладку, если есть куда (ползунки и числа под
@@ -222,6 +235,20 @@ impl App {
     }
 
     pub(crate) fn on_drag(&mut self, x: f64, y: f64) {
+        if let Some((sid, true)) = self.press.as_mut().map(|p| {
+            let is_sb = matches!(p.act, Act::LPage(_));
+            if is_sb && (x - p.x).abs() + (y - p.y).abs() > 3.0 {
+                p.moved = true;
+            }
+            (p.sid, is_sb)
+        }) {
+            if matches!(self.surf_kind(sid), Some(SKind::Modal))
+                && crate::launcher::quick_scrollbar_scrub(&mut self.st, y as f32)
+            {
+                self.mark(sid);
+                return;
+            }
+        }
         let Some(p) = self.press.as_mut() else { return };
         if (x - p.x).abs() + (y - p.y).abs() > 3.0 {
             p.moved = true;

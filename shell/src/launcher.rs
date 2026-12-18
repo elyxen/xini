@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const SIZE: (i32, i32) = (648, 478);
+pub const QUICK_SIZE: (i32, i32) = (832, 508);
 pub const GRID_SIZE: (i32, i32) = (780, 560);
 pub const GRID_COLS: usize = 8;
 pub const GRID_ROWS: usize = 4;
@@ -40,7 +41,7 @@ pub fn size_for(set: &config::Settings, clip: bool) -> (i32, i32) {
 }
 
 pub fn is_drawer(st: &State) -> bool {
-    if st.set.launcher_layout != "drawer" || st.launcher.clip {
+    if st.launcher.quick || st.set.launcher_layout != "drawer" || st.launcher.clip {
         return false;
     }
     let q = st.launcher.field.text.trim();
@@ -48,7 +49,7 @@ pub fn is_drawer(st: &State) -> bool {
 }
 
 pub fn is_grid(st: &State) -> bool {
-    if !matches!(st.set.launcher_layout.as_str(), "float" | "drawer") || st.launcher.clip {
+    if st.launcher.quick || !matches!(st.set.launcher_layout.as_str(), "float" | "drawer") || st.launcher.clip {
         return false;
     }
     let q = st.launcher.field.text.trim();
@@ -175,6 +176,8 @@ pub struct LState {
     pub cur: usize,
     pub scroll: usize,
     pub clip: bool,
+    pub quick: bool,
+    pub quick_tab: usize,
     pub clip_lines: Vec<String>,
     pub pins: Vec<Pin>,
     pub confirm_wipe: Option<Instant>,
@@ -316,6 +319,8 @@ impl LState {
         self.cur = 0;
         self.scroll = 0;
         self.clip = clip;
+        self.quick_tab = 0;
+        reset_quick_anim();
         self.confirm_wipe = None;
         self.counts = std::fs::read_to_string(config::state_dir().join("launch.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         self.folders = load_folders();
@@ -373,7 +378,7 @@ impl LState {
         }
     }
     pub fn keep_visible(&mut self) {
-        let vis = if self.is_yt_list() { 7 } else { ROWS };
+        let vis = if self.quick { 6 } else if self.is_yt_list() { 7 } else { ROWS };
         if self.cur < self.scroll {
             self.scroll = self.cur;
         }
@@ -552,6 +557,16 @@ impl LState {
                     }
                 }
             }
+        }
+        /* quick_tab_filter */
+        if self.quick && !self.clip && self.quick_tab != 0 {
+            let fidx = self.quick_tab.min(QUICK_PILL_COUNT - 1);
+            out = out
+                .into_iter()
+                .enumerate()
+                .filter(|(idx, it)| notch_matches_filter(it, *idx, fidx))
+                .map(|(_, it)| it)
+                .collect();
         }
         self.items = out;
         self.cur = self.cur.min(self.items.len().saturating_sub(1));
@@ -2440,6 +2455,81 @@ impl App {
                 }
                 return;
             }
+            /* quick_tab_keys */
+            Keysym::Right if l.quick && l.field.text.is_empty() => {
+                if l.quick_tab + 1 < QUICK_PILL_COUNT {
+                    l.quick_tab += 1;
+                    l.cur = 0;
+                    l.scroll = 0;
+                    l.refresh(&self.st.apps, &self.st.niri.wins);
+                    on_quick_tab_changed(l.quick_tab, 1.0);
+                } else {
+                    QUICK_ANIM.with(|cell| {
+                        let mut qs = cell.get();
+                        qs.pill_scroll_vel += 110.0;
+                        qs.last_at = Some(Instant::now());
+                        cell.set(qs);
+                    });
+                }
+            }
+            Keysym::Left if l.quick && l.field.text.is_empty() => {
+                if l.quick_tab > 0 {
+                    l.quick_tab -= 1;
+                    l.cur = 0;
+                    l.scroll = 0;
+                    l.refresh(&self.st.apps, &self.st.niri.wins);
+                    on_quick_tab_changed(l.quick_tab, -1.0);
+                } else {
+                    QUICK_ANIM.with(|cell| {
+                        let mut qs = cell.get();
+                        qs.pill_scroll_vel -= 110.0;
+                        qs.last_at = Some(Instant::now());
+                        cell.set(qs);
+                    });
+                }
+            }
+            Keysym::_1 if l.quick && self.mods.ctrl => {
+                l.quick_tab = 0;
+                l.cur = 0;
+                l.scroll = 0;
+                l.refresh(&self.st.apps, &self.st.niri.wins);
+                on_quick_tab_changed(0, -1.0);
+            }
+            Keysym::_2 if l.quick && self.mods.ctrl => {
+                l.quick_tab = 1;
+                l.cur = 0;
+                l.scroll = 0;
+                l.refresh(&self.st.apps, &self.st.niri.wins);
+                on_quick_tab_changed(1, 0.0);
+            }
+            Keysym::_3 if l.quick && self.mods.ctrl => {
+                l.quick_tab = 2;
+                l.cur = 0;
+                l.scroll = 0;
+                l.refresh(&self.st.apps, &self.st.niri.wins);
+                on_quick_tab_changed(2, 0.0);
+            }
+            Keysym::_4 if l.quick && self.mods.ctrl => {
+                l.quick_tab = 3;
+                l.cur = 0;
+                l.scroll = 0;
+                l.refresh(&self.st.apps, &self.st.niri.wins);
+                on_quick_tab_changed(3, 0.0);
+            }
+            Keysym::_5 if l.quick && self.mods.ctrl => {
+                l.quick_tab = 4;
+                l.cur = 0;
+                l.scroll = 0;
+                l.refresh(&self.st.apps, &self.st.niri.wins);
+                on_quick_tab_changed(4, 1.0);
+            }
+            Keysym::_6 if l.quick && self.mods.ctrl => {
+                l.quick_tab = 5;
+                l.cur = 0;
+                l.scroll = 0;
+                l.refresh(&self.st.apps, &self.st.niri.wins);
+                on_quick_tab_changed(5, 1.0);
+            }
             Keysym::Right if grid && l.field.text.is_empty() => {
                 l.cur = (l.cur + 1).min(n.saturating_sub(1));
             }
@@ -2481,12 +2571,43 @@ impl App {
                     l.cur = l.cur.saturating_sub(10);
                 }
             }
-            Keysym::Tab | Keysym::ISO_Left_Tab => {
-                let c = !l.clip;
-                l.set_mode(c, &self.st.apps, &self.st.niri.wins);
-                if c {
-                    load_clip(self.tx.clone());
+            Keysym::Tab => {
+                if l.quick {
+                    if n > 0 {
+                        l.cur = if self.mods.shift {
+                            if l.cur == 0 { n - 1 } else { l.cur - 1 }
+                        } else {
+                            (l.cur + 1) % n
+                        };
+                    }
+                } else {
+                    let c = !l.clip;
+                    l.set_mode(c, &self.st.apps, &self.st.niri.wins);
+                    if c {
+                        load_clip(self.tx.clone());
+                    }
                 }
+            }
+            Keysym::ISO_Left_Tab => {
+                if l.quick {
+                    if n > 0 {
+                        l.cur = if l.cur == 0 { n - 1 } else { l.cur - 1 };
+                    }
+                } else {
+                    let c = !l.clip;
+                    l.set_mode(c, &self.st.apps, &self.st.niri.wins);
+                    if c {
+                        load_clip(self.tx.clone());
+                    }
+                }
+            }
+            _ if l.quick && self.mods.ctrl && matches!(crate::keys::latin_letter(e), Some('J' | 'N')) => {
+                if n > 0 {
+                    l.cur = (l.cur + 1).min(n - 1);
+                }
+            }
+            _ if l.quick && self.mods.ctrl && matches!(crate::keys::latin_letter(e), Some('K' | 'P')) => {
+                l.cur = l.cur.saturating_sub(1);
             }
             Keysym::Delete if l.clip && l.field.cur == l.field.text.chars().count() => {
                 let c = l.cur;
@@ -2569,6 +2690,10 @@ pub fn term() -> String {
 
 
 pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
+    if st.launcher.quick {
+        draw_quick_launcher(ui, st, w, h);
+        return;
+    }
     let t = ui.t;
     let l = &st.launcher;
     let fullscreen = w > SIZE.0 + 180 && h > SIZE.1 + 100;
@@ -2819,7 +2944,7 @@ fn draw_grid(ui: &mut Ui, st: &State, area: R, _fr: R, _fx: i32) {
         if cur {
             ui.cv.fill(R::new(r.x + 2, r.y + 1, r.w - 4, 2), t.ember);
         }
-        ui.zone(r, Act::LRun(real_slot), Cur::Pointer);
+        ui.zone(r, Act::LRun(slot), Cur::Pointer);
 
         // Centered icon
         let iy = r.y + ((cell_h - icon_sz - 28) / 2).clamp(8, 16);
@@ -3824,8 +3949,7 @@ fn draw_cartridge_rack_stage(
         let p_end = (p_start + per_page).min(n);
 
         for slot in p_start..p_end {
-            let real_slot = pool[slot];
-        let Some(it) = l.items.get(real_slot) else { continue };
+            let Some(it) = l.items.get(slot) else { continue };
             let idx = slot - p_start;
             let col = (idx % cols) as i32;
             let row = (idx / cols) as i32;
@@ -3874,7 +3998,7 @@ fn draw_cartridge_rack_stage(
             draw_cartridge_module(ui, it, bay, cur, hov_amt, hov_k, smooth, jelly);
 
             if !anim_closing && page_idx == cur_page && p_delta.abs() < 0.35 {
-                ui.zone(bay, Act::LRun(real_slot), Cur::Pointer);
+                ui.zone(bay, Act::LRun(slot), Cur::Pointer);
             }
         }
     }
@@ -3909,6 +4033,7 @@ fn draw_cartridge_rack_stage(
 
 const NOTCH_CARD_COLS: usize = 7;
 
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct CarouselState {
     pos: f32,
@@ -4107,6 +4232,39 @@ pub fn carousel_drag_release(st: &State) -> bool {
         }
         cell.set(s);
         was_dragging
+    })
+}
+
+/// Smooth mouse-wheel horizontal scroll directly on the portrait card stage
+/// (completely decoupled from `l.cur` so mouse movement can NEVER slide the carousel).
+pub fn carousel_wheel_scroll(st: &State, mx: f32, my: f32, dir: i32) -> bool {
+    if !is_drawer(st) || !st.set.drawer_cards || st.set.drawer_layout != 1 || dir == 0 {
+        return false;
+    }
+    CAROUSEL_CAM.with(|cell| {
+        let mut s = cell.get();
+        if s.stage_r.w <= 0 || s.stage_r.h <= 0 {
+            return false;
+        }
+        let in_x = mx >= (s.stage_r.x - 12) as f32 && mx <= (s.stage_r.right() + 12) as f32;
+        let in_y = my >= (s.stage_r.y - 12) as f32 && my <= (s.stage_r.bottom() + 28) as f32;
+        if !in_x || !in_y {
+            return false;
+        }
+        if s.max_cam <= 0.0 {
+            return true;
+        }
+        let step = if dir > 0 { 1.35_f32 } else { -1.35_f32 };
+        let next = (s.target + step).clamp(0.0, s.max_cam);
+        if (next - s.target).abs() > 0.001 {
+            s.target = next;
+            s.vel = (s.vel + step * 3.8).clamp(-26.0, 26.0);
+        } else {
+            s.vel = (s.vel + step * 1.4).clamp(-8.0, 8.0);
+        }
+        s.last_at = Some(Instant::now());
+        cell.set(s);
+        true
     })
 }
 
@@ -4393,6 +4551,7 @@ fn notch_pill_color(it: &Item, active_k: f32) -> crate::gfx::C {
 fn rotated_glyph_6x8(ch: char) -> [u8; 8] {
     match ch {
         'A' => [0b001100, 0b011110, 0b110011, 0b110011, 0b111111, 0b111111, 0b110011, 0b110011],
+        'C' => [0b011110, 0b111111, 0b110000, 0b110000, 0b110000, 0b110000, 0b111111, 0b011110],
         'D' => [0b111100, 0b111110, 0b110011, 0b110011, 0b110011, 0b110011, 0b111110, 0b111100],
         'E' => [0b111111, 0b111111, 0b110000, 0b111110, 0b111110, 0b110000, 0b111111, 0b111111],
         'G' => [0b011110, 0b111111, 0b110000, 0b110111, 0b110111, 0b110011, 0b111111, 0b011110],
@@ -4400,6 +4559,7 @@ fn rotated_glyph_6x8(ch: char) -> [u8; 8] {
         'L' => [0b110000, 0b110000, 0b110000, 0b110000, 0b110000, 0b110000, 0b111111, 0b111111],
         'M' => [0b110011, 0b111111, 0b111111, 0b110011, 0b110011, 0b110011, 0b110011, 0b110011],
         'N' => [0b110011, 0b111011, 0b111111, 0b111111, 0b110111, 0b110011, 0b110011, 0b110011],
+        'P' => [0b111110, 0b111111, 0b110011, 0b111111, 0b111110, 0b110000, 0b110000, 0b110000],
         'R' => [0b111110, 0b111111, 0b110011, 0b111110, 0b111110, 0b110011, 0b110011, 0b110011],
         'S' => [0b011110, 0b111111, 0b110000, 0b011110, 0b001111, 0b000011, 0b111111, 0b011110],
         'T' => [0b111111, 0b111111, 0b001100, 0b001100, 0b001100, 0b001100, 0b001100, 0b001100],
@@ -4487,12 +4647,20 @@ const FILTER_PILL_LABELS: [&str; FILTER_PILL_COUNT] = [
     "SYS",
     "UTIL",
 ];
+const FILTER_PILL_H: i32 = 60;
+const FILTER_PILL_GAP: i32 = 6;
+const FILTER_PILL_STEP: i32 = FILTER_PILL_H + FILTER_PILL_GAP;
 
 #[derive(Clone, Copy)]
 struct FilterPillState {
     filter_idx: usize,
     pos: f32,
     vel: f32,
+    scroll: f32,
+    scroll_target: f32,
+    scroll_vel: f32,
+    max_scroll: f32,
+    rail_r: R,
     last_at: Option<Instant>,
     last_n: usize,
     init: bool,
@@ -4504,6 +4672,11 @@ impl FilterPillState {
             filter_idx: 0,
             pos: 0.0,
             vel: 0.0,
+            scroll: 0.0,
+            scroll_target: 0.0,
+            scroll_vel: 0.0,
+            max_scroll: 0.0,
+            rail_r: R::new(0, 0, 0, 0),
             last_at: None,
             last_n: 0,
             init: false,
@@ -4528,6 +4701,33 @@ fn notch_matches_filter(it: &Item, idx: usize, filter_idx: usize) -> bool {
     }
 }
 
+fn filter_pill_accent(fi: usize) -> crate::gfx::C {
+    match fi {
+        0 => crate::gfx::C::hex(0xf4f4f6), // APPS   - Crisp White
+        1 => crate::gfx::C::hex(0x38bdf8), // RECENT - Sky Cyan
+        2 => crate::gfx::C::hex(0x10b981), // GAMES  - Emerald Green
+        3 => crate::gfx::C::hex(0xb882ff), // MEDIA  - Vivid Violet
+        4 => crate::gfx::C::hex(0xf59e0b), // SYS    - Warm Amber
+        _ => crate::gfx::C::hex(0xf96b85), // UTIL   - Coral Rose
+    }
+}
+
+fn filter_pill_blend_accent(pos: f32) -> crate::gfx::C {
+    let clamped = pos.clamp(0.0, (FILTER_PILL_COUNT - 1) as f32);
+    let i0 = clamped.floor() as usize;
+    let i1 = (i0 + 1).min(FILTER_PILL_COUNT - 1);
+    let frac = clamped - i0 as f32;
+    filter_pill_accent(i0).lerp(filter_pill_accent(i1), frac)
+}
+
+fn filter_pill_center_scroll(fi: usize, rail_h: i32, max_scroll: f32) -> f32 {
+    if max_scroll <= 0.0 || rail_h <= 0 {
+        return 0.0;
+    }
+    let center_y = fi as f32 * FILTER_PILL_STEP as f32 + FILTER_PILL_H as f32 * 0.5;
+    (center_y - rail_h as f32 * 0.5).clamp(0.0, max_scroll)
+}
+
 fn draw_pill_capsule_fill(ui: &mut Ui, r: R, c: crate::gfx::C) {
     if r.w <= 2 || r.h <= 2 || c.a() == 0 {
         return;
@@ -4544,11 +4744,40 @@ fn draw_pill_capsule_outline(ui: &mut Ui, r: R, thick: i32, c: crate::gfx::C) {
     ui.cv.rounded_outline(r, rad, thick.max(1), c);
 }
 
+/// Draw crisp 90-deg counter-clockwise rotated bold uppercase text centered inside a vertical pill.
+fn draw_vertical_pill_rotated_text(ui: &mut Ui, pr: R, label: &str, c: crate::gfx::C) {
+    let count = label.chars().count() as i32;
+    if count == 0 || c.a() == 0 {
+        return;
+    }
+    let gw = 6_i32;
+    let gh = 8_i32;
+    let gap = 2_i32;
+    let text_h = count * gw + (count - 1) * gap;
+    let ox = pr.x + (pr.w - gh) / 2;
+    let oy_bot = pr.y + (pr.h + text_h) / 2;
+
+    for (i, ch) in label.chars().enumerate() {
+        let rows = rotated_glyph_6x8(ch);
+        let ch_bot_y = oy_bot - 1 - (i as i32) * (gw + gap);
+        for (gy, &bits) in rows.iter().enumerate() {
+            for gx in 0..gw {
+                if (bits >> (5 - gx)) & 1 != 0 {
+                    let px = ox + gy as i32;
+                    let py = ch_bot_y - gx;
+                    ui.cv.fill(R::new(px, py, 1, 1), c);
+                }
+            }
+        }
+    }
+}
+
 pub fn select_carousel_filter(fidx: usize) {
     let clamped = fidx.min(FILTER_PILL_COUNT - 1);
     FILTER_PILL_STATE.with(|cell| {
         let mut fs = cell.get();
         fs.filter_idx = clamped;
+        fs.scroll_target = filter_pill_center_scroll(clamped, fs.rail_r.h, fs.max_scroll);
         fs.last_at = Some(Instant::now());
         fs.init = true;
         cell.set(fs);
@@ -4562,6 +4791,55 @@ pub fn select_carousel_filter(fidx: usize) {
         cs.last_at = Some(Instant::now());
         cell.set(cs);
     });
+}
+
+/// Handle mouse-wheel scrolling directly over the compact vertical filter pill rail.
+/// Returns `true` when the pointer is over the pill rail so scrolling smoothly cycles & animates
+/// the vertical pills without scrolling the app cards behind it.
+pub fn filter_pill_scroll(st: &State, mx: f32, my: f32, dir: i32) -> bool {
+    if !is_drawer(st) || !st.set.drawer_cards || st.set.drawer_layout != 1 || dir == 0 {
+        return false;
+    }
+    let mut switched = false;
+    let handled = FILTER_PILL_STATE.with(|cell| {
+        let mut fs = cell.get();
+        if fs.rail_r.w <= 0 || fs.rail_r.h <= 0 {
+            return false;
+        }
+        let in_x = mx >= (fs.rail_r.x - 6) as f32 && mx <= (fs.rail_r.right() + 8) as f32;
+        let in_y = my >= (fs.rail_r.y - 6) as f32 && my <= (fs.rail_r.bottom() + 6) as f32;
+        if !in_x || !in_y {
+            return false;
+        }
+        let step = if dir > 0 { 1_isize } else { -1_isize };
+        let next = (fs.filter_idx as isize + step).clamp(0, (FILTER_PILL_COUNT - 1) as isize) as usize;
+        if next != fs.filter_idx {
+            fs.filter_idx = next;
+            fs.scroll_target = filter_pill_center_scroll(next, fs.rail_r.h, fs.max_scroll);
+            fs.vel += step as f32 * 4.5;
+            fs.scroll_vel += step as f32 * 220.0;
+            switched = true;
+        } else {
+            // Subtle tactile spring bounce when already at the top/bottom pill
+            fs.scroll_vel += step as f32 * 110.0;
+        }
+        fs.last_at = Some(Instant::now());
+        fs.init = true;
+        cell.set(fs);
+        true
+    });
+    if switched {
+        CAROUSEL_CAM.with(|cell| {
+            let mut cs = cell.get();
+            cs.pos = 0.0;
+            cs.target = 0.0;
+            cs.vel = 0.0;
+            cs.last_lcur = 0;
+            cs.last_at = Some(Instant::now());
+            cell.set(cs);
+        });
+    }
+    handled
 }
 
 /// Draw one Crack-Free Exact-SDF Portrait Card matching `image_a43903.png` (W/H = 0.5806):
@@ -4904,7 +5182,7 @@ fn draw_notch_cards_stage(
     }
 
     let smooth = st.set.smooth_anim();
-    let (active_filter, pill_pos) = FILTER_PILL_STATE.with(|cell| {
+    let (active_filter, pill_pos, pill_scroll) = FILTER_PILL_STATE.with(|cell| {
         let mut fs = cell.get();
         let now = Instant::now();
         let reset = !fs.init || fs.last_n != n || (!anim_closing && animating && raw_t < 0.08);
@@ -4914,29 +5192,48 @@ fn draw_notch_cards_stage(
             fs.last_at = Some(now);
             fs.init = true;
             cell.set(fs);
-            return (0usize, 0.0_f32);
+            return (0usize, 0.0_f32, 0.0_f32);
         }
         let dt = fs
             .last_at
             .map(|at| at.elapsed().as_secs_f32().clamp(0.001, 0.045))
             .unwrap_or(0.016);
         let speed = st.set.anim_speed.clamp(0.25, 2.5);
+
+        // Smooth spring animation for active pill highlight (`pos`)
         let tgt = fs.filter_idx as f32;
         let delta = tgt - fs.pos;
-        if delta.abs() < 0.003 && fs.vel.abs() < 0.01 {
+        if delta.abs() < 0.002 && fs.vel.abs() < 0.008 {
             fs.pos = tgt;
             fs.vel = 0.0;
         } else {
-            let rate = 16.0 / speed;
-            let step = 1.0 - (-rate * dt).exp();
-            fs.pos += delta * step;
-            fs.vel = (delta * rate).clamp(-35.0, 35.0);
+            let k = 220.0 / (speed * speed);
+            let damp = 21.0 / speed;
+            let acc = k * delta - damp * fs.vel;
+            fs.vel += acc * dt;
+            fs.pos = (fs.pos + fs.vel * dt).clamp(-0.35, (FILTER_PILL_COUNT - 1) as f32 + 0.35);
             ui.anim = true;
         }
+
+        // Smooth spring animation for vertical pill rail scroll (`scroll`)
+        fs.scroll_target = fs.scroll_target.clamp(0.0, fs.max_scroll.max(0.0));
+        let sdelta = fs.scroll_target - fs.scroll;
+        if sdelta.abs() < 0.25 && fs.scroll_vel.abs() < 0.6 {
+            fs.scroll = fs.scroll_target;
+            fs.scroll_vel = 0.0;
+        } else {
+            let sk = 190.0 / (speed * speed);
+            let sdamp = 22.0 / speed;
+            let sacc = sk * sdelta - sdamp * fs.scroll_vel;
+            fs.scroll_vel += sacc * dt;
+            fs.scroll = (fs.scroll + fs.scroll_vel * dt).clamp(-18.0, fs.max_scroll.max(0.0) + 18.0);
+            ui.anim = true;
+        }
+
         fs.last_n = n;
         fs.last_at = Some(now);
         cell.set(fs);
-        (fs.filter_idx, fs.pos)
+        (fs.filter_idx, fs.pos, fs.scroll)
     });
 
     let filtered_slots: Vec<usize> = (0..n)
@@ -4949,8 +5246,8 @@ fn draw_notch_cards_stage(
     };
     let n = pool.len();
 
-    let rail_pill_w = 74_i32;
-    let rail_pill_gap_l = 10_i32;
+    let rail_pill_w = 30_i32;
+    let rail_pill_gap_l = 8_i32;
 
     // 1. Edge-to-Edge Exact 0.5806 W/H Portrait Card Geometry (uses full left/right drawer width!)
     const REF_RATIO: f32 = 209.0 / 360.0;
@@ -4995,30 +5292,9 @@ fn draw_notch_cards_stage(
             .then_with(|| a.cmp(&b))
     });
 
-    // Pre-check which card slot the pointer is already hovering (never auto-slide on hover!)
-    let pre_cam = CAROUSEL_CAM.with(|cell| cell.get().pos.clamp(0.0, max_cam));
-    let pre_first = (pre_cam.floor() as isize - 1).max(0) as usize;
-    let pre_last = (pre_cam.ceil() as isize + cols as isize).min(n as isize - 1) as usize;
-    let pre_hov_wide = if !anim_closing {
-        let mut found = None;
-        for disp in pre_first..=pre_last {
-            let slot = order[disp];
-            let vp = disp as f32 - pre_cam;
-            if vp < -0.45 || vp > (vis_cnt as f32 - 0.55) {
-                continue;
-            }
-            let cx = ox + (vp * pitch).round() as i32;
-            if ui.hover(R::new(cx - gap_x / 2, oy - 10, card_w + gap_x, card_h + 20)) {
-                found = Some(slot);
-                break;
-            }
-        }
-        found
-    } else {
-        None
-    };
-
     // 2. Finite Clamped Momentum Camera (`CAROUSEL_CAM` — strictly bounded `0.0 ..= max_cam`)
+    // Completely decoupled from `l.cur` / mouse-hover: ONLY mouse drag, scrub-bar drag, wheel scroll,
+    // filter switch, or star-click promotion can move the camera.
     let (cam, _cam_vel, is_dragging) = CAROUSEL_CAM.with(|cell| {
         let mut s = cell.get();
         let now = Instant::now();
@@ -5032,6 +5308,7 @@ fn draw_notch_cards_stage(
                 cell.set(CarouselState::initial());
             } else {
                 s.pressing = false;
+                s.scrubbing = false;
                 s.dragging = false;
                 cell.set(s);
             }
@@ -5039,51 +5316,17 @@ fn draw_notch_cards_stage(
         }
 
         if !smooth || reset_now {
-            let init_pos = if can_scroll {
-                (l.cur as f32).clamp(0.0, max_cam)
-            } else {
-                0.0
-            };
             s = CarouselState::initial();
-            s.pos = init_pos;
-            s.target = init_pos;
+            s.pos = 0.0;
+            s.target = 0.0;
             s.last_at = Some(now);
             s.last_n = n;
-            s.last_lcur = l.cur;
             s.init = true;
             s.stage_r = stage_r;
             s.pitch = pitch;
             s.max_cam = max_cam;
             cell.set(s);
-            return (s.pos, 0.0, false);
-        }
-
-        // Sync ONLY genuine wheel/keyboard/scrub-bar changes (NEVER auto-slide on mouse hover!)
-        if l.cur != s.last_lcur && !s.dragging {
-            let hover_caused = pre_hov_wide == Some(l.cur);
-            if !hover_caused {
-                let step = l.cur as isize - s.last_lcur as isize;
-                if !can_scroll {
-                    s.target = 0.0;
-                } else if step.abs() == 1 {
-                    let disp_cur = order.iter().position(|&idx| idx == l.cur).unwrap_or(0) as f32;
-                    let win_end = s.target + (cols.saturating_sub(1)) as f32;
-                    if disp_cur < s.target {
-                        s.target = disp_cur.clamp(0.0, max_cam);
-                    } else if disp_cur > win_end {
-                        s.target = (disp_cur - (cols.saturating_sub(1)) as f32).clamp(0.0, max_cam);
-                    }
-                } else if l.cur == 0 {
-                    s.target = 0.0;
-                } else if l.cur + 1 >= n {
-                    s.target = max_cam;
-                } else if step.abs() <= 4 {
-                    s.target = (s.target + step as f32).clamp(0.0, max_cam);
-                } else {
-                    s.target = (l.cur as f32).clamp(0.0, max_cam);
-                }
-            }
-            s.last_lcur = l.cur;
+            return (0.0, 0.0, false);
         }
 
         if s.dragging {
@@ -5192,7 +5435,8 @@ fn draw_notch_cards_stage(
 
     for disp in first_disp..=last_disp {
         let slot = order[disp];
-        let Some(it) = l.items.get(slot) else { continue };
+        let real_slot = pool[slot];
+        let Some(it) = l.items.get(real_slot) else { continue };
         let vp = disp as f32 - cam;
 
         let edge_alpha = if !can_scroll {
@@ -5347,6 +5591,130 @@ fn draw_notch_cards_stage(
             );
         }
     }
+    // Draw compact vertical right-edge filter pill rail (rotated text + smooth scroll animation)
+    if !anim_closing {
+        let pill_w_act = 24_i32;
+        let pill_w_idle = 22_i32;
+        let total_stack_h = FILTER_PILL_COUNT as i32 * FILTER_PILL_H
+            + (FILTER_PILL_COUNT as i32 - 1) * FILTER_PILL_GAP;
+        let rail_clip_r = R::new(
+            drawer.right() - pad_x - rail_pill_w,
+            oy,
+            rail_pill_w,
+            card_h.max(48),
+        );
+        let max_scroll_px = (total_stack_h - rail_clip_r.h).max(0) as f32;
+
+        FILTER_PILL_STATE.with(|cell| {
+            let mut fs = cell.get();
+            fs.rail_r = rail_clip_r;
+            fs.max_scroll = max_scroll_px;
+            let desired = filter_pill_center_scroll(fs.filter_idx, rail_clip_r.h, max_scroll_px);
+            if (fs.scroll_target - desired).abs() > 0.5 && fs.scroll_vel.abs() < 1.0 {
+                fs.scroll_target = desired;
+            }
+            cell.set(fs);
+        });
+
+        let scroll_off = pill_scroll.round() as i32;
+        let content_top = if max_scroll_px <= 0.0 {
+            rail_clip_r.y + (rail_clip_r.h - total_stack_h).max(0) / 2
+        } else {
+            rail_clip_r.y - scroll_off
+        };
+        let rail_cx = rail_clip_r.x + (rail_clip_r.w - 4) / 2;
+
+        let white_c = crate::gfx::C::hex(0xffffff);
+        let ink_c = crate::gfx::C::hex(0x090a0f);
+        let base_bg = crate::gfx::C::hex(if t.light { 0xf4f4f6 } else { 0x121216 });
+
+        ui.cv.push_clip(rail_clip_r);
+
+        // 1. Sliding active vertical pill capsule (smoothly interpolates position & category accent)
+        let act_y = content_top + (pill_pos * FILTER_PILL_STEP as f32).round() as i32;
+        let act_r = R::new(rail_cx - pill_w_act / 2, act_y, pill_w_act, FILTER_PILL_H);
+        let act_accent = filter_pill_blend_accent(pill_pos);
+        ui.cv.opacity = frame_alpha;
+        draw_pill_capsule_fill(ui, R::new(act_r.x + 1, act_r.y + 2, act_r.w, act_r.h), ink_c.alpha(0.55));
+        draw_pill_capsule_fill(ui, act_r, act_accent.alpha(0.95));
+        draw_pill_capsule_outline(ui, act_r, 1, ink_c.alpha(0.92));
+
+        // 2. Individual compact vertical pills with 90-deg rotated text & edge fade while scrolling
+        for (fi, &lbl) in FILTER_PILL_LABELS.iter().enumerate() {
+            let py = content_top + fi as i32 * FILTER_PILL_STEP;
+            let p_bot = py + FILTER_PILL_H;
+            if p_bot < rail_clip_r.y - 4 || py > rail_clip_r.bottom() + 4 {
+                continue;
+            }
+            let vis_top = py.max(rail_clip_r.y);
+            let vis_bot = p_bot.min(rail_clip_r.bottom());
+            let vis_h = (vis_bot - vis_top).max(0);
+            let edge_k = (vis_h as f32 / (FILTER_PILL_H as f32 * 0.45)).clamp(0.18, 1.0);
+
+            let is_act = fi == active_filter;
+            let hit_r = R::new(rail_clip_r.x, vis_top, rail_clip_r.w, vis_h.max(1));
+            let is_hov = vis_h >= 12 && ui.hover(hit_r);
+
+            // Subtle curve offset: active/hovered pill nudges 1px inward cleanly
+            let w_p = if is_act {
+                pill_w_act
+            } else if is_hov {
+                pill_w_act
+            } else {
+                pill_w_idle
+            };
+            let pr = R::new(rail_cx - w_p / 2, py, w_p, FILTER_PILL_H);
+            ui.cv.opacity = (frame_alpha * edge_k).clamp(0.0, 1.0);
+
+            if !is_act {
+                draw_pill_capsule_fill(
+                    ui,
+                    pr,
+                    base_bg
+                        .lerp(t.surface_hi, if is_hov { 0.55 } else { 0.22 })
+                        .alpha(if t.light { 0.84 } else { 0.78 }),
+                );
+                let border_c = if is_hov {
+                    filter_pill_accent(fi).alpha(0.88)
+                } else {
+                    t.border.alpha(0.58)
+                };
+                draw_pill_capsule_outline(ui, pr, 1, border_c);
+            }
+
+            let txt_c = if is_act {
+                ink_c.alpha(0.96)
+            } else if is_hov {
+                white_c.alpha(0.96)
+            } else if t.light {
+                t.text.fade(0.86)
+            } else {
+                white_c.alpha(0.72)
+            };
+            draw_vertical_pill_rotated_text(ui, pr, lbl, txt_c);
+
+            if vis_h >= 12 {
+                ui.zone(hit_r, Act::LFilter(fi), Cur::Pointer);
+            }
+        }
+
+        ui.cv.pop_clip();
+
+        // 3. Subtle 2px vertical scroll indicator on the far right edge when pills scroll
+        if max_scroll_px > 1.0 {
+            ui.cv.opacity = frame_alpha * 0.75;
+            let bar_x = drawer.right() - pad_x - 2;
+            let bar_y = rail_clip_r.y + 8;
+            let bar_h = (rail_clip_r.h - 16).max(24);
+            ui.cv.fill(R::new(bar_x, bar_y, 2, bar_h), t.border.alpha(0.32));
+            let thumb_h = ((bar_h as f32 * (rail_clip_r.h as f32 / total_stack_h as f32)).round() as i32)
+                .clamp(16, bar_h);
+            let frac = (pill_scroll / max_scroll_px).clamp(0.0, 1.0);
+            let thumb_y = bar_y + ((bar_h - thumb_h) as f32 * frac).round() as i32;
+            ui.cv.fill(R::new(bar_x, thumb_y, 2, thumb_h), filter_pill_blend_accent(pill_pos).alpha(0.85));
+        }
+    }
+
     ui.cv.opacity = 1.0;
 }
 
@@ -5675,7 +6043,7 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
             ui.cv.pxbox(r, &BoxStyle::new(crate::theme::CLEAR, t.border));
         }
         if !anim_closing {
-            ui.zone(r, Act::LRun(real_slot), Cur::Pointer);
+            ui.zone(r, Act::LRun(slot), Cur::Pointer);
         }
 
         let hov_lift = if smooth {
@@ -5751,4 +6119,1383 @@ fn draw_bottom_drawer(ui: &mut Ui, st: &State, w: i32, h: i32) {
         }
     }
     ui.cv.opacity = 1.0;
+}
+
+
+// ── Quick Launcher (Smooth SDF anti-aliased slanted monochrome + 6 scrollable pills) ──
+const QUICK_PILL_COUNT: usize = 6;
+const QUICK_PILL_LABELS: [&str; QUICK_PILL_COUNT] = [
+    "APPS",
+    "RECENT",
+    "GAMES",
+    "MEDIA",
+    "SYS",
+    "UTIL",
+];
+const QUICK_PILL_W: i32 = 102;
+const QUICK_PILL_H: i32 = 28;
+const QUICK_PILL_GAP: i32 = 10;
+const QUICK_PILL_STEP: i32 = QUICK_PILL_W + QUICK_PILL_GAP;
+
+#[derive(Clone, Copy)]
+struct QuickAnimState {
+    sel_y: f32,
+    sel_vel: f32,
+    pill_pos: f32,
+    pill_vel: f32,
+    pill_scroll: f32,
+    pill_scroll_target: f32,
+    pill_scroll_vel: f32,
+    pill_max_scroll: f32,
+    pill_clip_r: R,
+    list_r: R,
+    sb_pos: f32,
+    sb_vel: f32,
+    sb_top: f32,
+    sb_h: f32,
+    sb_vis: usize,
+    open_at: Option<Instant>,
+    tab_at: Option<Instant>,
+    last_at: Option<Instant>,
+    init: bool,
+}
+
+impl QuickAnimState {
+    const fn initial() -> Self {
+        Self {
+            sel_y: 0.0,
+            sel_vel: 0.0,
+            pill_pos: 0.0,
+            pill_vel: 0.0,
+            pill_scroll: 0.0,
+            pill_scroll_target: 0.0,
+            pill_scroll_vel: 0.0,
+            pill_max_scroll: 0.0,
+            pill_clip_r: R::new(0, 0, 0, 0),
+            list_r: R::new(0, 0, 0, 0),
+            sb_pos: 0.0,
+            sb_vel: 0.0,
+            sb_top: 0.0,
+            sb_h: 0.0,
+            sb_vis: 6,
+            open_at: None,
+            tab_at: None,
+            last_at: None,
+            init: false,
+        }
+    }
+}
+
+thread_local! {
+    static QUICK_ANIM: std::cell::Cell<QuickAnimState> =
+        const { std::cell::Cell::new(QuickAnimState::initial()) };
+    static QUICK_MODAL_ANIM: std::cell::Cell<(f32, bool)> =
+        const { std::cell::Cell::new((1.0, false)) };
+    static WAS_QUICK_MODAL: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static QUICK_LOOP_EPOCH: Instant = Instant::now();
+}
+
+pub fn is_quick(st: &State) -> bool {
+    st.launcher.quick && !st.launcher.clip
+}
+
+pub fn set_quick_anim(t: f32, closing: bool) {
+    QUICK_MODAL_ANIM.with(|c| c.set((t.clamp(0.0, 1.0), closing)));
+}
+
+pub fn set_was_quick(on: bool) {
+    WAS_QUICK_MODAL.with(|c| c.set(on));
+}
+
+pub fn was_quick() -> bool {
+    WAS_QUICK_MODAL.with(|c| c.get())
+}
+
+fn quick_pill_center_scroll(fi: usize, vp_w: i32, max_scroll: f32) -> f32 {
+    if max_scroll <= 0.0 || vp_w <= 0 {
+        return 0.0;
+    }
+    let cx = fi as f32 * QUICK_PILL_STEP as f32 + QUICK_PILL_W as f32 * 0.5;
+    (cx - vp_w as f32 * 0.5).clamp(0.0, max_scroll)
+}
+
+fn reset_quick_anim() {
+    QUICK_ANIM.with(|cell| {
+        let mut qs = QuickAnimState::initial();
+        let now = Instant::now();
+        qs.open_at = Some(now);
+        qs.tab_at = Some(now);
+        cell.set(qs);
+    });
+}
+
+fn on_quick_tab_changed(idx: usize, impulse: f32) {
+    let clamped = idx.min(QUICK_PILL_COUNT - 1);
+    QUICK_ANIM.with(|cell| {
+        let mut qs = cell.get();
+        qs.pill_scroll_target = quick_pill_center_scroll(clamped, qs.pill_clip_r.w, qs.pill_max_scroll);
+        qs.pill_vel += impulse * 4.5;
+        qs.pill_scroll_vel += impulse * 180.0;
+        qs.sb_pos = 0.0;
+        qs.sb_vel = 0.0;
+        qs.tab_at = Some(Instant::now());
+        qs.last_at = Some(Instant::now());
+        cell.set(qs);
+    });
+}
+
+pub fn select_quick_pill(st: &mut State, fidx: usize) {
+    let next = fidx.min(QUICK_PILL_COUNT - 1);
+    let dir = if next > st.launcher.quick_tab {
+        1.0
+    } else if next < st.launcher.quick_tab {
+        -1.0
+    } else {
+        0.0
+    };
+    st.launcher.quick_tab = next;
+    st.launcher.cur = 0;
+    st.launcher.scroll = 0;
+    st.launcher.refresh(&st.apps, &st.niri.wins);
+    on_quick_tab_changed(next, dir);
+}
+
+/// Mouse-wheel scrolling inside Quick Launcher:
+/// - Over the top pill strip: cycles & spring-scrolls the 6 drawer filter pills
+/// - Over the app list: smoothly scrolls & glides selection through visible apps
+pub fn quick_wheel_scroll(st: &mut State, mx: f32, my: f32, dir: i32) -> bool {
+    if !is_quick(st) || dir == 0 {
+        return false;
+    }
+    let (over_pills, over_list) = QUICK_ANIM.with(|cell| {
+        let qs = cell.get();
+        let p = qs.pill_clip_r.w > 0
+            && mx >= (qs.pill_clip_r.x - 10) as f32
+            && mx <= (qs.pill_clip_r.right() + 10) as f32
+            && my >= (qs.pill_clip_r.y - 10) as f32
+            && my <= (qs.pill_clip_r.bottom() + 14) as f32;
+        let l = qs.list_r.w > 0
+            && mx >= (qs.list_r.x - 10) as f32
+            && mx <= (qs.list_r.right() + 10) as f32
+            && my >= (qs.list_r.y - 8) as f32
+            && my <= (qs.list_r.bottom() + 10) as f32;
+        (p, l)
+    });
+
+    if over_pills {
+        let step = if dir > 0 { 1_isize } else { -1_isize };
+        let cur = st.launcher.quick_tab.min(QUICK_PILL_COUNT - 1);
+        let next = (cur as isize + step).clamp(0, (QUICK_PILL_COUNT - 1) as isize) as usize;
+        if next != cur {
+            st.launcher.quick_tab = next;
+            st.launcher.cur = 0;
+            st.launcher.scroll = 0;
+            st.launcher.refresh(&st.apps, &st.niri.wins);
+            on_quick_tab_changed(next, step as f32);
+        } else {
+            // Subtle tactile spring bounce at the ends of the pill strip
+            QUICK_ANIM.with(|cell| {
+                let mut qs = cell.get();
+                qs.pill_scroll_vel += step as f32 * 130.0;
+                qs.last_at = Some(Instant::now());
+                cell.set(qs);
+            });
+        }
+        return true;
+    }
+
+    if over_list {
+        let n = st.launcher.items.len();
+        if n > 0 {
+            if dir > 0 {
+                st.launcher.cur = (st.launcher.cur + 1).min(n - 1);
+            } else {
+                st.launcher.cur = st.launcher.cur.saturating_sub(1);
+            }
+            st.launcher.keep_visible();
+        }
+        return true;
+    }
+    false
+}
+
+/// Jump directly to an app index when clicking the Quick Launcher slanted pill scrollbar track.
+pub fn quick_scrollbar_jump(st: &mut State, idx: usize) {
+    let n = st.launcher.items.len();
+    if n == 0 {
+        return;
+    }
+    let target = idx.min(n - 1);
+    st.launcher.cur = target;
+    let vis = QUICK_ANIM.with(|c| c.get().sb_vis).max(1);
+    if n > vis {
+        st.launcher.scroll = target.saturating_sub(vis / 2).min(n - vis);
+    } else {
+        st.launcher.scroll = 0;
+    }
+}
+
+/// Continuously scrub `l.cur` and `l.scroll` while dragging the Quick Launcher slanted pill scrollbar.
+pub fn quick_scrollbar_scrub(st: &mut State, my: f32) -> bool {
+    if !is_quick(st) {
+        return false;
+    }
+    let n = st.launcher.items.len();
+    if n <= 1 {
+        return false;
+    }
+    let (sb_top, sb_h, vis) = QUICK_ANIM.with(|c| {
+        let qs = c.get();
+        (qs.sb_top, qs.sb_h, qs.sb_vis.max(1))
+    });
+    if sb_h <= 4.0 {
+        return false;
+    }
+    let frac = ((my - sb_top) / sb_h).clamp(0.0, 1.0);
+    let idx = (frac * (n - 1) as f32).round() as usize;
+    st.launcher.cur = idx.min(n - 1);
+    if n > vis {
+        st.launcher.scroll = st.launcher.cur.saturating_sub(vis / 2).min(n - vis);
+    } else {
+        st.launcher.scroll = 0;
+    }
+    QUICK_ANIM.with(|cell| {
+        let mut qs = cell.get();
+        qs.sb_pos = frac;
+        qs.sb_vel = 0.0;
+        qs.last_at = Some(Instant::now());
+        cell.set(qs);
+    });
+    true
+}
+
+/// Smooth pure-monochrome loop (pure white -> bright silver -> cool slate -> bright silver).
+/// Push coalesced 1px-accurate slanted blur slices strictly inside the outer border
+/// so Niri's `ext-background-effect` fills right up to the frame without corner bleed.
+fn push_ql_slant_blur(ui: &mut Ui, top_x: f32, y: i32, w: f32, h: i32, slope: f32) {
+    let inset = 2.2_f32;
+    let bw = (w - inset * 2.0).floor() as i32;
+    if h <= 6 || bw <= 4 {
+        return;
+    }
+    let y_start = 2_i32;
+    let y_end = h - 2;
+    let mut run_y = y_start;
+    let mut run_lx = (top_x - (y_start as f32 + 0.5) * slope + inset).ceil() as i32;
+    for dy in (y_start + 1)..y_end {
+        let lx = (top_x - (dy as f32 + 0.5) * slope + inset).ceil() as i32;
+        if lx != run_lx {
+            ui.cv.blur.push(R::new(run_lx + ui.cv.ox, y + run_y + ui.cv.oy, bw, dy - run_y));
+            run_y = dy;
+            run_lx = lx;
+        }
+    }
+    if y_end > run_y {
+        ui.cv.blur.push(R::new(run_lx + ui.cv.ox, y + run_y + ui.cv.oy, bw, y_end - run_y));
+    }
+}
+
+/// Resolve Quick Launcher's optional `skwd-wall` wallpaper accent color.
+/// Returns `None` when disabled (pure monochrome) or `Some((accent, on_accent))` when enabled.
+fn quick_skwd_accent(st: &State) -> Option<(crate::gfx::C, crate::gfx::C)> {
+    if !st.set.quick_launcher_accent {
+        return None;
+    }
+    let raw = crate::skwd::live_accent(st)
+        .map(|rgb| crate::gfx::C(0xff000000 | rgb))
+        .unwrap_or(st.t.red);
+    let (r, g, b) = raw.rgbf();
+    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    // Lift very dark wallpaper accents slightly so borders, dots & pills stay legible on obsidian
+    let acc = if luma < 0.32 {
+        raw.lerp(crate::gfx::C::hex(0xffffff), ((0.38 - luma) * 1.15).clamp(0.16, 0.50))
+    } else {
+        raw
+    };
+    let (ar, ag, ab) = acc.rgbf();
+    let aluma = 0.299 * ar + 0.587 * ag + 0.114 * ab;
+    let on_acc = if aluma > 0.56 {
+        crate::gfx::C::hex(0x090a0d)
+    } else {
+        crate::gfx::C::hex(0xffffff)
+    };
+    Some((acc, on_acc))
+}
+
+fn quick_mono_loop(phase: f32) -> crate::gfx::C {
+    const STOPS: [u32; 4] = [
+        0xffffff,
+        0xc4c8d2,
+        0x5a5e6b,
+        0xc4c8d2,
+    ];
+    let p = phase.rem_euclid(1.0) * STOPS.len() as f32;
+    let i0 = (p.floor() as usize) % STOPS.len();
+    let i1 = (i0 + 1) % STOPS.len();
+    let frac = p - p.floor();
+    let k = frac * frac * (3.0 - 2.0 * frac);
+    crate::gfx::C::hex(STOPS[i0]).lerp(crate::gfx::C::hex(STOPS[i1]), k)
+}
+
+fn quick_item_labels(it: &Item) -> (&'static str, &'static str) {
+    match &it.kind {
+        Kind::Web(_) => ("Browser", "WEB"),
+        Kind::Yt(_) => ("Media", "YOUTUBE"),
+        Kind::Sys(_) | Kind::Setting(_) | Kind::Cmd(_) => ("System", "SYS"),
+        Kind::Calc(_) => ("Utility", "CALC"),
+        Kind::File(_) | Kind::Folder(_) => ("Files", "FILE"),
+        Kind::Clip(_) | Kind::Pin(_) => ("Clipboard", "CLIP"),
+        Kind::App(_) | Kind::Win(_) => match app_cat_bucket(it) {
+            1 => ("Browser", "UTIL"),
+            2 => ("Media", "MEDIA"),
+            3 => ("System", "SYS"),
+            4 => ("Games", "GAMES"),
+            _ => ("App", "APP"),
+        },
+    }
+}
+
+#[inline]
+fn ql_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn ql_gamma_cov(cov: f32) -> f32 {
+    if cov <= 0.005 {
+        0.0
+    } else if cov >= 0.995 {
+        1.0
+    } else {
+        cov.powf(0.58)
+    }
+}
+
+/// Fast analytical Gaussian CDF (`sigma = 0.55px`) for zipper-free linear-light edge filtering.
+#[inline]
+fn ql_gauss_cdf(x: f32) -> f32 {
+    // 1.20279 / (0.55 * sqrt(2)) = 1.54636
+    0.5 + 0.5 * (x * 1.54636_f32).tanh()
+}
+
+#[inline]
+fn ql_to_lin(c: crate::gfx::C) -> (f32, f32, f32, f32) {
+    let (r, g, b) = c.rgbf();
+    (r.powf(2.2), g.powf(2.2), b.powf(2.2), c.a() as f32 / 255.0)
+}
+
+#[inline]
+fn ql_from_lin(lr: f32, lg: f32, lb: f32, a: f32) -> crate::gfx::C {
+    const INV_GAMMA: f32 = 1.0 / 2.2;
+    crate::gfx::C::from_f(
+        lr.clamp(0.0, 1.0).powf(INV_GAMMA),
+        lg.clamp(0.0, 1.0).powf(INV_GAMMA),
+        lb.clamp(0.0, 1.0).powf(INV_GAMMA),
+    )
+    .alpha(a)
+}
+
+/// Exact perpendicular Euclidean Signed Distance to a parallelogram leaning left by `slope`.
+/// Negative = inside, 0 = on boundary, positive = outside (in true perpendicular pixels).
+#[inline]
+fn ql_para_sd(px: f32, py: f32, top_x: f32, y0: f32, y1: f32, w: f32, slope: f32, inv_len: f32) -> f32 {
+    let d_top = y0 - py;
+    let d_bot = py - y1;
+    let lx = top_x - (py - y0) * slope;
+    let d_left = (lx - px) / inv_len;
+    let d_right = (px - (lx + w)) / inv_len;
+    d_top.max(d_bot).max(d_left).max(d_right)
+}
+
+/// Linear-light Gaussian-filtered Exact-SDF slanted box (eliminates diagonal zippering/roping).
+#[allow(clippy::too_many_arguments)]
+fn draw_ql_sdf_box(
+    ui: &mut Ui,
+    top_x: f32,
+    y: i32,
+    w: f32,
+    h: i32,
+    slope: f32,
+    border_w: f32,
+    fill_c: crate::gfx::C,
+    border_c: crate::gfx::C,
+) {
+    if h <= 2 || w <= 2.0 {
+        return;
+    }
+    let y0 = y as f32;
+    let y1 = (y + h) as f32;
+    let inv_len = (1.0 + slope * slope).sqrt();
+    let pad_px = 1.9_f32;
+    let band = (border_w + pad_px + 1.5) * inv_len;
+
+    let (fr_l, fg_l, fb_l, fa) = ql_to_lin(fill_c);
+    let (br_l, bg_l, bb_l, ba) = ql_to_lin(border_c);
+    let has_border = border_w > 0.05 && ba > 0.005;
+
+    let sample = |sd: f32| -> Option<crate::gfx::C> {
+        let d_in = -sd;
+        let c0 = ql_gauss_cdf(d_in);
+        if c0 <= 0.012 {
+            return None;
+        }
+        let (w_b, w_f) = if has_border {
+            let c1 = ql_gauss_cdf(d_in - border_w);
+            ((c0 - c1).max(0.0), c1.max(0.0))
+        } else {
+            (0.0, c0)
+        };
+        let a_sum = w_b * ba + w_f * fa;
+        if a_sum <= 0.012 {
+            return None;
+        }
+        let lr = (w_b * ba * br_l + w_f * fa * fr_l) / a_sum;
+        let lg = (w_b * ba * bg_l + w_f * fa * fg_l) / a_sum;
+        let lb = (w_b * ba * bb_l + w_f * fa * fb_l) / a_sum;
+        let eff_a = if c0 < 0.992 {
+            (a_sum / c0.max(1e-4)) * c0.powf(0.68)
+        } else {
+            a_sum
+        };
+        Some(ql_from_lin(lr, lg, lb, eff_a))
+    };
+
+    let iy_start = y - 2;
+    let iy_end = y + h + 2;
+    let cap_h = (border_w + 3.0).ceil() as i32;
+
+    for py_i in iy_start..iy_end {
+        let py = py_i as f32 + 0.5;
+        let lx = top_x - (py - y0) * slope;
+        let rx = lx + w;
+        let x0 = (lx - pad_px * inv_len - 1.0).floor() as i32;
+        let x1 = (rx + pad_px * inv_len + 1.0).ceil() as i32;
+        if x1 <= x0 {
+            continue;
+        }
+        let in_cap = py_i < y + cap_h || py_i >= y + h - cap_h;
+        if in_cap {
+            for px_i in x0..x1 {
+                let sd = ql_para_sd(px_i as f32 + 0.5, py, top_x, y0, y1, w, slope, inv_len);
+                if let Some(c) = sample(sd) {
+                    ui.cv.fill(R::new(px_i, py_i, 1, 1), c);
+                }
+            }
+        } else {
+            let fl = ((lx + band).ceil() as i32).clamp(x0, x1);
+            let fr = ((rx - band).floor() as i32).clamp(fl, x1);
+            for px_i in x0..fl {
+                let sd = ql_para_sd(px_i as f32 + 0.5, py, top_x, y0, y1, w, slope, inv_len);
+                if let Some(c) = sample(sd) {
+                    ui.cv.fill(R::new(px_i, py_i, 1, 1), c);
+                }
+            }
+            if fr > fl && fill_c.a() > 0 {
+                ui.cv.fill(R::new(fl, py_i, fr - fl, 1), fill_c);
+            }
+            for px_i in fr..x1 {
+                let sd = ql_para_sd(px_i as f32 + 0.5, py, top_x, y0, y1, w, slope, inv_len);
+                if let Some(c) = sample(sd) {
+                    ui.cv.fill(R::new(px_i, py_i, 1, 1), c);
+                }
+            }
+        }
+    }
+}
+
+/// Draw a smooth traveling monochrome/accent light glint along a horizontal border segment.
+fn draw_ql_glint_line(ui: &mut Ui, x_start: f32, y: i32, w: f32, h: i32, phase: f32, col: crate::gfx::C) {
+    if w <= 16.0 || col.a() == 0 {
+        return;
+    }
+    let glint_w = (w * 0.26).clamp(56.0, 150.0);
+    let center = x_start + phase.rem_euclid(1.0) * w;
+    let steps = 24_i32;
+    let step_w = (glint_w / steps as f32).max(2.0);
+    for s in 0..steps {
+        let u = (s as f32 + 0.5) / steps as f32;
+        let sx = center - glint_w * 0.5 + u * glint_w;
+        if sx < x_start || sx + step_w > x_start + w {
+            continue;
+        }
+        let bell = (std::f32::consts::PI * u).sin().powi(2);
+        if bell > 0.04 {
+            ui.cv.fill(R::new(sx.round() as i32, y, step_w.ceil() as i32, h), col.fade(bell));
+        }
+    }
+}
+
+/// Linear-light Gaussian-filtered Exact-SDF single-border slanted card:
+/// soft shadow + single crisp outer border (`2.15px`) + obsidian/glass fill (no inner border line).
+#[allow(clippy::too_many_arguments)]
+fn draw_ql_sdf_card(
+    ui: &mut Ui,
+    top_x: f32,
+    y: i32,
+    w: f32,
+    h: i32,
+    slope: f32,
+    fill_c: crate::gfx::C,
+    outer_c: crate::gfx::C,
+    glint_phase: f32,
+    glint_c: crate::gfx::C,
+) {
+    if h <= 4 || w <= 8.0 {
+        return;
+    }
+    // 1. Soft slanted drop shadow
+    let sh_c = crate::gfx::C::hex(0x000000).alpha(0.38);
+    draw_ql_sdf_box(ui, top_x + 4.0, y + 5, w, h, slope, 0.0, sh_c, sh_c);
+
+    // 2. Single-pass Linear-Light Gaussian CDF card (outer border + interior fill only)
+    draw_ql_sdf_box(ui, top_x, y, w, h, slope, 2.15, fill_c, outer_c);
+
+    // 3. Traveling light glint along top & bottom horizontal border edges
+    draw_ql_glint_line(ui, top_x + 4.0, y, w - 8.0, 2, glint_phase, glint_c);
+    let bot_lx = top_x - h as f32 * slope;
+    draw_ql_glint_line(ui, bot_lx + 4.0, y + h - 2, w - 8.0, 2, 1.0 - glint_phase, glint_c);
+}
+
+/// Smoothstep + gamma-aware anti-aliased solid circle (for the inner 3-dot rails).
+fn draw_ql_dot(ui: &mut Ui, cx: f32, cy: f32, radius: f32, col: crate::gfx::C) {
+    if radius <= 0.2 || col.a() == 0 {
+        return;
+    }
+    let aa = 0.72_f32;
+    let x0 = (cx - radius - aa - 1.0).floor() as i32;
+    let x1 = (cx + radius + aa + 1.0).ceil() as i32;
+    let y0 = (cy - radius - aa - 1.0).floor() as i32;
+    let y1 = (cy + radius + aa + 1.0).ceil() as i32;
+    for py in y0..=y1 {
+        let dy = py as f32 + 0.5 - cy;
+        for px in x0..=x1 {
+            let dx = px as f32 + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let cov = ql_gamma_cov(ql_smoothstep(radius + aa, radius - aa, dist));
+            if cov > 0.02 {
+                ui.cv.fill(R::new(px, py, 1, 1), col.fade(cov));
+            }
+        }
+    }
+}
+
+
+/// Draw an upright (un-sheared) app icon centered cleanly inside the slanted icon box
+/// with a subtle `6px` rounded-square mask so full-bleed square icons look crisp & cohesive
+/// alongside circular icons without diagonal skewing or wall clipping.
+#[allow(clippy::too_many_arguments)]
+fn draw_ql_fitted_icon(
+    ui: &mut Ui,
+    img: &Img,
+    top_x: f32,
+    y: i32,
+    w: f32,
+    h: i32,
+    slope: f32,
+    _border_inset: f32,
+) {
+    if img.w <= 0 || img.h <= 0 || w <= 4.0 || h <= 4 {
+        return;
+    }
+    let clip = ui.cv.clip_rect();
+    if clip.empty() {
+        return;
+    }
+    let op = ui.cv.opacity.clamp(0.0, 1.0);
+    if op <= 0.01 {
+        return;
+    }
+    let y0 = y as f32;
+    let icon_sz = 28.0_f32;
+    let half = icon_sz * 0.5;
+    let corner_r = 6.0_f32;
+    // Fixed parallelogram center (NOT per-scanline shifted) so icon artwork stays 100% upright
+    let cx_box = top_x - (h as f32 * 0.5) * slope + w * 0.5;
+    let cy_box = y0 + h as f32 * 0.5;
+
+    let ox = ui.cv.ox;
+    let oy = ui.cv.oy;
+    let buf_w = ui.cv.w;
+    let buf_h = ui.cv.h;
+    let iw = img.w;
+    let ih = img.h;
+
+    let sample_px = |sx: i32, sy: i32| -> u32 {
+        let cx = sx.clamp(0, iw - 1);
+        let cy = sy.clamp(0, ih - 1);
+        img.px[(cy * iw + cx) as usize]
+    };
+    let bilerp_premul = |u: f32, v: f32| -> u32 {
+        let fx = (u * iw as f32 - 0.5).clamp(0.0, (iw - 1) as f32);
+        let fy = (v * ih as f32 - 0.5).clamp(0.0, (ih - 1) as f32);
+        let x0 = fx.floor() as i32;
+        let y0i = fy.floor() as i32;
+        let x1 = (x0 + 1).min(iw - 1);
+        let y1i = (y0i + 1).min(ih - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0i as f32;
+        let p00 = sample_px(x0, y0i);
+        let p10 = sample_px(x1, y0i);
+        let p01 = sample_px(x0, y1i);
+        let p11 = sample_px(x1, y1i);
+        let mix = |sh: u32| -> u32 {
+            let c00 = ((p00 >> sh) & 255) as f32;
+            let c10 = ((p10 >> sh) & 255) as f32;
+            let c01 = ((p01 >> sh) & 255) as f32;
+            let c11 = ((p11 >> sh) & 255) as f32;
+            let top = c00 + (c10 - c00) * tx;
+            let bot = c01 + (c11 - c01) * tx;
+            (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u32
+        };
+        mix(24) << 24 | mix(16) << 16 | mix(8) << 8 | mix(0)
+    };
+
+    let py_start = ((cy_box - half - 1.5).floor() as i32).max(clip.y - oy);
+    let py_end = ((cy_box + half + 1.5).ceil() as i32).min(clip.bottom() - oy);
+    let px_start = ((cx_box - half - 1.5).floor() as i32).max(clip.x - ox);
+    let px_end = ((cx_box + half + 1.5).ceil() as i32).min(clip.right() - ox);
+
+    for py_i in py_start..py_end {
+        let dst_y = py_i + oy;
+        if dst_y < 0 || dst_y >= buf_h {
+            continue;
+        }
+        let py = py_i as f32 + 0.5;
+        let dy = py - cy_box;
+        let v = dy / icon_sz + 0.5;
+        if v < -0.05 || v > 1.05 {
+            continue;
+        }
+        let row_off = (dst_y * buf_w) as usize;
+        for px_i in px_start..px_end {
+            let dst_x = px_i + ox;
+            if dst_x < 0 || dst_x >= buf_w {
+                continue;
+            }
+            let px = px_i as f32 + 0.5;
+            let dx = px - cx_box;
+            // Upright rounded-square SDF mask (`corner_r = 6px`)
+            let qx = dx.abs() - (half - corner_r);
+            let qy = dy.abs() - (half - corner_r);
+            let sd_rr = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner_r;
+            let mask = ql_gauss_cdf(-sd_rr);
+            if mask <= 0.02 {
+                continue;
+            }
+            let u = dx / icon_sz + 0.5;
+            let p = bilerp_premul(u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+            if (p >> 24) == 0 {
+                continue;
+            }
+            let eff_k = op * mask;
+            let src_px = if eff_k >= 0.995 { p } else { crate::gfx::scale_premul(p, eff_k) };
+            let idx = row_off + dst_x as usize;
+            ui.cv.buf[idx] = crate::gfx::over(ui.cv.buf[idx], src_px);
+        }
+    }
+}
+
+/// Draw a smooth linear-light Gaussian-filtered slanted pill (capsule with true circular ends)
+/// aligned with `slope` along the right inner wall of the Quick Launcher.
+#[allow(clippy::too_many_arguments)]
+fn draw_ql_slant_pill(
+    ui: &mut Ui,
+    top_cx: f32,
+    y_top: f32,
+    h: f32,
+    radius: f32,
+    slope: f32,
+    col: crate::gfx::C,
+) {
+    if h <= 2.0 || radius <= 0.4 || col.a() == 0 {
+        return;
+    }
+    let r = radius.min(h * 0.48);
+    let ay = y_top + r;
+    let by = (y_top + h - r).max(ay);
+    let ax = top_cx - r * slope;
+    let bx = top_cx - (by - y_top) * slope;
+    let abx = bx - ax;
+    let aby = by - ay;
+    let ab2 = (abx * abx + aby * aby).max(1e-4);
+
+    let pad = r + 2.2;
+    let y0 = (y_top - 2.0).floor() as i32;
+    let y1 = (y_top + h + 2.0).ceil() as i32;
+    let (cr_l, cg_l, cb_l, ca) = ql_to_lin(col);
+
+    for py_i in y0..=y1 {
+        let py = py_i as f32 + 0.5;
+        let cx_est = top_cx - (py - y_top) * slope;
+        let x0 = (cx_est - pad).floor() as i32;
+        let x1 = (cx_est + pad).ceil() as i32;
+        for px_i in x0..=x1 {
+            let px = px_i as f32 + 0.5;
+            let t = (((px - ax) * abx + (py - ay) * aby) / ab2).clamp(0.0, 1.0);
+            let dx = px - (ax + abx * t);
+            let dy = py - (ay + aby * t);
+            let sd = dx.hypot(dy) - r;
+            let cov = ql_gauss_cdf(-sd);
+            if cov <= 0.015 {
+                continue;
+            }
+            let eff_a = ca * if cov < 0.992 { cov.powf(0.68) } else { 1.0 };
+            if eff_a > 0.012 {
+                ui.cv.fill(R::new(px_i, py_i, 1, 1), ql_from_lin(cr_l, cg_l, cb_l, eff_a));
+            }
+        }
+    }
+}
+
+fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
+    let l = &st.launcher;
+    let elapsed = QUICK_LOOP_EPOCH.with(|e| e.elapsed().as_secs_f32());
+    let anim_on = st.set.animations;
+    // Continuous monochrome border/dot loop while Quick Launcher is open (0% CPU once closed)
+    ui.anim = true;
+
+    let (modal_t, modal_closing) = QUICK_MODAL_ANIM.with(|c| c.get());
+    let parent_alpha = ui.cv.opacity;
+
+    // ── Entrance / close + tab-cascade timing (ALWAYS runs by default when animations=true) ──
+    let (open_sec, tab_sec) = QUICK_ANIM.with(|cell| {
+        let mut qs = cell.get();
+        let now = Instant::now();
+        let stale = qs.last_at.map(|t| t.elapsed().as_millis() > 450).unwrap_or(true);
+        if qs.open_at.is_none() || (stale && !modal_closing) {
+            qs.open_at = Some(now);
+            qs.tab_at = Some(now);
+            qs.init = false;
+            qs.last_at = Some(now);
+            cell.set(qs);
+        }
+        (
+            qs.open_at.map(|t| t.elapsed().as_secs_f32()).unwrap_or(1.0),
+            qs.tab_at.map(|t| t.elapsed().as_secs_f32()).unwrap_or(1.0),
+        )
+    });
+    let speed = st.set.anim_speed.clamp(0.25, 2.5);
+    let enter_t = if !anim_on {
+        1.0
+    } else if modal_closing {
+        (1.0 - modal_t).clamp(0.0, 1.0).powi(2)
+    } else {
+        let u = (open_sec / (0.30 * speed)).clamp(0.0, 1.0);
+        // Smooth cubic ease-out with subtle crisp settle
+        1.0 - (1.0 - u).powi(3)
+    };
+
+    // ── Pure Monochrome Color Loop (White <-> Silver <-> Slate) ─────────────
+    let loop_phase = elapsed / 4.2;
+    let mono_hi = quick_mono_loop(loop_phase);
+    let mono_mid = quick_mono_loop(loop_phase + 0.35);
+
+    let ql_blur = st.set.quick_blur_on();
+    let bg_card = crate::gfx::C::hex(0x0a0b0e).alpha(if ql_blur { 0.62 } else { 0.96 });
+    let bg_deep = crate::gfx::C::hex(0x040507).alpha(if ql_blur { 0.68 } else { 0.98 });
+    let bg_row = crate::gfx::C::hex(0x111218).alpha(if ql_blur { 0.62 } else { 0.95 });
+    let bg_tab = crate::gfx::C::hex(0x151720).alpha(if ql_blur { 0.64 } else { 0.96 });
+    let bg_tag = crate::gfx::C::hex(0x1d1f29).alpha(if ql_blur { 0.72 } else { 0.96 });
+    let ink_dark = crate::gfx::C::hex(0x090a0d);
+    let pure_white = crate::gfx::C::hex(0xffffff);
+    let muted_txt = crate::gfx::C::hex(0x8c909e);
+    let muted_dark = crate::gfx::C::hex(0x4a4d5a);
+    let border_dim = crate::gfx::C::hex(0x363945);
+
+    let skwd_acc = quick_skwd_accent(st);
+    let acc_col = skwd_acc.map(|(a, _)| a);
+    let acc_hi = acc_col.unwrap_or(mono_hi);
+    let active_pill_bg = acc_col.unwrap_or(pure_white);
+    let active_pill_fg = skwd_acc.map(|(_, on)| on).unwrap_or(ink_dark);
+    let active_dot_col = acc_col.unwrap_or(pure_white);
+
+    // Keep outer/inner slanted border lines richly colored when skwd accent is ON
+    // (gentle brightness breath in the accent hue instead of washing out to white)
+    let breath = 0.5 + 0.5 * (elapsed * 1.5).sin();
+    let frame_outer = match acc_col {
+        Some(a) => a.lerp(ink_dark, 0.16 * (1.0 - breath)),
+        None => pure_white.lerp(mono_hi, 0.28),
+    };
+    let glint_c = match acc_col {
+        Some(a) => a.lerp(pure_white, 0.24).alpha(0.95),
+        None => pure_white.alpha(0.90),
+    };
+    let border_dim = match acc_col {
+        Some(a) => border_dim.lerp(a, 0.26),
+        None => border_dim,
+    };
+
+    const SLANT: f32 = 0.18;
+    const VIS_ROWS: usize = 6;
+    const ROW_H: i32 = 44;
+    const ROW_GAP: i32 = 8;
+    const ROW_STEP: i32 = ROW_H + ROW_GAP;
+
+    // Clicking transparent space closes Quick Launcher
+    ui.zone(R::new(0, 0, w, h), Act::CloseModal, Cur::Default);
+
+    // ── Symmetrical Slant Geometry (Wider Below Box: top=640px, bottom=688px) ──
+    let box_w = (w as f32 - 192.0).clamp(540.0, 640.0);
+    let bot_w = (box_w + 48.0).min((w as f32 - 144.0).max(box_w));
+    let top_y_base = 16_i32;
+    let top_h = 112_i32;
+    let bot_y_base = top_y_base + top_h + 12;
+    let bot_h = (h - bot_y_base - 28).clamp(220, 340);
+    let total_h = (bot_y_base + bot_h - top_y_base) as f32;
+
+    let bot_tr_rel = bot_w * 0.5 - (bot_y_base - top_y_base) as f32 * SLANT;
+    let right_rel = (box_w * 0.5).max(bot_tr_rel);
+    let left_rel = -(total_h * SLANT + bot_w * 0.5);
+    let axis_top_x = w as f32 * 0.5 - (left_rel + right_rel) * 0.5;
+    let base_top_x = axis_top_x - box_w * 0.5;
+    let base_bot_x = axis_top_x - (bot_y_base - top_y_base) as f32 * SLANT - bot_w * 0.5;
+
+    // Smooth counter-gliding slanted entrance / exit animation
+    let top_slide = (1.0 - enter_t) * 32.0;
+    let bot_slide = (1.0 - enter_t) * 36.0;
+    let top_y = top_y_base - (top_slide * 0.35).round() as i32;
+    let top_x = base_top_x + top_slide;
+    let bot_y = bot_y_base + (bot_slide * 0.35).round() as i32;
+    let bot_x = base_bot_x - bot_slide * 0.72;
+
+    let base_alpha = (parent_alpha * (0.08 + 0.92 * enter_t)).clamp(0.0, 1.0);
+    ui.cv.opacity = base_alpha;
+
+    // ── 1. Above Slanted Box: Inner Dual 3-Dot Rails + Search + Scrollable 6 Pills ──
+    if ql_blur && enter_t >= 0.20 {
+        push_ql_slant_blur(ui, top_x, top_y, box_w, top_h, SLANT);
+    }
+    draw_ql_sdf_card(
+        ui,
+        top_x,
+        top_y,
+        box_w,
+        top_h,
+        SLANT,
+        bg_card,
+        frame_outer,
+        (elapsed * 0.28).rem_euclid(1.0),
+        glint_c,
+    );
+
+    // Dual 3-dot rails INSIDE the left & right slanted walls of the above box
+    // Simple fixed circles (no rings/size anim) with monochrome highlight stepping 1 -> 2 -> 3 -> loop
+    let dot_ys = [top_y + 28, top_y + 56, top_y + 84];
+    let active_dot = ((elapsed / 0.45).floor() as usize) % 3;
+    let dot_idle = crate::gfx::C::hex(0x3e4250).alpha(0.88);
+    let dot_r = 4.2_f32;
+    for (di, &dy_pos) in dot_ys.iter().enumerate() {
+        let dy_f = (dy_pos - top_y) as f32;
+        let lx_wall = top_x - dy_f * SLANT;
+        let rx_wall = lx_wall + box_w;
+
+        let dot_col = if di == active_dot { active_dot_col } else { dot_idle };
+        let l_cx = lx_wall + 22.0;
+        let r_cx = rx_wall - 22.0;
+        let cy_f = dy_pos as f32;
+
+        draw_ql_dot(ui, l_cx, cy_f, dot_r, dot_col);
+        draw_ql_dot(ui, r_cx, cy_f, dot_r, dot_col);
+    }
+
+    // Slanted Search Bar INSIDE the above box (single-pass smooth SDF!)
+    let qtab = l.quick_tab.min(QUICK_PILL_COUNT - 1);
+    let top_side_pad = 44.0_f32;
+    let search_y = top_y + 14;
+    let search_h = 38_i32;
+    let search_w = box_w - top_side_pad * 2.0;
+    let search_tx = top_x - (search_y - top_y) as f32 * SLANT + top_side_pad;
+
+    draw_ql_sdf_box(
+        ui,
+        search_tx,
+        search_y,
+        search_w,
+        search_h,
+        SLANT,
+        1.75,
+        bg_deep,
+        frame_outer.alpha(0.92),
+    );
+
+    let placeholder = match qtab {
+        1 => "search recent apps...",
+        2 => "search games, or type a title...",
+        3 => "search media apps, yt <query>...",
+        4 => "search system tools & settings...",
+        5 => "search utilities, browsers, wb <query>...",
+        _ => "type to search apps, wb <query> for web...",
+    };
+
+    let s_mid_x = (search_tx - (search_h as f32 * 0.5) * SLANT).round() as i32;
+    let s_tx = s_mid_x + 16;
+    let s_ty = search_y + (search_h - 14) / 2;
+    let count_str = format!("{}", l.items.len());
+    let cnt_w = ui.f.width(PX, &count_str).max(16);
+    let s_right = s_mid_x + search_w.round() as i32 - 14;
+    ui.cv.text_right(ui.f, PX, R::new(s_right - cnt_w, s_ty, cnt_w, 14), &count_str, acc_hi.alpha(0.90));
+
+    let caret_pulse = 0.40 + 0.60 * ((elapsed * 4.2).sin() * 0.5 + 0.5);
+    let caret_c = acc_col.unwrap_or(pure_white).alpha(caret_pulse);
+    let s_tw = (s_right - cnt_w - 14 - s_tx).max(80);
+    if l.field.text.is_empty() {
+        ui.cv.fill(R::new(s_tx, s_ty - 2, 2, 18), caret_c);
+        ui.cv.text_in(ui.f, PX, R::new(s_tx + 7, s_ty, s_tw - 7, 14), placeholder, muted_txt);
+    } else {
+        ui.cv.text_in(ui.f, PX, R::new(s_tx, s_ty, s_tw, 14), &l.field.text, pure_white);
+        let pre: String = l.field.text.chars().take(l.field.cur).collect();
+        let caret_x = (s_tx + ui.f.width(PX, &pre)).min(s_tx + s_tw - 2);
+        ui.cv.fill(R::new(caret_x, s_ty - 2, 2, 18), caret_c);
+    }
+    ui.zone(R::new(s_mid_x, search_y, search_w.round() as i32, search_h), Act::Block, Cur::Text);
+
+    // ── Scrollable 6-Pill Filter Bar (exact same 6 pills as the Drawer!) ────
+    let pill_y = search_y + search_h + 12;
+    let pill_vp_w = (box_w - top_side_pad * 2.0).round() as i32;
+    let pill_vp_x = (top_x - (pill_y + QUICK_PILL_H / 2 - top_y) as f32 * SLANT + top_side_pad).round() as i32;
+    let pill_clip_r = R::new(pill_vp_x, pill_y, pill_vp_w, QUICK_PILL_H);
+    let total_pill_w = QUICK_PILL_COUNT as i32 * QUICK_PILL_W
+        + (QUICK_PILL_COUNT as i32 - 1) * QUICK_PILL_GAP;
+    let max_pill_scroll = (total_pill_w - pill_vp_w).max(0) as f32;
+
+    // Step spring physics for active pill position, horizontal pill scroll, and active row glide
+    let list_top = bot_y + 18;
+    let vis_rows = ((bot_y + bot_h - 16 - list_top + ROW_GAP) / ROW_STEP).clamp(1, VIS_ROWS as i32) as usize;
+    let total = l.items.len();
+    let scroll = l.scroll.min(total.saturating_sub(vis_rows));
+    let cur_in_view = l.cur.saturating_sub(scroll).min(vis_rows.saturating_sub(1));
+    let target_sel_y = (list_top + cur_in_view as i32 * ROW_STEP) as f32;
+
+    let bot_mid_x = (bot_x - (bot_h as f32 * 0.5) * SLANT).round() as i32;
+    let cur_list_r = R::new(bot_mid_x, bot_y, bot_w.round() as i32, bot_h);
+
+    let (sel_y, pill_pos, pill_scroll) = QUICK_ANIM.with(|cell| {
+        let mut qs = cell.get();
+        let now = Instant::now();
+        qs.pill_clip_r = pill_clip_r;
+        qs.pill_max_scroll = max_pill_scroll;
+        qs.list_r = cur_list_r;
+        qs.sb_top = list_top as f32;
+        qs.sb_h = (vis_rows as i32 * ROW_STEP - ROW_GAP).max(32) as f32;
+        qs.sb_vis = vis_rows;
+        let target_sb = if total > 1 { l.cur as f32 / (total - 1) as f32 } else { 0.0 };
+
+        let desired_scroll = quick_pill_center_scroll(qtab, pill_vp_w, max_pill_scroll);
+        if (qs.pill_scroll_target - desired_scroll).abs() > 0.5 && qs.pill_scroll_vel.abs() < 1.0 {
+            qs.pill_scroll_target = desired_scroll;
+        }
+
+        if !anim_on || !qs.init {
+            qs.sel_y = target_sel_y;
+            qs.sel_vel = 0.0;
+            qs.sb_pos = target_sb;
+            qs.sb_vel = 0.0;
+            qs.pill_pos = qtab as f32;
+            qs.pill_vel = 0.0;
+            qs.pill_scroll = desired_scroll;
+            qs.pill_scroll_target = desired_scroll;
+            qs.pill_scroll_vel = 0.0;
+            qs.last_at = Some(now);
+            qs.init = true;
+            cell.set(qs);
+            return (target_sel_y, qs.pill_pos, qs.pill_scroll);
+        }
+
+        let dt = qs
+            .last_at
+            .map(|at| at.elapsed().as_secs_f32().clamp(0.001, 0.045))
+            .unwrap_or(0.016);
+
+        // 1) Active row highlight spring glide
+        let r_delta = target_sel_y - qs.sel_y;
+        if r_delta.abs() < 0.25 && qs.sel_vel.abs() < 0.8 {
+            qs.sel_y = target_sel_y;
+            qs.sel_vel = 0.0;
+        } else {
+            let k = 340.0 / (speed * speed);
+            let damp = 24.0 / speed;
+            let acc = k * r_delta - damp * qs.sel_vel;
+            qs.sel_vel += acc * dt;
+            qs.sel_y += qs.sel_vel * dt;
+        }
+
+        // 2) Active filter pill highlight spring glide
+        let p_tgt = qtab as f32;
+        let p_delta = p_tgt - qs.pill_pos;
+        if p_delta.abs() < 0.002 && qs.pill_vel.abs() < 0.008 {
+            qs.pill_pos = p_tgt;
+            qs.pill_vel = 0.0;
+        } else {
+            let pk = 240.0 / (speed * speed);
+            let pdamp = 21.0 / speed;
+            let pacc = pk * p_delta - pdamp * qs.pill_vel;
+            qs.pill_vel += pacc * dt;
+            qs.pill_pos = (qs.pill_pos + qs.pill_vel * dt)
+                .clamp(-0.35, (QUICK_PILL_COUNT - 1) as f32 + 0.35);
+        }
+
+        // 3) Horizontal pill strip scroll spring glide
+        qs.pill_scroll_target = qs.pill_scroll_target.clamp(0.0, max_pill_scroll);
+        let s_delta = qs.pill_scroll_target - qs.pill_scroll;
+        if s_delta.abs() < 0.25 && qs.pill_scroll_vel.abs() < 0.6 {
+            qs.pill_scroll = qs.pill_scroll_target;
+            qs.pill_scroll_vel = 0.0;
+        } else {
+            let sk = 200.0 / (speed * speed);
+            let sdamp = 21.0 / speed;
+            let sacc = sk * s_delta - sdamp * qs.pill_scroll_vel;
+            qs.pill_scroll_vel += sacc * dt;
+            qs.pill_scroll = (qs.pill_scroll + qs.pill_scroll_vel * dt)
+                .clamp(-20.0, max_pill_scroll + 20.0);
+        }
+
+        // 4) Scrollbar pill spring smoothly tracking selected app (`l.cur`)
+        let sb_delta = target_sb - qs.sb_pos;
+        if sb_delta.abs() < 0.001 && qs.sb_vel.abs() < 0.005 {
+            qs.sb_pos = target_sb;
+            qs.sb_vel = 0.0;
+        } else {
+            let bk = 340.0 / (speed * speed);
+            let bdamp = 24.0 / speed;
+            let bacc = bk * sb_delta - bdamp * qs.sb_vel;
+            qs.sb_vel += bacc * dt;
+            qs.sb_pos = (qs.sb_pos + qs.sb_vel * dt).clamp(0.0, 1.0);
+        }
+
+        qs.last_at = Some(now);
+        cell.set(qs);
+        (qs.sel_y, qs.pill_pos, qs.pill_scroll)
+    });
+
+    // Draw the clipped horizontal scrollable capsule pill strip
+    let content_x = if max_pill_scroll <= 0.0 {
+        pill_clip_r.x + (pill_clip_r.w - total_pill_w).max(0) / 2
+    } else {
+        pill_clip_r.x - pill_scroll.round() as i32
+    };
+    let pill_rad = QUICK_PILL_H / 2;
+
+    ui.cv.push_clip(pill_clip_r);
+
+    // 1) Inactive capsule pills (clean monochrome; subtle skwd-wall hover outline if enabled)
+    for (fi, &_label) in QUICK_PILL_LABELS.iter().enumerate() {
+        let px = content_x + fi as i32 * QUICK_PILL_STEP;
+        let p_right = px + QUICK_PILL_W;
+        if p_right < pill_clip_r.x - 4 || px > pill_clip_r.right() + 4 {
+            continue;
+        }
+        let vis_l = px.max(pill_clip_r.x);
+        let vis_r = p_right.min(pill_clip_r.right());
+        let vis_w = (vis_r - vis_l).max(0);
+        let edge_k = (vis_w as f32 / (QUICK_PILL_W as f32 * 0.45)).clamp(0.16, 1.0);
+
+        let is_act = fi == qtab;
+        let hit_r = R::new(vis_l, pill_clip_r.y, vis_w.max(1), QUICK_PILL_H);
+        let is_hov = !is_act && vis_w >= 16 && ui.hover(hit_r);
+        let pr = R::new(px, pill_clip_r.y, QUICK_PILL_W, QUICK_PILL_H);
+
+        ui.cv.opacity = (base_alpha * edge_k).clamp(0.0, 1.0);
+        if !is_act {
+            ui.cv.rounded_fill(pr, pill_rad, if is_hov { bg_tag } else { bg_tab });
+            ui.cv.rounded_outline(
+                pr,
+                pill_rad,
+                1,
+                if is_hov { acc_hi.alpha(0.90) } else { border_dim.alpha(0.85) },
+            );
+        }
+        if vis_w >= 14 {
+            ui.zone(hit_r, Act::LFilter(fi), Cur::Pointer);
+        }
+    }
+
+    // 2) Spring-gliding active capsule pill (pure white monochrome, or skwd-wall accent when enabled)
+    let act_px = content_x + (pill_pos * QUICK_PILL_STEP as f32).round() as i32;
+    let act_pr = R::new(act_px, pill_clip_r.y, QUICK_PILL_W, QUICK_PILL_H);
+    ui.cv.opacity = base_alpha;
+    ui.cv.rounded_fill(
+        R::new(act_pr.x + 2, act_pr.y + 2, act_pr.w, act_pr.h),
+        pill_rad,
+        ink_dark.alpha(0.55),
+    );
+    ui.cv.rounded_fill(act_pr, pill_rad, active_pill_bg);
+    ui.cv.rounded_outline(
+        act_pr,
+        pill_rad,
+        1,
+        if acc_col.is_some() { ink_dark.alpha(0.85) } else { mono_hi.alpha(0.95) },
+    );
+
+    // 3) Crisp labels on top of both inactive & gliding active capsules
+    for (fi, &label) in QUICK_PILL_LABELS.iter().enumerate() {
+        let px = content_x + fi as i32 * QUICK_PILL_STEP;
+        let p_right = px + QUICK_PILL_W;
+        if p_right < pill_clip_r.x - 4 || px > pill_clip_r.right() + 4 {
+            continue;
+        }
+        let vis_l = px.max(pill_clip_r.x);
+        let vis_r = p_right.min(pill_clip_r.right());
+        let vis_w = (vis_r - vis_l).max(0);
+        let edge_k = (vis_w as f32 / (QUICK_PILL_W as f32 * 0.45)).clamp(0.16, 1.0);
+        let is_act = (pill_pos - fi as f32).abs() < 0.48;
+        let hit_r = R::new(vis_l, pill_clip_r.y, vis_w.max(1), QUICK_PILL_H);
+        let is_hov = !is_act && vis_w >= 16 && ui.hover(hit_r);
+        let pr = R::new(px, pill_clip_r.y, QUICK_PILL_W, QUICK_PILL_H);
+
+        ui.cv.opacity = (base_alpha * edge_k).clamp(0.0, 1.0);
+        let txt_c = if is_act {
+            active_pill_fg
+        } else if is_hov {
+            pure_white
+        } else {
+            pure_white.fade(0.80)
+        };
+        ui.cv.text_center(ui.f, PX, pr, label, txt_c);
+    }
+
+    ui.cv.pop_clip();
+
+    // Subtle horizontal scroll track directly under the pill strip
+    if max_pill_scroll > 1.0 {
+        ui.cv.opacity = base_alpha * 0.88;
+        let tr_w = (pill_clip_r.w - 40).max(60);
+        let tr_x = pill_clip_r.x + (pill_clip_r.w - tr_w) / 2;
+        let tr_y = pill_clip_r.bottom() + 6;
+        ui.cv.rounded_fill(R::new(tr_x, tr_y, tr_w, 3), 2, border_dim.alpha(0.50));
+        let thumb_w = ((tr_w as f32 * (pill_clip_r.w as f32 / total_pill_w as f32)).round() as i32)
+            .clamp(36, tr_w);
+        let frac = (pill_scroll / max_pill_scroll).clamp(0.0, 1.0);
+        let thumb_x = tr_x + ((tr_w - thumb_w) as f32 * frac).round() as i32;
+        ui.cv.rounded_fill(R::new(thumb_x, tr_y, thumb_w, 3), 2, acc_hi.alpha(0.95));
+    }
+
+    // ── 2. Below Slanted Box (Equal Width — Dedicated to 4 Separated Rows) ──
+    ui.cv.opacity = base_alpha;
+    if ql_blur && enter_t >= 0.20 {
+        push_ql_slant_blur(ui, bot_x, bot_y, bot_w, bot_h, SLANT);
+    }
+    draw_ql_sdf_card(
+        ui,
+        bot_x,
+        bot_y,
+        bot_w,
+        bot_h,
+        SLANT,
+        bg_card,
+        frame_outer,
+        (elapsed * 0.24 + 0.5).rem_euclid(1.0),
+        glint_c,
+    );
+
+    let inner_pad = 22.0_f32;
+    let row_total_w = bot_w - inner_pad * 2.0;
+
+    if total == 0 {
+        let mid_x = (bot_x - (bot_h as f32 * 0.5) * SLANT).round() as i32;
+        ui.cv.text_center(
+            ui.f,
+            PX,
+            R::new(mid_x, bot_y + bot_h / 2 - 8, bot_w.round() as i32, 16),
+            "No matching apps",
+            muted_txt,
+        );
+        ui.cv.opacity = parent_alpha;
+        return;
+    }
+
+    let ico_box_w = 48.0_f32;
+    let ico_gap = 9.0_f32;
+    let bar_w = row_total_w - ico_box_w - ico_gap;
+
+    // Row cascade clock: triggers on BOTH modal open and category pill switch!
+    let cascade_sec = open_sec.min(tab_sec);
+
+    // Pass A: Dark inactive separated slanted rows (single-pass smooth SDF!)
+    for (vi, _) in l.items.iter().enumerate().skip(scroll).take(vis_rows) {
+        let row_i = vi - scroll;
+        let row_u = if anim_on && !modal_closing {
+            ((cascade_sec - row_i as f32 * 0.022) / (0.24 * speed)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let row_ease = 1.0 - (1.0 - row_u).powi(3);
+        let row_dx = (1.0 - row_ease) * 24.0;
+
+        let ry = list_top + row_i as i32 * ROW_STEP;
+        let ico_tx = bot_x - (ry - bot_y) as f32 * SLANT + inner_pad + row_dx;
+        let bar_tx = ico_tx + ico_box_w + ico_gap;
+        let ico_mid_x = (ico_tx - (ROW_H as f32 * 0.5) * SLANT).round() as i32;
+        let hit_r = R::new(ico_mid_x, ry, row_total_w.round() as i32, ROW_H);
+        let is_cur = vi == l.cur;
+        let is_hov = !is_cur && ui.hover(hit_r);
+
+        ui.cv.opacity = (base_alpha * (0.12 + 0.88 * row_ease)).clamp(0.0, 1.0);
+        let bg_c = if is_hov { bg_tab } else { bg_row };
+        let bd_c = if is_hov { acc_hi.alpha(0.82) } else { border_dim };
+        draw_ql_sdf_box(ui, ico_tx, ry, ico_box_w, ROW_H, SLANT, 1.40, bg_c, bd_c);
+        draw_ql_sdf_box(ui, bar_tx, ry, bar_w, ROW_H, SLANT, 1.40, bg_c, bd_c);
+    }
+
+    // Pass B: Spring-gliding pure-white active slanted icon tile + main row bar (smooth SDF!)
+    ui.cv.opacity = base_alpha;
+    let act_ry = sel_y.round() as i32;
+    let act_ico_tx = bot_x - (sel_y - bot_y as f32) * SLANT + inner_pad;
+    let act_bar_tx = act_ico_tx + ico_box_w + ico_gap;
+    let act_rim = acc_col.unwrap_or_else(|| pure_white.lerp(mono_mid, 0.20));
+    draw_ql_sdf_box(ui, act_ico_tx, act_ry, ico_box_w, ROW_H, SLANT, 1.75, pure_white, act_rim);
+    draw_ql_sdf_box(ui, act_bar_tx, act_ry, bar_w, ROW_H, SLANT, 1.75, pure_white, act_rim);
+
+    // Pass C: Icons, text, subtitles, `RUN`/category badges, and click zones
+    for (vi, it) in l.items.iter().enumerate().skip(scroll).take(vis_rows) {
+        let row_i = vi - scroll;
+        let row_u = if anim_on && !modal_closing {
+            ((cascade_sec - row_i as f32 * 0.022) / (0.24 * speed)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let row_ease = 1.0 - (1.0 - row_u).powi(3);
+        let row_dx = (1.0 - row_ease) * 24.0;
+
+        let ry = list_top + row_i as i32 * ROW_STEP;
+        let ico_tx = bot_x - (ry - bot_y) as f32 * SLANT + inner_pad + row_dx;
+        let bar_tx = ico_tx + ico_box_w + ico_gap;
+        let ico_mid_x = (ico_tx - (ROW_H as f32 * 0.5) * SLANT).round() as i32;
+        let bar_mid_x = (bar_tx - (ROW_H as f32 * 0.5) * SLANT).round() as i32;
+        let bar_iw = bar_w.round() as i32;
+        let hit_r = R::new(ico_mid_x, ry, row_total_w.round() as i32, ROW_H);
+        let is_cur = vi == l.cur;
+
+        ui.cv.opacity = (base_alpha * (0.12 + 0.88 * row_ease)).clamp(0.0, 1.0);
+
+        let ico_cx = ico_mid_x + (ico_box_w * 0.5).round() as i32;
+        let cy = ry + ROW_H / 2;
+        let sym_col = if is_cur { ink_dark } else { acc_hi };
+        match &it.kind {
+            Kind::App(_) | Kind::Win(_) => {
+                if let Some(img) = ui.ic.app(&it.icon, 32) {
+                    let b_in = if is_cur { 1.85 } else { 1.50 };
+                    draw_ql_fitted_icon(ui, &img, ico_tx, ry, ico_box_w, ROW_H, SLANT, b_in);
+                }
+            }
+            Kind::Pin(_) => {
+                ui.cv.icon("pin", ico_cx - 10, cy - 10, 3, sym_col);
+            }
+            Kind::Sys(_) | Kind::Calc(_) | Kind::Setting(_) | Kind::Cmd(_) | Kind::File(_) | Kind::Folder(_) => {
+                ui.cv.icon(&it.icon, ico_cx - 10, cy - 10, 3, sym_col);
+            }
+            Kind::Web(_) | Kind::Yt(_) | Kind::Clip(_) => {
+                ui.cv.icon("search", ico_cx - 10, cy - 10, 3, sym_col);
+            }
+        }
+
+        let (cat_sub, cat_tag) = quick_item_labels(it);
+        let badge_txt = if is_cur { "RUN" } else { cat_tag };
+        let b_pad = if is_cur { 18 } else { 16 };
+        let bw = (ui.f.width(PX, badge_txt) + b_pad).max(46);
+        let bh = 28_i32;
+        let bx = bar_mid_x + bar_iw - bw - 14;
+        let by = cy - bh / 2;
+        let br = R::new(bx, by, bw, bh);
+
+        if is_cur {
+            ui.cv.fill(br, ink_dark);
+            ui.cv.outline(br, acc_hi.alpha(0.88), 1);
+            ui.cv.text_center(ui.f, PX, br, badge_txt, pure_white);
+        } else {
+            ui.cv.fill(br, bg_tag);
+            ui.cv.outline(br, border_dim.alpha(0.80), 1);
+            ui.cv.text_center(ui.f, PX, br, badge_txt, pure_white.fade(0.86));
+        }
+
+        let sub_str = if !it.sub.is_empty() && it.sub.chars().count() <= 16 {
+            it.sub.as_str()
+        } else {
+            cat_sub
+        };
+        let sub_w = ui.f.width(PX, sub_str).min(110);
+        let sub_x = bx - sub_w - 14;
+        if sub_x > bar_mid_x + 140 {
+            ui.cv.text_right(
+                ui.f,
+                PX,
+                R::new(sub_x, cy - 7, sub_w + 2, 14),
+                sub_str,
+                if is_cur { muted_dark } else { muted_txt },
+            );
+        }
+
+        let name_x = bar_mid_x + 18;
+        let name_max_w = ((if sub_x > bar_mid_x + 140 { sub_x } else { bx }) - name_x - 12).max(80);
+        ui.cv.text_in(
+            ui.f,
+            PX,
+            R::new(name_x, cy - 7, name_max_w, 14),
+            &it.name,
+            if is_cur { ink_dark } else { pure_white },
+        );
+
+        ui.zone(hit_r, Act::LRun(vi), Cur::Pointer);
+    }
+
+    // ── 3. Slanted Pill Scrollbar (tracks selected app `l.cur` + click & drag) ──
+    ui.cv.opacity = base_alpha;
+    if total > vis_rows {
+        let track_h = (vis_rows as i32 * ROW_STEP - ROW_GAP).max(32) as f32;
+        let thumb_h = (track_h * (vis_rows as f32 / total as f32)).clamp(30.0, track_h * 0.65);
+        let track_top_cx = bot_x + bot_w - 11.5 - (list_top - bot_y) as f32 * SLANT;
+
+        let sb_pos = QUICK_ANIM.with(|c| c.get().sb_pos.clamp(0.0, 1.0));
+        let thumb_y = list_top as f32 + (track_h - thumb_h) * sb_pos;
+        let thumb_top_cx = bot_x + bot_w - 11.5 - (thumb_y - bot_y as f32) * SLANT;
+
+        // Check hover across the slanted scrollbar channel so the pill swells subtly on hover/drag
+        let mid_cx = bot_x + bot_w - 11.5 - (list_top as f32 + track_h * 0.5 - bot_y as f32) * SLANT;
+        let sb_hov_r = R::new((mid_cx - 12.0).round() as i32, list_top, 24, track_h.round() as i32);
+        let sb_active = ui.hover(sb_hov_r);
+
+        // Background slanted pill track
+        draw_ql_slant_pill(
+            ui,
+            track_top_cx,
+            list_top as f32,
+            track_h,
+            2.6,
+            SLANT,
+            border_dim.alpha(if sb_active { 0.52 } else { 0.34 }),
+        );
+        // Foreground slanted pill handle smoothly following `l.cur`
+        draw_ql_slant_pill(
+            ui,
+            thumb_top_cx,
+            thumb_y,
+            thumb_h,
+            if sb_active { 3.3 } else { 2.8 },
+            SLANT,
+            acc_hi.alpha(if sb_active { 1.0 } else { 0.94 }),
+        );
+
+        // Slanted click-to-jump & drag-to-scrub hit slices along the scrollbar channel
+        let slices = total.min(24).max(1);
+        for si in 0..slices {
+            let sy0 = list_top + ((si as f32 / slices as f32) * track_h).round() as i32;
+            let sy1 = list_top + (((si + 1) as f32 / slices as f32) * track_h).round() as i32;
+            let sh = (sy1 - sy0).max(1);
+            let sy_mid = sy0 as f32 + sh as f32 * 0.5;
+            let cx = bot_x + bot_w - 11.5 - (sy_mid - bot_y as f32) * SLANT;
+            let idx = if slices <= 1 {
+                0
+            } else {
+                ((si as f32 / (slices - 1) as f32) * (total - 1) as f32).round() as usize
+            };
+            ui.zone(
+                R::new((cx - 9.0).round() as i32, sy0, 18, sh),
+                Act::LPage(idx.min(total - 1)),
+                Cur::Pointer,
+            );
+        }
+    }
+
+    ui.cv.opacity = parent_alpha;
 }
