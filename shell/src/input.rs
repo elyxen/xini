@@ -102,7 +102,9 @@ impl App {
             PointerEventKind::Motion { .. } => {
                 let before = self.ptr.and_then(|p| if p.0 == sid { self.zone_at(sid, p.1, p.2) } else { None });
                 self.ptr = Some((sid, x, y));
-                if crate::launcher::carousel_drag_motion(&self.st, x as f32) {
+                if crate::launcher::carousel_drag_motion(&self.st, x as f32)
+                    || crate::launcher::float_drag_motion(&mut self.st, x as f32, y as f32)
+                {
                     self.set_cursor(Cur::Grab);
                     self.mark(sid);
                     return;
@@ -124,7 +126,9 @@ impl App {
             PointerEventKind::Press { button, .. } => {
                 self.ptr = Some((sid, x, y));
                 if button == 0x110 && matches!(self.surf_kind(sid), Some(SKind::Modal)) {
-                    if crate::launcher::carousel_drag_press(&self.st, x as f32, y as f32) {
+                    if crate::launcher::carousel_drag_press(&self.st, x as f32, y as f32)
+                        || crate::launcher::float_drag_press(&self.st, x as f32, y as f32)
+                    {
                         self.mark(sid);
                     }
                 }
@@ -178,7 +182,10 @@ impl App {
                 self.mark(sid);
             }
             PointerEventKind::Release { button, .. } => {
-                if button == 0x110 && crate::launcher::carousel_drag_release(&self.st) {
+                if button == 0x110
+                    && (crate::launcher::carousel_drag_release(&self.st)
+                        || crate::launcher::float_drag_release(&mut self.st))
+                {
                     self.press = None;
                     self.set_cursor(Cur::Default);
                     self.mark(sid);
@@ -201,14 +208,26 @@ impl App {
                     }
                 }
             }
-            PointerEventKind::Axis { vertical, .. } => {
+            PointerEventKind::Axis { vertical, horizontal, .. } => {
                 let d = if vertical.discrete != 0 { vertical.discrete as f64 } else if vertical.value120 != 0 { vertical.value120 as f64 / 120.0 } else { vertical.absolute / 15.0 };
+                let dh = if horizontal.discrete != 0 { horizontal.discrete as f64 } else if horizontal.value120 != 0 { horizontal.value120 as f64 / 120.0 } else { horizontal.absolute / 15.0 };
+                let is_discrete = vertical.discrete != 0 || horizontal.discrete != 0;
+                if d.abs() < 0.01 && dh.abs() < 0.01 {
+                    return;
+                }
+                if matches!(self.surf_kind(sid), Some(SKind::Modal))
+                    && crate::launcher::float_wheel_scroll(&mut self.st, x as f32, y as f32, d as f32, dh as f32, is_discrete)
+                {
+                    self.mark(sid);
+                    return;
+                }
                 if d.abs() < 0.01 {
                     return;
                 }
                 if matches!(self.surf_kind(sid), Some(SKind::Modal)) {
                     let step = if d > 0.0 { 1 } else { -1 };
                     if crate::launcher::quick_wheel_scroll(&mut self.st, x as f32, y as f32, step) {
+                        self.st.launcher.sync_preview(self.tx.clone());
                         self.mark(sid);
                         return;
                     }
@@ -245,6 +264,7 @@ impl App {
             if matches!(self.surf_kind(sid), Some(SKind::Modal))
                 && crate::launcher::quick_scrollbar_scrub(&mut self.st, y as f32)
             {
+                self.st.launcher.sync_preview(self.tx.clone());
                 self.mark(sid);
                 return;
             }
