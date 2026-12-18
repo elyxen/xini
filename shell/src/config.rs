@@ -151,6 +151,10 @@ pub struct Settings {
     pub bar_ws_anim: bool,
     /// плавная анимация панели задач на баре (фокус, появление, сдвиг)
     pub bar_task_anim: bool,
+    /// override Niri window-resize with 1:1 unstretched reveal + crossfade shader
+    pub niri_crisp_resize: bool,
+    /// override original Yami Bayer dissolve window-open & window-close with smooth glide+fade
+    pub niri_smooth_windows: bool,
     /// свои анимации групп панелей (ANIM_GROUPS); нет ключа — как везде
     pub anims: std::collections::BTreeMap<String, Anim>,
     /// строки развёртки поверх панелей шелла
@@ -442,6 +446,12 @@ pub struct Settings {
     pub drawer_cards: bool,
     /// стиль карточек в док-меню: 0 = Cartridge Rack, 1 = Bento Grid
     pub drawer_layout: u8,
+    /// отдельный клавиатурный Quick Launcher (наклонная панель по Alt+Space)
+    pub quick_launcher: bool,
+    /// optional frosted Niri background blur behind the slanted Quick Launcher panels
+    pub quick_launcher_blur: bool,
+    /// sync Quick Launcher accent color with skwd-wall wallpaper palette (false = pure monochrome)
+    pub quick_launcher_accent: bool,
     pub launcher_dim: f32,
     /// свои имена звуковых устройств: имя PipeWire (`pactl list sinks`) → как показывать
     pub audio_names: std::collections::BTreeMap<String, String>,
@@ -584,6 +594,8 @@ impl Default for Settings {
             anim_style: "default".into(),
             bar_ws_anim: true,
             bar_task_anim: true,
+            niri_crisp_resize: true,
+            niri_smooth_windows: true,
             anims: Default::default(),
             scanlines: false,
             lite: false,
@@ -745,6 +757,9 @@ impl Default for Settings {
             drawer_rows: 3,
             drawer_cards: true,
             drawer_layout: 1,
+            quick_launcher: true,
+            quick_launcher_blur: false,
+            quick_launcher_accent: false,
             launcher_dim: 0.55,
             audio_names: Default::default(),
             portal_files: true,
@@ -1280,6 +1295,9 @@ impl Settings {
     pub fn blur_on(&self) -> bool {
         self.blur_shell && !self.lite
     }
+    pub fn quick_blur_on(&self) -> bool {
+        self.quick_launcher_blur && !self.lite
+    }
     pub fn blur_term(&self) -> bool {
         self.blur_term && !self.lite
     }
@@ -1306,6 +1324,94 @@ impl Settings {
     /// rules.kdl для niri уровня `lvl` (0 — сток, иначе наш форк: allow-tearing; ≥ 4 —
     /// `show-only-in`; ≥ 5 — `hide-from`); curtain — шторка опущена (без `show-only-in` тогда
     /// прячутся окна). Матовость — размытие под терминалами (панели шелла — своим регионом)
+    /// Optional smooth whole-window Niri animation overrides (settings -> animations).
+    /// - `niri_smooth_windows`: overrides Yami's Bayer dissolve with Niri's native center-scale
+    ///   open spring and its exact reverse mirror for `window-close` (shrinks 1.0 -> 0.5 + fade out).
+    /// - `niri_crisp_resize`: overrides default stretchy `window-resize` with a 1:1 unstretched
+    ///   reveal + feathered crossfade so text, images, and app pills never expand weirdly.
+    fn resize_anim_kdl(&self, l: &mut Vec<String>) {
+        if self.lite || !self.animations || (!self.niri_smooth_windows && !self.niri_crisp_resize) {
+            return;
+        }
+        l.push("// smooth whole-window Niri animations (settings -> animations): overrides yami base.kdl".into());
+        l.push("animations {".into());
+        if self.niri_smooth_windows {
+            // Native center-scale open spring (0.5 -> 1.0 + fade in)
+            l.push("    window-open {".into());
+            l.push("        spring damping-ratio=0.88 stiffness=560 epsilon=0.0001".into());
+            l.push("    }".into());
+            // Exact reverse mirror of window-open (1.0 -> 0.5 + fade out)
+            l.push("    window-close {".into());
+            l.push("        spring damping-ratio=0.95 stiffness=580 epsilon=0.0001".into());
+            l.push(
+                r####"        custom-shader r#"
+            vec4 close_color(vec3 coords_geo, vec3 size_geo) {
+                float p = 1.0 - clamp(niri_clamped_progress, 0.0, 1.0);
+                float scale = max(0.001, p * 0.5 + 0.5);
+                vec3 cg = vec3((coords_geo.xy - vec2(0.5)) / scale + vec2(0.5), 1.0);
+                vec3 tc = niri_geo_to_tex * cg;
+                if (tc.x < 0.0 || tc.x > 1.0 || tc.y < 0.0 || tc.y > 1.0)
+                    return vec4(0.0);
+                vec4 color = texture2D(niri_tex, tc.st);
+                return color * p;
+            }
+        "#"####
+                    .into(),
+            );
+            l.push("    }".into());
+            l.push("    window-movement {".into());
+            l.push("        spring damping-ratio=0.92 stiffness=680 epsilon=0.0001".into());
+            l.push("    }".into());
+        }
+        if self.niri_crisp_resize {
+            l.push("    window-resize {".into());
+            l.push("        spring damping-ratio=0.96 stiffness=760 epsilon=0.0001".into());
+            l.push(
+                r####"        custom-shader r#"
+            vec4 resize_color(vec3 coords_curr_geo, vec3 size_curr_geo) {
+                if (coords_curr_geo.x < 0.0 || coords_curr_geo.x > 1.0 || coords_curr_geo.y < 0.0 || coords_curr_geo.y > 1.0)
+                    return vec4(0.0);
+                vec3 c_prev = niri_curr_geo_to_prev_geo * coords_curr_geo;
+                vec3 c_next = niri_curr_geo_to_next_geo * coords_curr_geo;
+                bool in_prev = c_prev.x >= 0.0 && c_prev.x <= 1.0 && c_prev.y >= 0.0 && c_prev.y <= 1.0;
+                bool in_next = c_next.x >= 0.0 && c_next.x <= 1.0 && c_next.y >= 0.0 && c_next.y <= 1.0;
+                float p = smoothstep(0.0, 1.0, clamp(niri_clamped_progress, 0.0, 1.0));
+                if (in_prev && in_next) {
+                    vec4 col_prev = texture2D(niri_tex_prev, (niri_geo_to_tex_prev * c_prev).st);
+                    vec4 col_next = texture2D(niri_tex_next, (niri_geo_to_tex_next * c_next).st);
+                    float sx = max(abs(niri_curr_geo_to_prev_geo[0][0]), 0.0001);
+                    float sy = max(abs(niri_curr_geo_to_prev_geo[1][1]), 0.0001);
+                    float nx = max(abs(niri_curr_geo_to_next_geo[0][0]), 0.0001);
+                    float ny = max(abs(niri_curr_geo_to_next_geo[1][1]), 0.0001);
+                    float fx = sx > 1.001 ? smoothstep(0.0, 16.0, (1.0 - c_prev.x) * size_curr_geo.x / sx) : 1.0;
+                    float fy = sy > 1.001 ? smoothstep(0.0, 16.0, (1.0 - c_prev.y) * size_curr_geo.y / sy) : 1.0;
+                    float gx = nx > 1.001 ? smoothstep(0.0, 16.0, (1.0 - c_next.x) * size_curr_geo.x / nx) : 1.0;
+                    float gy = ny > 1.001 ? smoothstep(0.0, 16.0, (1.0 - c_next.y) * size_curr_geo.y / ny) : 1.0;
+                    float w_prev = (1.0 - p) * fx * fy;
+                    float w_next = p * gx * gy;
+                    float w_sum = w_prev + w_next;
+                    if (w_sum <= 0.0001)
+                        return col_next;
+                    return (col_prev * w_prev + col_next * w_next) / w_sum;
+                }
+                if (in_next) {
+                    return texture2D(niri_tex_next, (niri_geo_to_tex_next * c_next).st);
+                }
+                if (in_prev) {
+                    return texture2D(niri_tex_prev, (niri_geo_to_tex_prev * c_prev).st);
+                }
+                vec3 clamped = vec3(clamp(c_next.xy, 0.001, 0.999), 1.0);
+                return texture2D(niri_tex_next, (niri_geo_to_tex_next * clamped).st);
+            }
+        "#"####
+                    .into(),
+            );
+            l.push("    }".into());
+        }
+        l.push("}".into());
+        l.push(String::new());
+    }
+
     pub fn fx_kdl(&self, lvl: u32, curtain: bool) -> String {
         let mut l: Vec<String> = vec!["// yami: written by the shell (settings → look, windows, games, services). Do not edit by hand: it is rewritten.".into(), String::new()];
         self.float_kdl(&mut l);
@@ -1318,7 +1424,8 @@ impl Settings {
         if self.lite {
             crate::lite::kdl(&mut l);
         }
-        if !self.blur_term() && !self.blur_on() {
+        self.resize_anim_kdl(&mut l);
+        if !self.blur_term() && !self.blur_on() && !self.quick_blur_on() {
             l.push("blur { off; }".into());
             return l.join("\n") + "\n";
         }

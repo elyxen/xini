@@ -202,6 +202,9 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
     ui.toggle(R::new(b.x, y, half, 26), "анимация столов", "", s.bar_ws_anim, Act::SBool("bar_ws_anim"));
     ui.toggle(R::new(x2, y, half, 26), "анимация задач", "", s.bar_task_anim, Act::SBool("bar_task_anim"));
     y += 34;
+    ui.toggle(R::new(b.x, y, half, 36), "Smooth open/close", "Replace Yami pixel dissolve", s.niri_smooth_windows, Act::SBool("niri_smooth_windows"));
+    ui.toggle(R::new(x2, y, half, 36), "Crisp resize (1:1)", "No-stretch smooth resize", s.niri_crisp_resize, Act::SBool("niri_crisp_resize"));
+    y += 42;
     ui.slider(R::new(b.x, y, b.w, 40), "скорость анимаций (меньше — быстрее)", (s.anim_speed - 0.3) / 1.7, &format!("×{:.1}", s.anim_speed), 17, Act::SSlider("anim_speed", 0.3, 2.0, 17));
     y += 50;
 

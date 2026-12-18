@@ -147,6 +147,9 @@ impl App {
                     "lite" => s.lite = !s.lite,
                     "anim_close" => s.anim_close = !s.anim_close,
                     "drawer_cards" => s.drawer_cards = !s.drawer_cards,
+                    "quick_launcher" => s.quick_launcher = !s.quick_launcher,
+                    "quick_launcher_blur" => s.quick_launcher_blur = !s.quick_launcher_blur,
+                    "quick_launcher_accent" => s.quick_launcher_accent = !s.quick_launcher_accent,
                     "startup_anim" => {
                         self.toggle_startup_anim();
                         self.settings_changed();
@@ -157,6 +160,8 @@ impl App {
                     "anim_smooth" => s.anim_smooth = !s.anim_smooth,
                     "bar_ws_anim" => s.bar_ws_anim = !s.bar_ws_anim,
                     "bar_task_anim" => s.bar_task_anim = !s.bar_task_anim,
+                    "niri_crisp_resize" => s.niri_crisp_resize = !s.niri_crisp_resize,
+                    "niri_smooth_windows" => s.niri_smooth_windows = !s.niri_smooth_windows,
                     "scanlines" => s.scanlines = !s.scanlines,
                     "lock_sleep" => s.lock_sleep = !s.lock_sleep,
                     "osd_bright" => s.osd_bright = !s.osd_bright,
