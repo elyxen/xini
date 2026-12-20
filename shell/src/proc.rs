@@ -144,10 +144,25 @@ impl App {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        // Scoped NVIDIA Mode: route ONLY games, game launchers, and Blender to NVIDIA dGPU
+        // Dual-Mode GPU routing: NVIDIA for games & Blender in NVIDIA Mode, strict Intel iGPU for everything else
         if crate::games::should_use_nvidia(argv) {
             crate::games::apply_nvidia_env(&mut cmd);
+        } else {
+            crate::games::apply_intel_env(&mut cmd);
         }
+        let _ = cmd.status();
+    }
+    pub fn spawn_nvidia(argv: &[String]) {
+        if argv.is_empty() {
+            return;
+        }
+        let mut cmd = std::process::Command::new("setsid");
+        cmd.arg("-f")
+            .args(argv)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        crate::games::apply_nvidia_env(&mut cmd);
         let _ = cmd.status();
     }
     pub fn sh(cmd: &str) {

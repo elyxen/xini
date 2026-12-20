@@ -87,6 +87,8 @@ impl crate::app::App {
             c if c.starts_with("launcher ") => self.launcher_with(c["launcher ".len()..].trim()),
             "night" => self.night_toggle(),
             "gamemode" => self.toggle_game_mode(),
+            "intelmode" => self.set_gpu_mode(false),
+            "nvidiamode" => self.set_gpu_mode(true),
             "sidebar" => {
                 let out = self.focus_out();
                 self.open_popup("sidebar", &out, (0, 0));

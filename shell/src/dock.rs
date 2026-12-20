@@ -536,8 +536,14 @@ impl App {
                 }
             }
         }
-        let dock = self.find(&SKind::Dock).into_iter().next();
+        let mut dock = self.find(&SKind::Dock).into_iter().next();
         if show {
+            if let Some(id) = dock {
+                if self.surfs.get(&id).is_some_and(|s| s.closing) {
+                    self.destroy(id);
+                    dock = None;
+                }
+            }
             for id in self.find(&SKind::DockEdge) {
                 self.destroy(id);
             }
@@ -609,7 +615,7 @@ impl App {
     /// тик: курсор ушёл давно — спрятать (плюс страховка от пропущенного Wayland Leave)
     pub fn dock_tick(&mut self) {
         let ptr_on_dock = self.ptr.is_some_and(|(sid, _, _)| {
-            matches!(self.surf_kind(sid), Some(SKind::Dock | SKind::DockEdge))
+            self.surfs.get(&sid).is_some_and(|s| !s.closing && matches!(s.kind, SKind::Dock | SKind::DockEdge))
         });
         if self.st.dock_hover && !ptr_on_dock && self.st.dock_leave.is_none() && self.st.menu.is_none() {
             self.st.dock_leave = Some(Instant::now());
@@ -617,7 +623,7 @@ impl App {
         if let Some(t) = self.st.dock_leave {
             if ptr_on_dock {
                 self.st.dock_leave = None;
-            } else if t.elapsed().as_millis() > 650 && self.st.menu.is_none() {
+            } else if t.elapsed().as_millis() > 180 && self.st.menu.is_none() {
                 self.st.dock_leave = None;
                 self.st.dock_hover = false;
                 self.sync_dock();
@@ -635,6 +641,10 @@ impl App {
             argv.insert(0, "kitty".into());
         }
         App::spawn(&argv);
+        if self.st.set.dock_hide != "never" {
+            self.st.dock_hover = false;
+            self.st.dock_leave = None;
+        }
         self.st.dock_bounce.retain(|b| b.0 != it.id);
         if self.st.set.dock_bounce && self.st.set.anim() {
             self.st.dock_bounce.push((it.id.clone(), Instant::now()));
@@ -740,6 +750,7 @@ impl App {
         }
         if !it.exec.is_empty() {
             items.push(MItem::new("новое окно", "plus", MAct::Dock(id, "new")));
+            items.push(MItem::new("Run on NVIDIA", "gamepad", MAct::Dock(id, "nvidia")));
         }
         items.push(MItem::new(if it.pinned { "открепить" } else { "закрепить" }, "pin", MAct::Dock(id, "pin")));
         if it.pinned {
@@ -838,6 +849,25 @@ impl App {
             "new" => {
                 if let Some(it) = it {
                     self.dock_launch(&it);
+                    if self.st.modal == Some(Modal::Launcher) {
+                        self.close_modal();
+                    }
+                }
+                return;
+            }
+            "nvidia" => {
+                if let Some(it) = it {
+                    if !it.exec.is_empty() {
+                        let mut argv = icons::exec_argv(&it.exec);
+                        if it.terminal {
+                            argv.insert(0, "kitty".into());
+                        }
+                        App::spawn_nvidia(&argv);
+                        if self.st.set.dock_hide != "never" {
+                            self.st.dock_hover = false;
+                            self.st.dock_leave = None;
+                        }
+                    }
                     if self.st.modal == Some(Modal::Launcher) {
                         self.close_modal();
                     }

@@ -216,6 +216,7 @@ impl App {
             }
             Act::SideShot => self.ipc("screenshot area"),
             Act::GameModeToggle => self.toggle_game_mode(),
+            Act::GpuModeSet(nv) => self.set_gpu_mode(nv),
             Act::SideClose => self.close_popup(),
             Act::BarBg => match button {
                 RMB => {

@@ -82,6 +82,7 @@ pub fn kdl(set: &crate::config::Settings, yami: bool, l: &mut Vec<String>) {
         env.push("    MESA_SHADER_CACHE_MAX_SIZE \"12G\"".into());
     }
     crate::gameboost::env_kdl(set, &mut env);
+    append_igpu_kdl_env(&mut env);
     if !env.is_empty() {
         l.push("environment {".into());
         l.append(&mut env);
@@ -184,7 +185,7 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
     ui.toggle(R::new(r, y, half, 40), "большой кеш шейдеров", "меньше фризов в новых сценах", s.game_cache, Act::SBool("game_cache"));
 }
 
-// ── Scoped NVIDIA Mode: wake & hold RTX dGPU + route ONLY games & Blender to NVIDIA ──
+// ── Dual-Mode GPU Manager: Intel Mode (0W D3cold) + NVIDIA Mode (Games & Blender -> RTX) ──
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -221,13 +222,69 @@ fn gpu_hold() -> &'static Mutex<Option<GpuWakeHold>> {
     GPU_HOLD.get_or_init(|| Mutex::new(None))
 }
 
-/// Fast lock-free check used by `App::spawn`.
+/// Fast lock-free check: true when NVIDIA Mode is active.
 pub fn is_manual_active() -> bool {
     GAME_MODE_ON.load(Ordering::Relaxed)
 }
 
-/// Scoped target filter: while NVIDIA Mode is ON, ONLY Blender, games, and game launchers
-/// receive NVIDIA PRIME offload. Browsers, Krita, terminals, Sonora, etc. stay on the Intel iGPU.
+fn intel_vk_icds() -> String {
+    let mut out = Vec::new();
+    for p in [
+        "/usr/share/vulkan/icd.d/intel_icd.x86_64.json",
+        "/usr/share/vulkan/icd.d/intel_icd.i686.json",
+    ] {
+        if Path::new(p).exists() {
+            out.push(p);
+        }
+    }
+    out.join(":")
+}
+
+fn find_intel_pci_id() -> String {
+    if let Ok(rd) = std::fs::read_dir("/sys/bus/pci/devices") {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let vend = std::fs::read_to_string(p.join("vendor")).unwrap_or_default();
+            let cls = std::fs::read_to_string(p.join("class")).unwrap_or_default();
+            if vend.trim().eq_ignore_ascii_case("0x8086")
+                && (cls.trim().starts_with("0x0300") || cls.trim().starts_with("0x0302"))
+            {
+                let dev = std::fs::read_to_string(p.join("device"))
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_start_matches("0x")
+                    .to_lowercase();
+                if !dev.is_empty() {
+                    return format!("8086:{dev}!");
+                }
+            }
+        }
+    }
+    "8086:a7a8!".to_string()
+}
+
+/// Writes Intel-only default environment lines into `~/.config/yami/niri/rules.kdl` on hybrid
+/// Intel+NVIDIA systems so basic desktop apps never probe the dGPU.
+fn append_igpu_kdl_env(env: &mut Vec<String>) {
+    if find_nvidia_pci().is_none() {
+        return;
+    }
+    let intel_id = find_intel_pci_id();
+    env.push(format!("    MESA_VK_DEVICE_SELECT \"{intel_id}\""));
+    let icds = intel_vk_icds();
+    if !icds.is_empty() {
+        env.push(format!("    VK_DRIVER_FILES \"{icds}\""));
+        env.push(format!("    VK_ICD_FILENAMES \"{icds}\""));
+    }
+    let mesa_egl = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
+    if Path::new(mesa_egl).exists() {
+        env.push(format!("    __EGL_VENDOR_LIBRARY_FILENAMES \"{mesa_egl}\""));
+    }
+    env.push("    __GLX_VENDOR_LIBRARY_NAME \"mesa\"".into());
+}
+
+/// Scoped target filter: in NVIDIA Mode, ONLY Blender, games, and game launchers receive
+/// NVIDIA PRIME offload. In Intel Mode, EVERY app stays on the Intel iGPU.
 pub fn should_use_nvidia(argv: &[String]) -> bool {
     if !is_manual_active() || argv.is_empty() {
         return false;
@@ -304,8 +361,31 @@ pub fn should_use_nvidia(argv: &[String]) -> bool {
     false
 }
 
-/// Apply NVIDIA PRIME render offload env vars to a child Command (including explicit NVIDIA EGL
-/// for native Wayland apps like Blender) and strip any Intel-locking vars inherited from Niri.
+/// Strict Intel iGPU isolation for desktop apps (prevents Vulkan/EGL/GLX probes from waking RTX).
+pub fn apply_intel_env(cmd: &mut Command) {
+    for k in [
+        "__NV_PRIME_RENDER_OFFLOAD",
+        "__NV_PRIME_RENDER_OFFLOAD_PROVIDER",
+        "__VK_LAYER_NV_optimus",
+        "NV_PRIME_RENDER_OFFLOAD",
+        "DRI_PRIME",
+    ] {
+        cmd.env_remove(k);
+    }
+    let icds = intel_vk_icds();
+    if !icds.is_empty() {
+        cmd.env("VK_DRIVER_FILES", &icds)
+            .env("VK_ICD_FILENAMES", &icds);
+    }
+    cmd.env("MESA_VK_DEVICE_SELECT", find_intel_pci_id())
+        .env("__GLX_VENDOR_LIBRARY_NAME", "mesa");
+    let mesa_egl = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
+    if Path::new(mesa_egl).exists() {
+        cmd.env("__EGL_VENDOR_LIBRARY_FILENAMES", mesa_egl);
+    }
+}
+
+/// Full NVIDIA PRIME render offload + explicit NVIDIA EGL for native Wayland apps like Blender.
 pub fn apply_nvidia_env(cmd: &mut Command) {
     for k in [
         "VK_ICD_FILENAMES",
@@ -330,7 +410,6 @@ pub fn apply_nvidia_env(cmd: &mut Command) {
     }
 }
 
-/// Find the NVIDIA discrete GPU PCI sysfs dir (vendor 0x10de, display/3D class 0x0300/0x0302).
 fn find_nvidia_pci() -> Option<PathBuf> {
     if let Ok(rd) = std::fs::read_dir("/sys/bus/pci/devices") {
         for ent in rd.flatten() {
@@ -362,7 +441,6 @@ fn acquire_game_inhibit() -> Option<zbus::zvariant::OwnedFd> {
     m.body().deserialize::<zbus::zvariant::OwnedFd>().ok()
 }
 
-/// Fallback sleeping CUDA-context holder used ONLY if `/sys/.../power/control` is not user-writable.
 fn spawn_gpu_keeper() -> Option<Child> {
     let py = r#"
 import ctypes, signal, subprocess, sys, time
@@ -411,8 +489,6 @@ pub fn gpu_is_awake() -> bool {
         .unwrap_or(false)
 }
 
-/// Wake and hold the NVIDIA dGPU out of D3cold when `on == true`; release when `on == false`
-/// so the GPU automatically suspends back to D3cold (0W).
 pub fn set_gpu_awake(on: bool) {
     GAME_MODE_ON.store(on, Ordering::Relaxed);
     let mut slot = gpu_hold().lock().unwrap();
@@ -428,6 +504,8 @@ pub fn set_gpu_awake(on: bool) {
                 }
             }
             drop(h._inhibit);
+        } else if let Some(dir) = find_nvidia_pci() {
+            let _ = std::fs::write(dir.join("power/control"), "auto");
         }
         return;
     }
@@ -451,7 +529,6 @@ pub fn set_gpu_awake(on: bool) {
     });
 }
 
-/// Called from `tick.rs` once/sec. Does nothing when NVIDIA Mode is OFF or when `power/control` holds D0.
 pub fn keep_gpu_awake_tick(active: bool) {
     if !active {
         return;
@@ -472,18 +549,13 @@ pub fn keep_gpu_awake_tick(active: bool) {
 }
 
 impl App {
-    /// Toggle scoped NVIDIA Mode:
-    /// - Wakes & holds the NVIDIA dGPU out of D3cold (`0W` -> `D0 active`) at 0% CPU.
-    /// - Routes ONLY games, game launchers (Irori, Steam, Lutris, etc.), and Blender onto NVIDIA
-    ///   (with explicit `10_nvidia.json` EGL for native Wayland), leaving Krita/browsers on Intel iGPU.
-    /// - Switches power profile to `performance` (restores previous on OFF), enables DND, inhibits idle.
-    pub fn toggle_game_mode(&mut self) {
+    pub fn set_gpu_mode(&mut self, nvidia: bool) {
         sync_extra_game_apps(&self.st.set.game_apps);
-        let on = !self.st.game.manual;
-        self.st.game.manual = on;
-        set_gpu_awake(on);
+        let changed = self.st.game.manual != nvidia;
+        self.st.game.manual = nvidia;
+        set_gpu_awake(nvidia);
 
-        if on {
+        if nvidia {
             if self.st.prof.present
                 && self.st.prof.active != "performance"
                 && self.st.prof.list.iter().any(|p| p == "performance")
@@ -494,7 +566,9 @@ impl App {
                 self.prof_set("performance".into());
             }
             crate::gpuproc::maybe_scan(true);
-            self.toast_note("NVIDIA Mode ON", "dGPU active · Games & Blender use RTX · Perf");
+            if changed {
+                self.toast_note("NVIDIA Mode", "RTX active · Games & Blender -> RTX · Perf");
+            }
         } else {
             if !self.st.game.game {
                 if let Some(prev) = self.st.game.prof_before.take() {
@@ -502,9 +576,15 @@ impl App {
                 }
             }
             crate::gpuproc::maybe_scan(true);
-            self.toast_note("NVIDIA Mode OFF", "RTX returning to D3cold (0W) · Desktop on iGPU");
+            if changed {
+                self.toast_note("Intel Mode", "All apps on Intel iGPU · RTX -> D3cold (0W)");
+            }
         }
         self.dirty(&crate::app::SKind::Bar);
         self.dirty(&crate::app::SKind::Popup);
+    }
+
+    pub fn toggle_game_mode(&mut self) {
+        self.set_gpu_mode(!self.st.game.manual);
     }
 }

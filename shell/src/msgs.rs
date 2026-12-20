@@ -19,7 +19,13 @@ impl App {
                 for e in evs {
                     match e {
                         niri::Ev::KbSwitched => self.show_osd("layout"),
-                        niri::Ev::NewWindow(id) => self.on_new_window(id),
+                        niri::Ev::NewWindow(id) => {
+                            if self.st.set.dock_hide != "never" {
+                                self.st.dock_hover = false;
+                                self.st.dock_leave = None;
+                            }
+                            self.on_new_window(id);
+                        }
                         niri::Ev::Casts => casts = true,
                         niri::Ev::Changed => {}
                     }

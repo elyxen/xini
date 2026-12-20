@@ -129,6 +129,7 @@ pub enum Act {
     SideBright,
     SideCaffeine,
     GameModeToggle,
+    GpuModeSet(bool),
     SideShot,
     SideClose,
     SideNotifScroll,

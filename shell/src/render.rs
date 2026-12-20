@@ -21,9 +21,10 @@ impl App {
             self.resize_popup();
         }
         let under = |s: &Surf| {
-            (covered.as_deref() == Some(s.output.as_str())
-                && matches!(s.kind, SKind::Bar | SKind::Widget(_) | SKind::Dock | SKind::Wall | SKind::Title(_) | SKind::Grip(_)))
-                || (!self.st.editing && matches!(s.kind, SKind::Widget(_)) && self.st.niri.output_has_windows(&s.output))
+            !s.closing
+                && ((covered.as_deref() == Some(s.output.as_str())
+                    && matches!(s.kind, SKind::Bar | SKind::Widget(_) | SKind::Dock | SKind::Wall | SKind::Title(_) | SKind::Grip(_)))
+                    || (!self.st.editing && matches!(s.kind, SKind::Widget(_)) && self.st.niri.output_has_windows(&s.output)))
         };
         let mut ids: Vec<u32> = self.surfs.iter().filter(|(_, s)| s.dirty && s.configured && !s.frame_pending && !under(s)).map(|(i, _)| *i).collect();
         // обои отложены в копии (wall_park): поверхность обоев ждёт полную картинку, шторка

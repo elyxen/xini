@@ -20,7 +20,7 @@ use zbus::blocking::Proxy;
 pub const ALL_MODULES: &[(&str, &str, &str)] = &[
     ("header", "Header", "Logo, clock, date, battery & settings"),
     ("toggles", "Quick Toggles", "Wi-Fi, Bluetooth, Night Light, DND"),
-    ("gamemode", "NVIDIA Mode", "Wake RTX dGPU for games & Blender"),
+    ("gamemode", "GPU Mode", "Switch between Intel Mode (0W) & NVIDIA Mode"),
     ("sliders", "Sliders", "Volume & brightness controls"),
     ("profiles", "Power Profiles", "Saver, Balanced & Performance"),
     ("stats", "System & GPU", "CPU, RAM, Intel iGPU & NVIDIA dGPU"),
@@ -335,7 +335,7 @@ fn fixed_mod_height(st: &State, id: &str) -> i32 {
     match id {
         "header" => 72,
         "toggles" => 144,
-        "gamemode" => 66,
+        "gamemode" => 84,
         "sliders" => 96,
         "profiles" => if st.prof.present { 46 } else { 0 },
         "stats" => 68,
@@ -470,88 +470,105 @@ fn draw_toggles(ui: &mut Ui, st: &State, b: R, mut y: i32) -> i32 {
 
 fn draw_gamemode(ui: &mut Ui, st: &State, b: R, y: i32) -> i32 {
     let t = ui.t;
-    let on = st.game.manual;
+    let nv = st.game.manual;
     let awake = crate::games::gpu_is_awake();
-    let r = R::new(b.x, y, b.w, 56);
-    let hov = ui.hover(r);
+    let r = R::new(b.x, y, b.w, 74);
 
-    let bg = if on {
-        t.red
-    } else if hov {
-        t.surface_hi
-    } else {
-        t.surface
-    };
-    let bd = if on {
-        t.ember
-    } else if hov {
-        t.red.alpha(0.85)
-    } else {
-        t.border
-    };
-    ui.cv.rounded_fill(r, 4, bg);
-    ui.cv.rounded_outline(r, 4, 1, bd);
+    ui.cv.rounded_fill(r, 4, t.surface);
+    ui.cv.rounded_outline(r, 4, 1, if nv { t.red.alpha(0.75) } else { t.border });
 
-    // Gamepad icon badge
-    let ib = R::new(r.x + 10, r.cy() - 15, 30, 30);
+    // Top row: label + live hardware power badge
+    let (pill_lbl, pill_bg, pill_fg) = if nv && awake {
+        ("RTX ACTIVE", t.red.alpha(0.22), t.red)
+    } else if nv {
+        ("WAKING...", t.red.alpha(0.16), t.text_dim)
+    } else if !awake {
+        ("D3cold · 0W", crate::gpuproc::NVIDIA_GREEN.alpha(0.16), crate::gpuproc::NVIDIA_GREEN)
+    } else {
+        ("dGPU AWAKE", t.ember.alpha(0.20), t.ember)
+    };
+    let pw = ui.f.width(PX, pill_lbl) + 14;
+    let pr = R::new(r.right() - pw - 10, r.y + 8, pw, 20);
+    ui.cv.rounded_fill(pr, 4, pill_bg);
+    ui.cv.text_center(ui.f, PX, pr, pill_lbl, pill_fg);
+
+    let title_w = (pr.x - (r.x + 10) - 8).max(60);
+    ui.cv.text_in(ui.f, PX, R::new(r.x + 10, r.y + 9, title_w, 18), "GPU Mode", t.text_hi);
+
+    // Bottom row: two explicit mode buttons [ Intel Mode ] [ NVIDIA Mode ]
+    let gap = 6;
+    let bw = (r.w - 20 - gap) / 2;
+    let r_intel = R::new(r.x + 10, r.y + 34, bw, 30);
+    let r_nv = R::new(r_intel.right() + gap, r.y + 34, r.right() - 10 - (r_intel.right() + gap), 30);
+
+    let hov_i = ui.hover(r_intel);
+    let intel_on = !nv;
     ui.cv.rounded_fill(
-        ib,
+        r_intel,
         4,
-        if on {
-            t.on_accent.alpha(0.18)
+        if intel_on {
+            crate::gpuproc::INTEL_BLUE
+        } else if hov_i {
+            t.surface_hi
         } else {
             t.code_bg.alpha(0.85)
         },
     );
-    ui.cv.icon("gamepad", ib.x + 8, ib.y + 8, 2, if on { t.on_accent } else { t.red });
-
-    // Status pill on the right edge of the full-width card
-    let pill_lbl = if on && awake {
-        "dGPU ON"
-    } else if on {
-        "WAKING"
-    } else {
-        "OFF"
-    };
-    let pw = ui.f.width(PX, pill_lbl) + 16;
-    let pr = R::new(r.right() - pw - 10, r.cy() - 11, pw, 22);
-    ui.cv.rounded_fill(
-        pr,
+    ui.cv.rounded_outline(
+        r_intel,
         4,
-        if on {
-            t.on_accent.alpha(0.20)
+        1,
+        if intel_on {
+            crate::gpuproc::INTEL_BLUE
+        } else if hov_i {
+            crate::gpuproc::INTEL_BLUE.alpha(0.65)
         } else {
-            t.code_bg.alpha(0.90)
+            t.border
         },
     );
     ui.cv.text_center(
         ui.f,
         PX,
-        pr,
-        pill_lbl,
-        if on { t.on_accent } else { t.text_faint },
+        r_intel,
+        "Intel Mode",
+        if intel_on { t.on_accent } else if hov_i { t.text_hi } else { t.text_dim },
     );
+    ui.zone(r_intel, Act::GpuModeSet(false), Cur::Pointer);
 
-    let tx = ib.right() + 10;
-    let tw = (pr.x - tx - 8).max(40);
-    let sub = if on && awake {
-        "Games & Blender -> RTX · Perf"
-    } else if on {
-        "Waking RTX dGPU (games & Blender)"
-    } else {
-        "Wake RTX for games & Blender"
-    };
-    ui.cv.text_in(ui.f, PX, R::new(tx, r.y + 10, tw, 18), "NVIDIA Mode", if on { t.on_accent } else { t.text_hi });
-    ui.cv.text_in(
+    let hov_n = ui.hover(r_nv);
+    ui.cv.rounded_fill(
+        r_nv,
+        4,
+        if nv {
+            t.red
+        } else if hov_n {
+            t.surface_hi
+        } else {
+            t.code_bg.alpha(0.85)
+        },
+    );
+    ui.cv.rounded_outline(
+        r_nv,
+        4,
+        1,
+        if nv {
+            t.ember
+        } else if hov_n {
+            t.red.alpha(0.75)
+        } else {
+            t.border
+        },
+    );
+    ui.cv.text_center(
         ui.f,
         PX,
-        R::new(tx, r.y + 30, tw, 16),
-        sub,
-        if on { t.on_accent.alpha(0.85) } else { t.text_dim },
+        r_nv,
+        "NVIDIA Mode",
+        if nv { t.on_accent } else if hov_n { t.text_hi } else { t.text_dim },
     );
-    ui.zone(r, Act::GameModeToggle, Cur::Pointer);
+    ui.zone(r_nv, Act::GpuModeSet(true), Cur::Pointer);
 
-    y + 66
+    y + 84
 }
 
 fn draw_sliders(ui: &mut Ui, st: &State, b: R, y: i32) -> i32 {
