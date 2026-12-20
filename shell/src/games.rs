@@ -95,6 +95,7 @@ pub fn kdl(set: &crate::config::Settings, yami: bool, l: &mut Vec<String>) {
 pub struct GameMode {
     /// сейчас в фокусе игра / окно на весь экран
     pub game: bool,
+    pub manual: bool,
     pub fullscreen: bool,
     /// профиль до игры (чтобы вернуть)
     pub prof_before: Option<String>,
@@ -134,14 +135,16 @@ impl App {
                 self.st.game.prof_before = Some(self.st.prof.active.clone());
                 self.prof_set("performance".into());
             }
-        } else if let Some(p) = self.st.game.prof_before.take() {
-            self.prof_set(p);
+        } else if !self.st.game.manual {
+            if let Some(p) = self.st.game.prof_before.take() {
+                self.prof_set(p);
+            }
         }
     }
 
     /// уведомления сейчас только в историю: «не беспокоить» или игра на весь экран
     pub fn quiet(&self) -> bool {
-        self.st.set.dnd || (self.st.set.game_dnd && (self.st.game.game || self.st.game.fullscreen))
+        self.st.set.dnd || self.st.game.manual || (self.st.set.game_dnd && (self.st.game.game || self.st.game.fullscreen))
     }
 }
 
@@ -179,4 +182,329 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
     let nt = if p.ntsync { "PROTON_USE_NTSYNC=1" } else { "нет /dev/ntsync" };
     ui.toggle(R::new(l, y, half, 40), "ntsync для Proton", nt, s.game_ntsync, Act::SBool("game_ntsync"));
     ui.toggle(R::new(r, y, half, 40), "большой кеш шейдеров", "меньше фризов в новых сценах", s.game_cache, Act::SBool("game_cache"));
+}
+
+// ── Scoped NVIDIA Mode: wake & hold RTX dGPU + route ONLY games & Blender to NVIDIA ──
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+static GAME_MODE_ON: AtomicBool = AtomicBool::new(false);
+static EXTRA_GAME_APPS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn extra_game_apps() -> &'static Mutex<Vec<String>> {
+    EXTRA_GAME_APPS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn sync_extra_game_apps(raw: &str) {
+    let list: Vec<String> = raw
+        .split([',', ' '])
+        .map(|s| s.trim().trim_end_matches('*').to_lowercase())
+        .filter(|s| s.len() >= 2)
+        .collect();
+    if let Ok(mut g) = extra_game_apps().lock() {
+        *g = list;
+    }
+}
+
+struct GpuWakeHold {
+    child: Option<Child>,
+    _inhibit: Option<zbus::zvariant::OwnedFd>,
+    pci_dir: Option<PathBuf>,
+    wrote_power_ctrl: bool,
+}
+
+static GPU_HOLD: OnceLock<Mutex<Option<GpuWakeHold>>> = OnceLock::new();
+
+fn gpu_hold() -> &'static Mutex<Option<GpuWakeHold>> {
+    GPU_HOLD.get_or_init(|| Mutex::new(None))
+}
+
+/// Fast lock-free check used by `App::spawn`.
+pub fn is_manual_active() -> bool {
+    GAME_MODE_ON.load(Ordering::Relaxed)
+}
+
+/// Scoped target filter: while NVIDIA Mode is ON, ONLY Blender, games, and game launchers
+/// receive NVIDIA PRIME offload. Browsers, Krita, terminals, Sonora, etc. stay on the Intel iGPU.
+pub fn should_use_nvidia(argv: &[String]) -> bool {
+    if !is_manual_active() || argv.is_empty() {
+        return false;
+    }
+    let bin = argv[0]
+        .rsplit('/')
+        .next()
+        .unwrap_or(&argv[0])
+        .to_lowercase();
+    if bin.starts_with("yami-")
+        || matches!(
+            bin.as_str(),
+            "krita" | "helium" | "zen" | "firefox" | "chromium" | "ghostty" | "kitty" | "sonora"
+                | "systemctl" | "pavucontrol" | "nm-connection-editor" | "blueman-manager"
+        )
+    {
+        return false;
+    }
+    let joined = argv.join(" ").to_lowercase();
+    if joined.contains("krita") {
+        return false;
+    }
+
+    const TARGETS: &[&str] = &[
+        "blender",
+        "irori",
+        "steam",
+        "lutris",
+        "heroic",
+        "bottles",
+        "prismlauncher",
+        "polymc",
+        "multimc",
+        "minecraft",
+        "gamescope",
+        "gamemoderun",
+        "mangohud",
+        "proton",
+        "wine",
+        "umu-run",
+        "retroarch",
+        "rpcs3",
+        "ryujinx",
+        "dolphin-emu",
+        "pcsx2",
+        "cemu",
+        "duckstation",
+        "ppsspp",
+        "shadps4",
+        "azahar",
+        "citron",
+        "eden",
+        "suyu",
+        "yuzu",
+        "osu!",
+        "osu-lazer",
+        "minigalaxy",
+        "cartridges",
+        "rare",
+        "legendary",
+        "faugus",
+        "sober",
+        "vinegar",
+        ".exe",
+    ];
+    if TARGETS.iter().any(|k| bin.contains(k) || joined.contains(k)) {
+        return true;
+    }
+    if let Ok(extra) = extra_game_apps().lock() {
+        if extra.iter().any(|k| bin.contains(k) || joined.contains(k)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Apply NVIDIA PRIME render offload env vars to a child Command (including explicit NVIDIA EGL
+/// for native Wayland apps like Blender) and strip any Intel-locking vars inherited from Niri.
+pub fn apply_nvidia_env(cmd: &mut Command) {
+    for k in [
+        "VK_ICD_FILENAMES",
+        "VK_DRIVER_FILES",
+        "MESA_VK_DEVICE_SELECT",
+        "__EGL_VENDOR_LIBRARY_FILENAMES",
+        "DRI_PRIME",
+        "WLR_DRM_DEVICES",
+        "AQ_DRM_DEVICES",
+    ] {
+        cmd.env_remove(k);
+    }
+    cmd.env("__NV_PRIME_RENDER_OFFLOAD", "1")
+        .env("__NV_PRIME_RENDER_OFFLOAD_PROVIDER", "NVIDIA-G0")
+        .env("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
+        .env("__VK_LAYER_NV_optimus", "NVIDIA_only")
+        .env("NV_PRIME_RENDER_OFFLOAD", "1");
+
+    let nv_egl = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json";
+    if Path::new(nv_egl).exists() {
+        cmd.env("__EGL_VENDOR_LIBRARY_FILENAMES", nv_egl);
+    }
+}
+
+/// Find the NVIDIA discrete GPU PCI sysfs dir (vendor 0x10de, display/3D class 0x0300/0x0302).
+fn find_nvidia_pci() -> Option<PathBuf> {
+    if let Ok(rd) = std::fs::read_dir("/sys/bus/pci/devices") {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let vend = std::fs::read_to_string(p.join("vendor")).unwrap_or_default();
+            let cls = std::fs::read_to_string(p.join("class")).unwrap_or_default();
+            if vend.trim().eq_ignore_ascii_case("0x10de")
+                && (cls.trim().starts_with("0x0300") || cls.trim().starts_with("0x0302"))
+            {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn acquire_game_inhibit() -> Option<zbus::zvariant::OwnedFd> {
+    let c = crate::net::system()?;
+    let p = zbus::blocking::Proxy::new(
+        &c,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )
+    .ok()?;
+    let m = p
+        .call_method("Inhibit", &("idle", "yami", "nvidia mode", "block"))
+        .ok()?;
+    m.body().deserialize::<zbus::zvariant::OwnedFd>().ok()
+}
+
+/// Fallback sleeping CUDA-context holder used ONLY if `/sys/.../power/control` is not user-writable.
+fn spawn_gpu_keeper() -> Option<Child> {
+    let py = r#"
+import ctypes, signal, subprocess, sys, time
+stop = False
+def _h(_s, _f):
+    global stop
+    stop = True
+    sys.exit(0)
+signal.signal(signal.SIGTERM, _h)
+signal.signal(signal.SIGINT, _h)
+held = False
+for libname in ("libcuda.so.1", "libcuda.so"):
+    try:
+        cu = ctypes.CDLL(libname)
+        if cu.cuInit(0) == 0:
+            dev = ctypes.c_int(0)
+            ctx = ctypes.c_void_p()
+            if cu.cuDeviceGet(ctypes.byref(dev), 0) == 0 and cu.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) == 0:
+                held = True
+                break
+    except Exception:
+        pass
+if held:
+    while not stop:
+        signal.pause()
+else:
+    while not stop:
+        subprocess.run(["nvidia-smi", "-L"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(2.5)
+"#;
+    let mut cmd = Command::new("python3");
+    cmd.arg("-c")
+        .arg(py)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    apply_nvidia_env(&mut cmd);
+    crate::proc::owned(&mut cmd).spawn().ok()
+}
+
+/// Zero-wakeup sysfs check: true if the NVIDIA dGPU is currently in D0 (`active`).
+pub fn gpu_is_awake() -> bool {
+    let Some(dir) = find_nvidia_pci() else { return false };
+    std::fs::read_to_string(dir.join("power/runtime_status"))
+        .map(|s| s.trim() == "active")
+        .unwrap_or(false)
+}
+
+/// Wake and hold the NVIDIA dGPU out of D3cold when `on == true`; release when `on == false`
+/// so the GPU automatically suspends back to D3cold (0W).
+pub fn set_gpu_awake(on: bool) {
+    GAME_MODE_ON.store(on, Ordering::Relaxed);
+    let mut slot = gpu_hold().lock().unwrap();
+    if !on {
+        if let Some(mut h) = slot.take() {
+            if let Some(mut ch) = h.child.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            if h.wrote_power_ctrl {
+                if let Some(dir) = h.pci_dir {
+                    let _ = std::fs::write(dir.join("power/control"), "auto");
+                }
+            }
+            drop(h._inhibit);
+        }
+        return;
+    }
+
+    let pci_dir = find_nvidia_pci();
+    let mut wrote_power_ctrl = false;
+    if let Some(ref dir) = pci_dir {
+        if std::fs::write(dir.join("power/control"), "on").is_ok() {
+            wrote_power_ctrl = true;
+        }
+    }
+
+    let child = if wrote_power_ctrl { None } else { spawn_gpu_keeper() };
+    let inhibit = acquire_game_inhibit();
+
+    *slot = Some(GpuWakeHold {
+        child,
+        _inhibit: inhibit,
+        pci_dir,
+        wrote_power_ctrl,
+    });
+}
+
+/// Called from `tick.rs` once/sec. Does nothing when NVIDIA Mode is OFF or when `power/control` holds D0.
+pub fn keep_gpu_awake_tick(active: bool) {
+    if !active {
+        return;
+    }
+    let mut slot = gpu_hold().lock().unwrap();
+    let Some(h) = slot.as_mut() else { return };
+    if h.wrote_power_ctrl {
+        return;
+    }
+    let dead = h
+        .child
+        .as_mut()
+        .map(|c| c.try_wait().ok().flatten().is_some())
+        .unwrap_or(true);
+    if dead {
+        h.child = spawn_gpu_keeper();
+    }
+}
+
+impl App {
+    /// Toggle scoped NVIDIA Mode:
+    /// - Wakes & holds the NVIDIA dGPU out of D3cold (`0W` -> `D0 active`) at 0% CPU.
+    /// - Routes ONLY games, game launchers (Irori, Steam, Lutris, etc.), and Blender onto NVIDIA
+    ///   (with explicit `10_nvidia.json` EGL for native Wayland), leaving Krita/browsers on Intel iGPU.
+    /// - Switches power profile to `performance` (restores previous on OFF), enables DND, inhibits idle.
+    pub fn toggle_game_mode(&mut self) {
+        sync_extra_game_apps(&self.st.set.game_apps);
+        let on = !self.st.game.manual;
+        self.st.game.manual = on;
+        set_gpu_awake(on);
+
+        if on {
+            if self.st.prof.present
+                && self.st.prof.active != "performance"
+                && self.st.prof.list.iter().any(|p| p == "performance")
+            {
+                if self.st.game.prof_before.is_none() {
+                    self.st.game.prof_before = Some(self.st.prof.active.clone());
+                }
+                self.prof_set("performance".into());
+            }
+            crate::gpuproc::maybe_scan(true);
+            self.toast_note("NVIDIA Mode ON", "dGPU active · Games & Blender use RTX · Perf");
+        } else {
+            if !self.st.game.game {
+                if let Some(prev) = self.st.game.prof_before.take() {
+                    self.prof_set(prev);
+                }
+            }
+            crate::gpuproc::maybe_scan(true);
+            self.toast_note("NVIDIA Mode OFF", "RTX returning to D3cold (0W) · Desktop on iGPU");
+        }
+        self.dirty(&crate::app::SKind::Bar);
+        self.dirty(&crate::app::SKind::Popup);
+    }
 }

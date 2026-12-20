@@ -302,14 +302,7 @@ fn module(ui: &mut Ui, st: &State, out: &str, m: &str, x: i32, measure: bool) ->
             if !measure {
                 let r = R::new(x, 0, 26, H - 1);
                 let hov = ui.hover(r) || st.modal == Some(crate::app::Modal::Launcher);
-                if st.set.modern_icons {
-                    ui.cv.icon_launcher_grid(x + 6, cy - 7, 2, t.red, if hov { t.red } else { t.text });
-                } else {
-                    for i in 0..4 {
-                        let c = if i == 0 || hov { t.red } else { t.dim };
-                        ui.cv.fill(R::new(x + 6 + (i % 2) * 8, cy - 7 + (i / 2) * 8, 6, 6), c);
-                    }
-                }
+                crate::brand::draw_bar_logo(ui, R::new(x + 3, cy - 10, 20, 20), hov, st.set.animations && !st.set.lite);
                 ui.zone(r, Act::Launcher, Cur::Pointer);
             }
             26
@@ -516,6 +509,7 @@ fn module(ui: &mut Ui, st: &State, out: &str, m: &str, x: i32, measure: bool) ->
             w
         }
         "privacy" => crate::privacy::bar(ui, st, x, H, measure),
+        "sidebar" => crate::sidebar::bar(ui, st, x, H, measure),
         "gpuproc" => crate::gpuproc::bar(ui, st, x, H, measure),
         "bt" => {
             if !st.bt.present {
@@ -965,10 +959,7 @@ fn vmodule(ui: &mut Ui, st: &State, out: &str, m: &str, y: i32, measure: bool) -
             if !measure {
                 let r = R::new(x0, y, W, 26);
                 let hov = ui.hover(r) || st.modal == Some(crate::app::Modal::Launcher);
-                for i in 0..4 {
-                    let c = if i == 0 || hov { t.red } else { t.dim };
-                    ui.cv.fill(R::new(cx - 7 + (i % 2) * 8, y + 6 + (i / 2) * 8, 6, 6), c);
-                }
+                crate::brand::draw_bar_logo(ui, R::new(cx - 10, y + 3, 20, 20), hov, st.set.animations && !st.set.lite);
                 ui.zone(r, Act::Launcher, Cur::Pointer);
             }
             26
@@ -1154,6 +1145,7 @@ fn vmodule(ui: &mut Ui, st: &State, out: &str, m: &str, y: i32, measure: bool) -
             30
         }
         "privacy" => crate::privacy::vbar(ui, st, x0, W, y, measure),
+        "sidebar" => crate::sidebar::vbar(ui, st, x0, W, y, measure),
         "gpuproc" => crate::gpuproc::vbar(ui, st, x0, W, y, measure),
         "bt" => {
             if !st.bt.present {

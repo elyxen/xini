@@ -139,7 +139,13 @@ impl App {
                 } else {
                     st.modal == Some(Modal::Launcher)
                 };
-            let rise = if is_float_modal { 0 } else { rise };
+            let is_sidebar_popup = s.kind == SKind::Popup
+                && if s.closing {
+                    st.closing_popup.as_ref().is_some_and(|p| p.kind == "sidebar")
+                } else {
+                    st.popup_is("sidebar")
+                };
+            let rise = if is_float_modal || is_sidebar_popup { 0 } else { rise };
 
             let (k, raw_t, finished) = if smooth {
                 match s.kind {
@@ -232,6 +238,16 @@ impl App {
                 } else {
                     0
                 };
+            } else if is_sidebar_popup {
+                crate::launcher::set_drawer_anim(1.0, false);
+                panel_alpha = 1.0;
+                ui.cv.opacity = 1.0;
+                ui.cv.oy = 0;
+                let (ox, snap_anim) = crate::sidebar::anim_ox(s.w, k, s.closing, moves && st.set.anim());
+                ui.cv.ox = ox;
+                if snap_anim {
+                    ui.anim = true;
+                }
             } else if smooth && s.kind == SKind::Popup {
                 // Bar-edge curtain unfurl/retract at full glass tint (opacity = 1.0):
                 // in Jelly mode, bounces cleanly into the 18px overshoot headroom without clipping or bar overlap!
@@ -386,11 +402,11 @@ impl App {
                 SKind::EditBar => crate::widgets::draw_editbar(&mut ui, st, w, h),
                 SKind::EditGrid => crate::widgets::draw_grid(&mut ui, st, w, h),
                 SKind::Dock => crate::dock::draw(&mut ui, st, w, h),
-                SKind::DockEdge => {}
+                SKind::DockEdge | SKind::SideEdge => {}
                 SKind::Curtain => crate::curtain::draw(&mut ui, st, &s.output, w, h),
                 SKind::CurtainBadge => crate::curtain::draw_badge(&mut ui, w, h),
             }
-            if smooth && s.kind == SKind::Popup && k < 0.999 && k > 0.02 {
+            if smooth && s.kind == SKind::Popup && !is_sidebar_popup && k < 0.999 && k > 0.02 {
                 let (ox0, oy0) = (ui.cv.ox, ui.cv.oy);
                 ui.cv.ox = 0;
                 ui.cv.oy = 0;
@@ -405,11 +421,11 @@ impl App {
                 ui.cv.oy = oy0;
             }
             // развёртка — только панели: не обои, не оверлей скриншота, не шторка
-            if st.set.scanlines && !matches!(s.kind, SKind::Dim | SKind::Catcher | SKind::Wall | SKind::EditGrid | SKind::Curtain | SKind::CurtainBadge | SKind::DockEdge | SKind::Title(_) | SKind::Grip(_)) {
+            if st.set.scanlines && !matches!(s.kind, SKind::Dim | SKind::Catcher | SKind::Wall | SKind::EditGrid | SKind::Curtain | SKind::CurtainBadge | SKind::DockEdge | SKind::SideEdge | SKind::Title(_) | SKind::Grip(_)) {
                 ui.cv.scanlines(if st.t.light { 0.06 } else { 0.22 });
             }
             // Узоры проявления (dither/scan/noise/wipe/blocks) — строго только в Legacy-режиме
-            if !smooth && !is_quick_modal && k < 1.0 && !matches!(s.kind, SKind::Dim | SKind::Catcher) {
+            if !smooth && !is_quick_modal && !is_sidebar_popup && k < 1.0 && !matches!(s.kind, SKind::Dim | SKind::Catcher) {
                 ui.cv.dissolve_as(k, 2, style, st.set.reveal_grain);
             }
             // В новом плавном режиме размытие движется вместе с панелью от 1-го кадра открытия
@@ -517,7 +533,10 @@ impl App {
                         self.finish_closing_modal(m);
                     }
                 }
-                SKind::Popup => self.st.closing_popup = None,
+                SKind::Popup => {
+                    self.st.closing_popup = None;
+                    self.sync_sidebar_edge();
+                }
                 SKind::Menu => self.st.closing_menu = None,
                 _ => {}
             }

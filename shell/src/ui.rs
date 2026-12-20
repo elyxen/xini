@@ -125,6 +125,17 @@ pub enum Act {
     /// панель управления (control.rs): вертикальные ползунки громкости и яркости
     CtlVol,
     CtlBright,
+    SideVol,
+    SideBright,
+    SideCaffeine,
+    GameModeToggle,
+    SideShot,
+    SideClose,
+    SideNotifScroll,
+    SideDrag,
+    SSideModToggle(&'static str),
+    SSideModMove(&'static str, i32),
+    SSideModReset,
     /// пустое место бара: ПКМ — панель управления
     BarBg,
     /// запереть экран сейчас (плитка панели)
@@ -171,8 +182,15 @@ pub enum Act {
     XiniLyricsDancer,
     Wifi(bool),
     WifiNet(String),
+    WifiBand(String),
+    WifiDisconnect(String),
     WifiRescan,
     NetEditor,
+    NetUp(String),
+    NetDown(String),
+    NetAuto(String, bool),
+    NetForget(String),
+    NetScroll,
     BtPower(bool),
     BtDev(String),
     BtScan,
@@ -228,7 +246,7 @@ pub enum Act {
 
 impl Act {
     pub fn is_drag(&self) -> bool {
-        matches!(self, Act::SSlider(..) | Act::VolSlider | Act::CtlVol | Act::CtlBright | Act::MicSlider | Act::AppVol(_) | Act::MediaSeek | Act::TDrag(_) | Act::TSize(_) | Act::MDrag | Act::WDrag(_) | Act::DispDrag(_) | Act::SModDrag(..) | Act::SModNew(_) | Act::LFloat(_) | Act::LFolderApp(_))
+        matches!(self, Act::SSlider(..) | Act::VolSlider | Act::CtlVol | Act::CtlBright | Act::SideVol | Act::SideBright | Act::SideDrag | Act::MicSlider | Act::AppVol(_) | Act::MediaSeek | Act::TDrag(_) | Act::TSize(_) | Act::MDrag | Act::WDrag(_) | Act::DispDrag(_) | Act::SModDrag(..) | Act::SModNew(_) | Act::LFloat(_) | Act::LFolderApp(_))
     }
 }
 

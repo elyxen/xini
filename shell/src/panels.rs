@@ -247,6 +247,7 @@ impl App {
         }
         self.close_kind(&SKind::Modal);
         self.close_kind(&SKind::Dim);
+        self.sync_sidebar_edge();
         // если поверхность уже удалена (не анимируется), подчистить сразу
         if smooth_close && !self.surfs.values().any(|s| s.kind == SKind::Modal && s.closing) {
             if let Some(m) = self.st.closing_modal.take() {
@@ -271,26 +272,45 @@ impl App {
         // модули бара рисуют, открыта ли их всплывашка (стрелка трея, календарь)
         self.dirty(&SKind::Bar);
         match kind {
-            "net" => net::refresh_wifi(self.tx.clone()),
+            "net" => {
+                popups::reset_net_saved_view();
+                net::refresh_wifi(self.tx.clone());
+            }
             "gpuproc" => crate::gpuproc::maybe_scan(true),
             "bt" => net::refresh_bt(self.tx.clone()),
             "profile" => crate::profile::refresh(None, self.tx.clone()),
+            "sidebar" => {
+                crate::sidebar::reset_scroll();
+                crate::sidebar::drag_reset();
+                crate::sidebar::reset_leave();
+                net::refresh_wifi(self.tx.clone());
+                net::refresh_bt(self.tx.clone());
+                crate::profile::refresh(None, self.tx.clone());
+                crate::gpuproc::maybe_scan(true);
+            }
             "cal" => self.st.cal_month = 0,
             _ => {}
         }
         self.viz_sync();
-        let (w, h) = popups::size(kind, &self.st);
+        let (w, h) = if kind == "sidebar" {
+            let (ow, oh) = self.output_size(out);
+            crate::sidebar::size_for_output(&self.st, ow, oh)
+        } else {
+            popups::size(kind, &self.st)
+        };
         if kind == "net" {
             popups::reset_net_anim(h);
         }
         self.mk_catcher(out);
         let (x, top) = self.popup_place(out, at, w, h);
-        let rise = crate::render::rise_of(&SKind::Popup, &self.st.set);
-        let id = self.mk(SKind::Popup, out, Layer::Top, "yami-popup", Anchor::TOP | Anchor::LEFT, (w, h + rise), (top, 0, 0, x), -1, KeyboardInteractivity::OnDemand);
+        let rise = if kind == "sidebar" { 0 } else { crate::render::rise_of(&SKind::Popup, &self.st.set) };
+        let layer = if kind == "sidebar" { Layer::Overlay } else { Layer::Top };
+        let id = self.mk(SKind::Popup, out, layer, "yami-popup", Anchor::TOP | Anchor::LEFT, (w, h + rise), (top, 0, 0, x), -1, KeyboardInteractivity::OnDemand);
         if let Some(s) = self.surfs.get_mut(&id) {
             s.margin = (x, top);
             s.applied = s.margin;
         }
+        self.sync_sidebar_edge();
     }
 
     /// левый верхний угол поверхности всплывашки w×h. Видимый край — в 6 px от бара (где бы он ни
@@ -300,6 +320,10 @@ impl App {
     fn popup_place(&self, out: &str, at: (i32, i32), w: i32, h: i32) -> (i32, i32) {
         let (ow, oh) = self.output_size(out);
         let (bt, br, bb, bl) = self.bar_reserve(out);
+        if self.st.popup_is("sidebar") {
+            let x = (ow - br - w).max(0);
+            return (x, 0);
+        }
         let (x, y) = if bl > 0 || br > 0 {
             // боковой бар: рядом с ним, по высоте — напротив модуля
             let x = if bl > 0 { bl + 6 } else { ow - br - 6 - w };
@@ -353,11 +377,16 @@ impl App {
 
     pub fn resize_popup(&mut self) {
         let Some(p) = &self.st.popup else { return };
-        let (w, h) = popups::size(p.kind, &self.st);
+        let (w, h) = if p.kind == "sidebar" {
+            let (ow, oh) = self.output_size(&p.at.0);
+            crate::sidebar::size_for_output(&self.st, ow, oh)
+        } else {
+            popups::size(p.kind, &self.st)
+        };
         let (out, ax, ay) = p.at.clone();
         let (x, top) = self.popup_place(&out, (ax, ay), w, h);
         for s in self.surfs.values_mut() {
-            let rise = crate::render::rise_of(&SKind::Popup, &self.st.set);
+            let rise = if p.kind == "sidebar" { 0 } else { crate::render::rise_of(&SKind::Popup, &self.st.set) };
             if s.kind == SKind::Popup && !s.closing && (s.w != w || s.h != h + rise || s.margin != (x, top)) {
                 s.layer.set_size(w as u32, (h + rise) as u32);
                 s.layer.set_margin(top, 0, 0, x);
@@ -370,6 +399,10 @@ impl App {
 
     pub fn close_popup(&mut self) {
         if let Some(p) = self.st.popup.take() {
+            if p.kind == "sidebar" {
+                crate::sidebar::mark_closed();
+                crate::sidebar::reset_leave();
+            }
             self.st.closing_popup = self.st.set.smooth_anim().then_some(p);
             self.dirty(&SKind::Bar);
             self.st.field_focus = None;
@@ -378,6 +411,7 @@ impl App {
                 self.close_kind(&SKind::Catcher);
             }
             self.viz_sync();
+            self.sync_sidebar_edge();
         }
     }
 

@@ -176,11 +176,10 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
         let r = slot(pos);
         let hov = ui.hover(r) || st.modal == Some(crate::app::Modal::Launcher);
         let ic = lift(R::new(r.x + (r.w - sz) / 2, r.y + (r.h - sz) / 2, sz, sz), if hov { 3 } else { 0 });
-        let q = (sz / 2 - 3).max(4);
-        for i in 0..4 {
-            let col = if i == 0 || hov { t.red } else { t.dim };
-            ui.cv.pxbox(R::new(ic.x + 2 + (i % 2) * (q + 4), ic.y + 2 + (i / 2) * (q + 4), q, q), &BoxStyle::new(col, crate::theme::CLEAR).bevel(true));
+        if hov {
+            ui.cv.rounded_fill(r.inset(3), 10, t.selection.alpha(0.55));
         }
+        crate::brand::draw_dock_logo(ui, ic, hov, st.set.animations && !st.set.lite);
         ui.zone(r, Act::DockLauncher, Cur::Pointer);
         if hov {
             tip = Some((r, crate::i18n::tr("программы").to_string()));
@@ -340,14 +339,10 @@ pub fn draw_embedded_bottom(ui: &mut Ui, st: &State, w: i32, h: i32, interactive
             R::new(r.x + (r.w - sz) / 2, r.y + (r.h - sz) / 2, sz, sz),
             if hov { 3 } else { 0 },
         );
-        let q = (sz / 2 - 3).max(4);
-        for i in 0..4 {
-            let col = if i == 0 || active { t.red } else { t.dim };
-            ui.cv.pxbox(
-                R::new(ic.x + 2 + (i % 2) * (q + 4), ic.y + 2 + (i / 2) * (q + 4), q, q),
-                &BoxStyle::new(col, crate::theme::CLEAR).bevel(true),
-            );
+        if active {
+            ui.cv.rounded_fill(r.inset(3), 10, t.selection.alpha(0.55));
         }
+        crate::brand::draw_dock_logo(ui, ic, active, st.set.animations && !st.set.lite);
         if interactive {
             ui.zone(r, Act::DockLauncher, Cur::Pointer);
             if hov {

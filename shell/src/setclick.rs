@@ -226,6 +226,8 @@ impl App {
                     "dock_launcher" => s.dock_launcher = !s.dock_launcher,
                     "dock_trash" => s.dock_trash = !s.dock_trash,
                     "trash_sfx" => s.trash_sfx = !s.trash_sfx,
+                    "sidebar_hover_empty" => s.sidebar_hover_empty = !s.sidebar_hover_empty,
+                    "sidebar_drag_close" => s.sidebar_drag_close = !s.sidebar_drag_close,
                     "lyrics_pink" => s.lyrics_accent = false,
                     "lyrics_accent" => s.lyrics_accent = true,
                     "float_pip" => s.float_pip = !s.float_pip,
@@ -567,6 +569,14 @@ impl App {
                     }
                     self.settings_changed();
                 }
+                "sidebar_w_360" | "sidebar_w_430" | "sidebar_w_520" => {
+                    self.st.set.sidebar_width = match *k {
+                        "sidebar_w_360" => 360,
+                        "sidebar_w_520" => 520,
+                        _ => 430,
+                    };
+                    self.settings_changed();
+                }
                 "kb_apply" => {
                     self.st.set.kb_layout = self.st.keys.lay.text.trim().to_string();
                     self.st.keys.lay.clear();
@@ -897,6 +907,30 @@ impl App {
                     let p = self.st.set.wallpaper.clone();
                     self.st.wall_field.set(&p);
                 }
+            }
+            Act::SSideModToggle(id) => {
+                if let Some(pos) = s.sidebar_hidden.iter().position(|x| x == id) {
+                    s.sidebar_hidden.remove(pos);
+                } else {
+                    s.sidebar_hidden.push((*id).to_string());
+                }
+                self.settings_changed();
+            }
+            Act::SSideModMove(id, dir) => {
+                let mut order: Vec<String> = crate::sidebar::ordered_modules(s).into_iter().map(String::from).collect();
+                if let Some(i) = order.iter().position(|x| x == id) {
+                    let j = (i as isize + *dir as isize).clamp(0, (order.len().saturating_sub(1)) as isize) as usize;
+                    if i != j {
+                        order.swap(i, j);
+                        s.sidebar_modules = order;
+                        self.settings_changed();
+                    }
+                }
+            }
+            Act::SSideModReset => {
+                s.sidebar_modules = crate::sidebar::default_module_ids();
+                s.sidebar_hidden.clear();
+                self.settings_changed();
             }
             _ => return self.wall_click(a) || self.keys_click(a) || self.update_click(a),
         }

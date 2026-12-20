@@ -3,6 +3,7 @@
 // приложений (файлы, диалог выбора файлов), чтобы они выглядели как одно целое.
 
 pub mod face;
+pub mod brand;
 pub mod font;
 pub mod gfx;
 pub mod i18n;

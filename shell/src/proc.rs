@@ -138,13 +138,17 @@ impl App {
             return;
         }
         // setsid -f: процесс отвязывается от шелла и не становится зомби
-        let _ = std::process::Command::new("setsid")
-            .arg("-f")
+        let mut cmd = std::process::Command::new("setsid");
+        cmd.arg("-f")
             .args(argv)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+            .stderr(std::process::Stdio::null());
+        // Scoped NVIDIA Mode: route ONLY games, game launchers, and Blender to NVIDIA dGPU
+        if crate::games::should_use_nvidia(argv) {
+            crate::games::apply_nvidia_env(&mut cmd);
+        }
+        let _ = cmd.status();
     }
     pub fn sh(cmd: &str) {
         Self::spawn(&["sh".to_string(), "-c".to_string(), cmd.to_string()]);

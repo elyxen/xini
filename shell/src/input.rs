@@ -72,6 +72,19 @@ impl App {
             PointerEventKind::Enter { serial } => {
                 match self.surf_kind(sid) {
                     Some(SKind::Dock | SKind::DockEdge) => self.dock_hover(true),
+                    Some(SKind::SideEdge) => {
+                        let out = self.surfs.get(&sid).map(|s| s.output.clone()).unwrap_or_else(|| self.focus_out());
+                        if self.st.set.sidebar_hover_empty
+                            && !self.st.locked
+                            && !self.st.popup_is("sidebar")
+                            && self.st.closing_popup.is_none()
+                            && self.st.modal.is_none()
+                            && !crate::sidebar::hover_cooling()
+                            && !self.st.niri.output_has_windows(&out)
+                        {
+                            self.open_popup("sidebar", &out, (0, 0));
+                        }
+                    }
                     Some(SKind::Menu) => {}
                     _ if self.st.dock_hover && self.st.menu.is_none() => self.dock_hover(false),
                     _ => {}
@@ -293,6 +306,16 @@ impl App {
                 let fy = (1.0 - (y - zone.y as f64) / zone.h.max(1) as f64).clamp(0.0, 1.0) as f32;
                 self.control_drag(&act, fy);
             }
+            Act::SideVol => self.control_drag(&Act::CtlVol, frac),
+            Act::SideBright => self.control_drag(&Act::CtlBright, frac),
+            Act::SideDrag => {
+                if p.moved && self.st.set.sidebar_drag_close {
+                    let w = self.surfs.get(&sid).map(|s| s.w).unwrap_or(430);
+                    crate::sidebar::drag_update(dx, w);
+                    self.mark(sid);
+                }
+                return;
+            }
             Act::MicSlider => audio::set_mic(frac as f64),
             Act::AppVol(i) => audio::set_stream(i, frac as f64),
             Act::MediaSeek => {
@@ -403,6 +426,16 @@ impl App {
         }
         if let Act::MDrag = p.act {
             self.mdrag = None;
+        }
+        if let Act::SideDrag = p.act {
+            if p.moved && self.st.set.sidebar_drag_close {
+                let w = self.surfs.get(&p.sid).map(|s| s.w).unwrap_or(430);
+                if crate::sidebar::drag_finish(w) {
+                    self.close_popup();
+                } else {
+                    self.dirty(&SKind::Popup);
+                }
+            }
         }
         if let Act::SSlider("pixel_level", ..) = p.act {
             self.look_apply();

@@ -42,6 +42,7 @@ impl App {
                 self.sync_titles();
                 if !layout_only {
                     self.sync_dock();
+                    self.sync_sidebar_edge();
                     // окна и столы видны только в баре и доке: виджеты и всплывашки их не рисуют,
                     // а события niri идут на каждую смену фокуса
                     self.dirty_where(|k| matches!(k, SKind::Bar | SKind::Dock));
@@ -127,11 +128,11 @@ impl App {
             }
             Msg::Bright(v, show) => {
                 self.st.bright = Some(v);
-                if self.st.popup_is("control") {
+                if self.st.popup_is("control") || self.st.popup_is("sidebar") {
                     self.dirty(&SKind::Popup);
                 }
                 // в панели управления ползунок и так на виду — OSD поверх лишний
-                if show && self.st.set.osd_bright && !self.st.popup_is("control") {
+                if show && self.st.set.osd_bright && !(self.st.popup_is("control") || self.st.popup_is("sidebar")) {
                     self.show_osd("bright");
                 }
             }

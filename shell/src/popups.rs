@@ -12,7 +12,7 @@ use crate::widgets;
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
 
 /// виды всплывашек: `popup KIND`, `yami open KIND`, shot
-pub const KINDS: &[&str] = &["cal", "sound", "media", "net", "bt", "sys", "profile", "tray", "weather", "privacy", "control", "gpuproc"];
+pub const KINDS: &[&str] = &["cal", "sound", "media", "net", "bt", "sys", "profile", "tray", "weather", "privacy", "control", "sidebar", "gpuproc"];
 
 impl State {
     /// открыта всплывашка этого вида
@@ -57,12 +57,18 @@ pub fn size(kind: &str, st: &State) -> (i32, i32) {
         "media" => crate::xini_sound::size(),
         "net" => {
             let msg = if st.net.msg.is_empty() { 0 } else { 24 };
-            let wifi = if st.net.wifi_present { 40 + msg + if st.net.wifi_on { st.net.nets.len().min(8) as i32 * 28 + if st.wifi_target.is_empty() { 0 } else { 44 } } else { 0 } } else { 0 };
-            (420, 44 + 24 + st.net.active.len().max(1) as i32 * 22 + 130 + wifi + 50)
+            if net_saved_view() {
+                let rows = st.net.saved.len().clamp(1, 8) as i32;
+                (420, 44 + msg + rows * 34 + 46)
+            } else {
+                let wifi = if st.net.wifi_present { 40 + msg + if st.net.wifi_on { st.net.nets.len().min(8) as i32 * 28 + if st.wifi_target.is_empty() { 0 } else { 44 } } else { 0 } } else { 0 };
+                (420, 44 + 24 + st.net.active.len().max(1) as i32 * 22 + 130 + wifi + 50)
+            }
         }
         "privacy" => (380, crate::privacy::popup_h(st)),
-        "gpuproc" => (380, crate::gpuproc::popup_h(st)),
+        "gpuproc" => (410, crate::gpuproc::popup_h(st)),
         "control" => crate::control::size(st),
+        "sidebar" => crate::sidebar::size(st),
         "bt" => (380, 44 + 40 + if st.bt.msg.is_empty() { 0 } else { 24 } + if st.bt.powered { st.bt.devices.len().clamp(1, 8) as i32 * 34 } else { 30 } + 50),
         "sys" => (440, 44 + 4 * 74 + 40 + 50),
         "tray" => (300, 66 + tray_items(st).count().clamp(1, 12) as i32 * 32),
@@ -97,6 +103,31 @@ pub fn reset_net_anim(h: i32) {
 }
 
 fn draw_inner(ui: &mut Ui, st: &State, kind: &'static str, w: i32, h: i32) {
+    // Attached full-height right-edge drawer: flush to display right, top, and bottom edges
+    if kind == "sidebar" {
+        let t = ui.t;
+        let fr = R::new(0, 0, w, h);
+        ui.cv.fill(fr, t.glass_bg());
+        ui.cv.blur_rect(fr, 0);
+        ui.cv.fill(R::new(0, 0, 1, h), t.border);
+        ui.cv.fill(R::new(1, 0, 2, h), t.red.alpha(0.85));
+        if st.set.sidebar_drag_close {
+            ui.zone(fr, Act::SideDrag, Cur::Default);
+            let grip = R::new(0, 0, 14, h);
+            let ghov = ui.hover(grip);
+            ui.cv.rounded_fill(
+                R::new(5, h / 2 - 26, 3, 52),
+                2,
+                if ghov { t.red } else { t.border.alpha(0.85) },
+            );
+            ui.zone(grip, Act::SideDrag, Cur::Grab);
+        } else {
+            ui.zone(fr, Act::Block, Cur::Default);
+        }
+        let body = R::new(20, 16, (w - 38).max(120), (h - 32).max(120));
+        crate::sidebar::draw(ui, st, body);
+        return;
+    }
     let (fy, anim_h) = if kind == "net" && st.set.animations && !st.set.lite {
         let cur = NET_ANIM_H.with(|c| {
             let (mut ch, mut vel, last, init) = c.get();
@@ -133,7 +164,11 @@ fn draw_inner(ui: &mut Ui, st: &State, kind: &'static str, w: i32, h: i32) {
     ui.frame(fr, true);
     // «язычок» к модулю бара
     let t = ui.t;
-    ui.cv.fill(R::new(2, fy, fr.w - 4, 2), t.red);
+    if kind == "sidebar" {
+        ui.cv.fill(R::new(fr.right() - 2, fy + 2, 2, (fr.h - 4).max(0)), t.red);
+    } else {
+        ui.cv.fill(R::new(2, fy, fr.w - 4, 2), t.red);
+    }
     let clip_r = R::new(16, fy + 12, fr.w - 32, (fr.h - 24).max(0));
     let body = R::new(16, fy + 12, fr.w - 32, (h - 30).max(0));
     if kind == "net" && anim_h < h {
@@ -148,6 +183,7 @@ fn draw_inner(ui: &mut Ui, st: &State, kind: &'static str, w: i32, h: i32) {
         "privacy" => crate::privacy::popup(ui, st, body),
         "gpuproc" => crate::gpuproc::popup(ui, st, body),
         "control" => crate::control::draw(ui, st, body),
+        "sidebar" => crate::sidebar::draw(ui, st, body),
         "sys" => sys(ui, st, body),
         "profile" => profile(ui, st, body),
         "tray" => tray(ui, st, body),
@@ -490,7 +526,156 @@ fn tray(ui: &mut Ui, st: &State, b: R) {
 }
 
 // ── сеть ────────────────────────────────────────────────────────────────────
+thread_local! {
+    static NET_SAVED_VIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NET_SAVED_SCROLL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub fn net_saved_view() -> bool {
+    NET_SAVED_VIEW.with(|c| c.get())
+}
+
+pub fn toggle_net_saved_view() {
+    NET_SAVED_VIEW.with(|c| c.set(!c.get()));
+    NET_SAVED_SCROLL.with(|c| c.set(0));
+}
+
+pub fn reset_net_saved_view() {
+    NET_SAVED_VIEW.with(|c| c.set(false));
+    NET_SAVED_SCROLL.with(|c| c.set(0));
+}
+
+pub fn net_saved_wheel(d: i32, total: usize) {
+    let max_sc = total.saturating_sub(8);
+    NET_SAVED_SCROLL.with(|c| {
+        let cur = c.get() as isize + d as isize;
+        c.set(cur.clamp(0, max_sc as isize) as usize);
+    });
+}
+
+fn net_saved_panel(ui: &mut Ui, st: &State, b: R) {
+    let t = ui.t;
+    let total = st.net.saved.len();
+    let sub = if st.net.busy {
+        "updating…".to_string()
+    } else {
+        format!("{total} saved")
+    };
+    let mut y = head(ui, b, "net", "Saved connections", &sub);
+
+    if !st.net.msg.is_empty() {
+        let c = if st.net.busy { t.text_dim } else { t.warn };
+        ui.text_in(PX, R::new(b.x, y - 4, b.w, 20), &st.net.msg, c);
+        y += 24;
+    }
+
+    let list_h = (b.bottom() - 34 - y).max(34);
+    let list_r = R::new(b.x, y, b.w, list_h);
+    ui.zone(list_r, Act::NetScroll, Cur::Default);
+
+    if st.net.saved.is_empty() {
+        ui.text_in(
+            PX,
+            R::new(b.x + 6, y + 6, b.w - 12, 22),
+            if st.net.loaded { "No saved connections found" } else { "Loading profiles…" },
+            t.text_faint,
+        );
+    } else {
+        let vis = 8usize;
+        let max_sc = total.saturating_sub(vis);
+        let scroll = NET_SAVED_SCROLL.with(|c| {
+            let s = c.get().min(max_sc);
+            c.set(s);
+            s
+        });
+        for c in st.net.saved.iter().skip(scroll).take(vis) {
+            if y + 30 > b.bottom() - 34 {
+                break;
+            }
+            let r = R::new(b.x, y, b.w, 30);
+            let bd = if c.active { t.ember.alpha(0.80) } else { t.border.alpha(0.75) };
+            ui.cv.pxbox(r, &BoxStyle::new(if c.active { t.selection.alpha(0.55) } else { t.surface }, bd));
+
+            // Status dot
+            ui.cv.rounded_fill(
+                R::new(r.x + 8, r.y + 11, 8, 8),
+                4,
+                if c.active { t.ok } else { t.border },
+            );
+
+            // Right-side controls: [Conn/Off] [Auto] [Trash]
+            let del_r = R::new(r.right() - 28, r.y + 4, 24, 22);
+            let auto_r = R::new(del_r.x - 52, r.y + 4, 48, 22);
+            let act_r = R::new(auto_r.x - 58, r.y + 4, 54, 22);
+
+            let name_x = r.x + 22;
+            let kind_w = ui.f.width(PX, &c.kind) + 8;
+            let name_w = (act_r.x - name_x - kind_w - 8).max(48);
+            ui.cv.text_in(
+                ui.f,
+                PX,
+                R::new(name_x, r.y, name_w, r.h),
+                &c.name,
+                if c.active { t.text_hi } else { t.text },
+            );
+            ui.cv.text_right(
+                ui.f,
+                PX,
+                R::new(act_r.x - kind_w - 4, r.y, kind_w, r.h),
+                &c.kind,
+                t.text_faint,
+            );
+
+            if c.active {
+                ui.button(act_r, "Off", "", Tone::Danger, false, !st.net.busy, Act::NetDown(c.uuid.clone()));
+            } else {
+                ui.button(act_r, "Conn", "", Tone::Ghost, false, !st.net.busy, Act::NetUp(c.uuid.clone()));
+            }
+            ui.button(
+                auto_r,
+                "Auto",
+                "",
+                if c.autoconnect { Tone::Plain } else { Tone::Ghost },
+                c.autoconnect,
+                !st.net.busy,
+                Act::NetAuto(c.uuid.clone(), !c.autoconnect),
+            );
+            ui.button(
+                del_r,
+                "",
+                "trash",
+                Tone::Danger,
+                false,
+                !st.net.busy,
+                Act::NetForget(c.uuid.clone()),
+            );
+
+            y += 34;
+        }
+        if total > vis {
+            let track_h = list_h.max(24);
+            let th = (track_h * vis as i32 / total as i32).max(16);
+            let ty = list_r.y + (track_h - th) * scroll as i32 / max_sc.max(1) as i32;
+            ui.cv.fill(R::new(list_r.right() - 2, ty, 2, th), t.red.alpha(0.75));
+        }
+    }
+
+    ui.button(
+        R::new(b.x, b.bottom() - 28, b.w, 28),
+        "Back to Wi-Fi",
+        "left",
+        Tone::Plain,
+        false,
+        true,
+        Act::NetEditor,
+    );
+}
+
 fn net(ui: &mut Ui, st: &State, b: R) {
+    if net_saved_view() {
+        net_saved_panel(ui, st, b);
+        return;
+    }
     let t = ui.t;
     let s = &st.sys;
     let sub = if s.online { s.ip.clone() } else { "нет сети".to_string() };
@@ -532,14 +717,51 @@ fn net(ui: &mut Ui, st: &State, b: R) {
         }
         if st.net.wifi_on {
             for n in st.net.nets.iter().take(8) {
-                let r = R::new(b.x, y, b.w, 26);
+                let disc_w = if n.active { 30 } else { 0 };
+                let r = R::new(b.x, y, b.w - disc_w, 26);
                 ui.button(r, "", "", Tone::Ghost, n.active, !st.net.busy, Act::WifiNet(n.ssid.clone()));
+                if n.active {
+                    let dr = R::new(b.right() - 26, y, 26, 26);
+                    ui.button(dr, "", "close", Tone::Danger, false, !st.net.busy, Act::WifiDisconnect(n.ssid.clone()));
+                }
                 // сила сигнала — 4 столбика
                 for k in 0..4 {
                     let on = n.signal as i32 > k * 25;
                     ui.cv.fill(R::new(r.x + 6 + k * 4, r.y + 18 - k * 3, 3, 3 + k * 3), if on { if n.active { t.ember } else { t.red } } else { t.border });
                 }
-                ui.text_in(PX, R::new(r.x + 30, r.y, r.w - 90, r.h), &n.ssid, if n.active { t.text_hi } else { t.text });
+                let band_lbl = n.band_label();
+                let has_badge = !band_lbl.is_empty();
+                let ssid_right_pad = if has_badge { 114 } else { 90 };
+                ui.text_in(PX, R::new(r.x + 30, r.y, (r.w - ssid_right_pad).max(40), r.h), &n.ssid, if n.active { t.text_hi } else { t.text });
+                if has_badge {
+                    let bw = 34_i32;
+                    let br = R::new(r.right() - 44 - bw, r.y + 4, bw, 18);
+                    let is_5g = n.is_5g_display();
+                    let can_switch = !st.net.busy && (n.active || (n.known && n.dual_band()));
+                    let bhov = can_switch && ui.hover(br);
+                    let locked = !n.band_pref.is_empty();
+                    let bcol = if is_5g { t.ember } else { t.text_dim };
+                    let bfill = if bhov {
+                        t.surface_hi
+                    } else if is_5g {
+                        t.ember.alpha(if n.active { 0.18 } else { 0.11 })
+                    } else {
+                        t.surface.alpha(0.75)
+                    };
+                    let bbd = if bhov {
+                        t.ember
+                    } else if is_5g {
+                        t.ember.alpha(if locked || n.active { 0.72 } else { 0.42 })
+                    } else {
+                        t.border.alpha(if locked { 0.90 } else { 0.65 })
+                    };
+                    ui.cv.rounded_fill(br, 5, bfill);
+                    ui.cv.rounded_outline(br, 5, 1, bbd);
+                    ui.cv.text_center(ui.f, PX, br, band_lbl, if bhov { t.text_hi } else { bcol });
+                    if can_switch {
+                        ui.zone(br, Act::WifiBand(n.ssid.clone()), Cur::Pointer);
+                    }
+                }
                 if n.secure {
                     ui.cv.icon("lock", r.right() - 40, r.cy() - 7, 2, if n.known { t.text_dim } else { t.text_faint });
                 }
@@ -702,14 +924,38 @@ impl App {
     /// щелчок по сети. Подключённая — отключить; новая с паролем — сначала поле; иначе пробуем,
     /// а если NetworkManager попросит пароль (не сохранён, лежал в KWallet живой сессии, сменили),
     /// поток вернёт `ask` и поле откроется само (app.rs, Msg::Net)
+    pub fn wifi_disconnect(&mut self, ssid: &str) {
+        if self.st.net.busy {
+            return;
+        }
+        let Some(n) = self.st.net.nets.iter().find(|n| n.ssid == ssid && n.active).cloned() else {
+            return;
+        };
+        let by = if n.uuid.is_empty() { ["id".to_string(), n.ssid.clone()] } else { ["uuid".to_string(), n.uuid.clone()] };
+        crate::net::wifi_cmd(vec!["connection".into(), "down".into(), by[0].clone(), by[1].clone()], self.tx.clone(), self.st.net.clone());
+    }
+
+    pub fn wifi_toggle_band(&mut self, ssid: &str) {
+        if self.st.net.busy {
+            return;
+        }
+        let Some(n) = self.st.net.nets.iter().find(|n| n.ssid == ssid).cloned() else {
+            return;
+        };
+        if !n.active && !n.known {
+            return;
+        }
+        let next_band = if n.is_5g_display() { "bg" } else { "a" };
+        crate::net::wifi_switch_band(n.uuid, n.ssid, next_band.into(), n.active, self.tx.clone(), self.st.net.clone());
+    }
+
     pub fn wifi_connect(&mut self, ssid: &str) {
         if self.st.net.busy {
             return;
         }
         let Some(n) = self.st.net.nets.iter().find(|n| n.ssid == ssid).cloned() else { return };
         if n.active {
-            let by = if n.uuid.is_empty() { ["id".to_string(), n.ssid.clone()] } else { ["uuid".to_string(), n.uuid.clone()] };
-            crate::net::wifi_cmd(vec!["connection".into(), "down".into(), by[0].clone(), by[1].clone()], self.tx.clone(), self.st.net.clone());
+            // Already connected: ignore stray clicks so Wi-Fi is not accidentally disconnected
             return;
         }
         let typed = self.st.wifi_target == ssid && !self.st.wifi_pass.text.is_empty();

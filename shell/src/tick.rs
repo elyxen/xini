@@ -10,7 +10,7 @@ impl App {
     // ── тик: часы, датчики, файл настроек ───────────────────────────────────
     pub(crate) fn tick_interval(&self) -> Duration {
         let fast = !self.st.notifs.popups.is_empty() || self.st.osd.is_some() || self.st.field_focus.is_some() || self.st.locked || self.st.modal == Some(Modal::Launcher);
-        let fast = fast || self.st.upd.busy.is_some() || self.st.dock_leave.is_some() || !self.st.dock_bounce.is_empty();
+        let fast = fast || self.st.upd.busy.is_some() || self.st.dock_leave.is_some() || !self.st.dock_bounce.is_empty() || self.st.popup_is("sidebar");
         let yt_marquee = self.st.modal == Some(Modal::Launcher) && self.st.launcher.is_yt_list();
         let ms = if yt_marquee { 33 } else if fast { 100 } else { 1000 };
         // текст песни с метками: следующий тик — к смене строки, а не через секунду
@@ -103,6 +103,16 @@ impl App {
             if crate::popups::shows_player(&self.st) && self.st.media.playing() && !crate::popups::shows_viz(&self.st) {
                 self.dirty(&SKind::Popup);
             }
+            if self.st.popup_is("gpuproc") || self.st.popup_is("sidebar") || self.st.set.on_bar("gpuproc") {
+                crate::gpuproc::maybe_scan(false);
+                if crate::gpuproc::take_dirty() {
+                    self.dirty(&SKind::Bar);
+                    if self.st.popup_is("gpuproc") || self.st.popup_is("sidebar") {
+                        self.resize_popup();
+                        self.dirty(&SKind::Popup);
+                    }
+                }
+            }
             let lt = local_now();
             let sec_needed = self.st.set.clock_seconds || self.st.set.widgets.iter().any(|w| w.on && (w.kind == "clock" || w.kind == "graph" || w.kind == "net"));
             if sec_needed || lt.min != self.last_min {
@@ -118,6 +128,7 @@ impl App {
             self.need_tick();
             self.welcome_tick();
             self.skwd_tick();
+            crate::games::keep_gpu_awake_tick(self.st.game.manual);
             // ночной свет упал сам — значок в баре гаснет
             let n = self.st.night.running();
             if n != self.st.night.on {
@@ -142,6 +153,8 @@ impl App {
             self.sync_notifs();
         }
         self.dock_tick();
+        self.sidebar_tick();
+        self.sync_sidebar_edge();
         self.disp_tick();
         if let Some((_, t)) = self.st.osd {
             if t.elapsed() > Duration::from_millis(1500) {

@@ -115,6 +115,7 @@ impl App {
             self.sync_widgets();
             self.sync_titles();
             self.sync_dock();
+            self.sync_sidebar_edge();
         } else {
             self.st.lock_fails += 1;
             self.st.lock_field.wipe();

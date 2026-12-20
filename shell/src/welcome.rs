@@ -8,7 +8,7 @@
 // в него на тот же шаг, а метка хранит этот шаг до следующего входа. Метка снимается только в конце.
 
 use crate::app::{App, Modal, SKind, State};
-use crate::font::{self, PX, PX24};
+use crate::font::{PX, PX24};
 use crate::gfx::{BoxStyle, R};
 use crate::settings::{scroll_of, scrollbar, Tab};
 use crate::ui::{Act, Cur, Field, Tone, Ui};
@@ -262,7 +262,7 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
         if cur.id == "done" && st.set.anim() {
             burst(ui, (x + COL - 34, 68), wz.since.elapsed().as_secs_f32());
         }
-        ui.text(font::jp(64), x + COL - 66, 36, "闇", t.red.fade(0.75));
+        crate::brand::draw_reveal_logo(ui, R::new(x + COL - 72, 28, 64, 64), 1.0, true, true);
     }
     if wz.more.is_none() {
         ui.wrap(PX, R::new(x, 92, COL - 80, 40), cur.sub, t.text_dim, 2);

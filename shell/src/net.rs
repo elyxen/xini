@@ -21,6 +21,49 @@ pub struct WifiNet {
     /// сохранённый профиль этой сети: uuid и key-mgmt (wpa-psk, sae, wpa-eap, none)
     pub uuid: String,
     pub mgmt: String,
+    /// Frequency in MHz (e.g. 2412, 5180, 6055)
+    pub freq: u32,
+    pub has_2g: bool,
+    pub has_5g: bool,
+    /// Saved NetworkManager `802-11-wireless.band` (`a`, `bg`, or empty for auto)
+    pub band_pref: String,
+}
+
+impl WifiNet {
+    pub fn is_5g_display(&self) -> bool {
+        if self.active {
+            self.freq >= 4900
+        } else if self.band_pref == "a" && self.has_5g {
+            true
+        } else if self.band_pref == "bg" && self.has_2g {
+            false
+        } else {
+            self.freq >= 4900
+        }
+    }
+    pub fn band_label(&self) -> &'static str {
+        if self.active && self.freq >= 5925 {
+            "6G"
+        } else if self.is_5g_display() {
+            "5G"
+        } else if self.freq > 0 || self.has_2g {
+            "2.4G"
+        } else {
+            ""
+        }
+    }
+    pub fn dual_band(&self) -> bool {
+        self.has_2g && self.has_5g
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct SavedConn {
+    pub uuid: String,
+    pub name: String,
+    pub kind: String,
+    pub active: bool,
+    pub autoconnect: bool,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -30,6 +73,7 @@ pub struct NetState {
     pub wifi_on: bool,
     pub nets: Vec<WifiNet>,
     pub active: Vec<(String, String, String)>,
+    pub saved: Vec<SavedConn>,
     pub busy: bool,
     pub msg: String,
     /// сети не хватило пароля: всплывашка открывает под ней поле
@@ -69,37 +113,40 @@ fn fields(l: &str) -> Vec<String> {
 
 /// сохранённые Wi-Fi профили: ssid → (uuid, key-mgmt). Имя профиля не обязано совпадать с SSID
 /// («Дом 1», переименованный), поэтому SSID спрашиваем у самих профилей — одним вызовом
-fn known_wifi() -> HashMap<String, (String, String)> {
+fn known_wifi() -> HashMap<String, (String, String, String)> {
     let uuids: Vec<String> = nmcli(&["-t", "-f", "UUID,TYPE", "connection", "show"]).lines().map(fields).filter(|f| f.get(1).is_some_and(|t| t == "802-11-wireless")).map(|f| f[0].clone()).collect();
     let mut out = HashMap::new();
     if uuids.is_empty() {
         return out;
     }
-    let mut args: Vec<&str> = vec!["-t", "-f", "connection.uuid,802-11-wireless.ssid,802-11-wireless-security.key-mgmt", "connection", "show"];
+    let mut args: Vec<&str> = vec!["-t", "-f", "connection.uuid,802-11-wireless.ssid,802-11-wireless-security.key-mgmt,802-11-wireless.band", "connection", "show"];
     args.extend(uuids.iter().map(|u| u.as_str()));
-    let (mut uuid, mut ssid, mut mgmt) = (String::new(), String::new(), String::new());
-    let mut flush = |u: &mut String, s: &mut String, m: &mut String| {
+    let (mut uuid, mut ssid, mut mgmt, mut band) = (String::new(), String::new(), String::new(), String::new());
+    let mut flush = |u: &mut String, s: &mut String, m: &mut String, b: &mut String| {
         if !u.is_empty() && !s.is_empty() {
-            out.entry(std::mem::take(s)).or_insert((std::mem::take(u), std::mem::take(m)));
+            let bclean = if b == "--" { String::new() } else { std::mem::take(b) };
+            out.entry(std::mem::take(s)).or_insert((std::mem::take(u), std::mem::take(m), bclean));
         }
         u.clear();
         s.clear();
         m.clear();
+        b.clear();
     };
     for l in nmcli(&args).lines() {
         let Some((k, v)) = l.split_once(':') else { continue };
         let v = v.replace("\\:", ":").replace("\\\\", "\\");
         match k {
             "connection.uuid" => {
-                flush(&mut uuid, &mut ssid, &mut mgmt);
+                flush(&mut uuid, &mut ssid, &mut mgmt, &mut band);
                 uuid = v;
             }
             "802-11-wireless.ssid" => ssid = v,
             "802-11-wireless-security.key-mgmt" => mgmt = v,
+            "802-11-wireless.band" => band = v,
             _ => {}
         }
     }
-    flush(&mut uuid, &mut ssid, &mut mgmt);
+    flush(&mut uuid, &mut ssid, &mut mgmt, &mut band);
     out
 }
 
@@ -122,7 +169,7 @@ pub fn query_wifi(rescan: bool) -> NetState {
     }
     if s.wifi_present && s.wifi_on {
         let known = known_wifi();
-        let list = nmcli(&["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan", if rescan { "yes" } else { "auto" }]);
+        let list = nmcli(&["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY,FREQ", "device", "wifi", "list", "--rescan", if rescan { "yes" } else { "no" }]);
         let mut seen: HashMap<String, usize> = HashMap::new();
         for l in list.lines() {
             let f = fields(l);
@@ -130,12 +177,32 @@ pub fn query_wifi(rescan: bool) -> NetState {
                 continue;
             }
             let sec = if f[3] == "--" { String::new() } else { f[3].trim().to_string() };
-            let (uuid, mgmt) = known.get(&f[1]).cloned().unwrap_or_default();
-            let n = WifiNet { active: f[0] == "*", ssid: f[1].clone(), signal: f[2].parse().unwrap_or(0), secure: !sec.is_empty() && sec != "OWE", known: !uuid.is_empty(), sec, uuid, mgmt };
+            let freq = f.get(4).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let is_5g = freq >= 4900;
+            let is_2g = freq > 0 && freq < 3000;
+            let (uuid, mgmt, band_pref) = known.get(&f[1]).cloned().unwrap_or_default();
+            let n = WifiNet {
+                active: f[0] == "*",
+                ssid: f[1].clone(),
+                signal: f[2].parse().unwrap_or(0),
+                secure: !sec.is_empty() && sec != "OWE",
+                known: !uuid.is_empty(),
+                sec,
+                uuid,
+                mgmt,
+                freq,
+                has_2g: is_2g,
+                has_5g: is_5g,
+                band_pref,
+            };
             if let Some(&i) = seen.get(&n.ssid) {
-                if n.signal > s.nets[i].signal || n.active {
+                let prev_2g = s.nets[i].has_2g;
+                let prev_5g = s.nets[i].has_5g;
+                if n.active || (!s.nets[i].active && n.signal > s.nets[i].signal) {
                     s.nets[i] = n;
                 }
+                s.nets[i].has_2g |= prev_2g || is_2g;
+                s.nets[i].has_5g |= prev_5g || is_5g;
             } else {
                 seen.insert(n.ssid.clone(), s.nets.len());
                 s.nets.push(n);
@@ -144,6 +211,34 @@ pub fn query_wifi(rescan: bool) -> NetState {
         s.nets.sort_by(|a, b| b.active.cmp(&a.active).then(b.known.cmp(&a.known)).then(b.signal.cmp(&a.signal)));
         s.nets.truncate(12);
     }
+    for l in nmcli(&["-t", "-f", "UUID,NAME,TYPE,ACTIVE,AUTOCONNECT", "connection", "show"]).lines() {
+        let f = fields(l);
+        if f.len() < 5 || f[0].is_empty() || f[1].is_empty() || f[2] == "loopback" {
+            continue;
+        }
+        let kind = match f[2].as_str() {
+            "802-11-wireless" => "wi-fi",
+            "802-3-ethernet" => "eth",
+            "wireguard" | "vpn" => "vpn",
+            "bridge" => "bridge",
+            "bluetooth" => "bt",
+            x => x,
+        };
+        s.saved.push(SavedConn {
+            uuid: f[0].clone(),
+            name: f[1].clone(),
+            kind: kind.to_string(),
+            active: f[3] == "yes",
+            autoconnect: f[4] == "yes",
+        });
+    }
+    s.saved.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then(b.autoconnect.cmp(&a.autoconnect))
+            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    s.saved.truncate(24);
     s
 }
 
@@ -185,6 +280,42 @@ pub fn wifi_cmd(args: Vec<String>, tx: Sender<Msg>, mut cur: NetState) {
 }
 
 /// key-mgmt новой сети по её SECURITY: WPA1/2 (и переходный WPA2+WPA3) — wpa-psk, только WPA3 — sae
+/// Switch a saved Wi-Fi profile between 5 GHz (`a`) and 2.4 GHz (`bg`), reconnecting if active.
+/// If reconnecting on the requested band fails, automatically rolls back to auto (`""`) so Wi-Fi stays up.
+pub fn wifi_switch_band(uuid: String, ssid: String, band: String, reconnect: bool, tx: Sender<Msg>, mut cur: NetState) {
+    let lbl = if band == "a" { "5G" } else { "2.4G" };
+    cur.busy = true;
+    cur.msg = format!("Switching {ssid} to {lbl}…");
+    cur.ask.clear();
+    let _ = tx.send(Msg::Net(cur));
+    std::thread::spawn(move || {
+        let (key, val) = if uuid.is_empty() { ("id", ssid.as_str()) } else { ("uuid", uuid.as_str()) };
+        let mut err_msg = String::new();
+        match nm().args(["connection", "modify", key, val, "802-11-wireless.band", band.as_str()]).output() {
+            Ok(o) if o.status.success() => {
+                if reconnect {
+                    match nm().args(["connection", "up", key, val]).output() {
+                        Ok(up) if up.status.success() => {}
+                        _ => {
+                            // Target band unavailable on this AP: roll back to auto and reconnect
+                            let _ = nm().args(["connection", "modify", key, val, "802-11-wireless.band", ""]).output();
+                            let _ = nm().args(["connection", "up", key, val]).output();
+                            err_msg = format!("{lbl} unavailable on {ssid} — kept auto");
+                        }
+                    }
+                }
+            }
+            Ok(o) => err_msg = nm_err(&String::from_utf8_lossy(&o.stderr)),
+            Err(_) => err_msg = "nmcli not found".into(),
+        }
+        let mut s = query_wifi(false);
+        if !err_msg.is_empty() {
+            s.msg = err_msg;
+        }
+        let _ = tx.send(Msg::Net(s));
+    });
+}
+
 fn mgmt_of(sec: &str) -> &'static str {
     if sec.contains("802.1X") {
         "wpa-eap"

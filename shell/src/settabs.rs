@@ -1073,8 +1073,9 @@ pub(crate) fn tab_about(ui: &mut Ui, st: &State, b: R) {
     let t = ui.t;
     let mut y = b.y;
     let face = font::px(32);
-    ui.text(face, b.x, y, "YAMI", t.red);
-    y += ui.f.line(face) + 4;
+    crate::brand::draw_reveal_logo(ui, R::new(b.x, y, 42, 42), 1.0, true, st.set.animations && !st.set.lite);
+    ui.text(face, b.x + 54, y + 4, "YAMI", t.red);
+    y += 48;
     ui.text_in(PX, R::new(b.x, y, b.w, 20), &crate::tf!("yami-shell {} — лёгкий Wayland-шелл для niri на Rust", "yami-shell {} — a lightweight Wayland shell for niri, written in Rust", "yami-shell {} — um shell Wayland leve para niri, escrito em Rust", env!("CARGO_PKG_VERSION")), t.text_dim);
     y += 34;
     let up = st.started.elapsed().as_secs();

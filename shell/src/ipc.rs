@@ -86,6 +86,11 @@ impl crate::app::App {
             "quick-launcher" => self.toggle_quick_launcher(),
             c if c.starts_with("launcher ") => self.launcher_with(c["launcher ".len()..].trim()),
             "night" => self.night_toggle(),
+            "gamemode" => self.toggle_game_mode(),
+            "sidebar" => {
+                let out = self.focus_out();
+                self.open_popup("sidebar", &out, (0, 0));
+            }
             "clipboard" => self.toggle_modal(Modal::Launcher, true),
             "power" => self.toggle_modal(Modal::Power, false),
             "settings" => self.toggle_modal(Modal::Settings, false),

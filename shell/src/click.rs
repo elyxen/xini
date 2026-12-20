@@ -209,7 +209,14 @@ impl App {
             Act::CalMonth(d) => {
                 self.st.cal_month = if d == 0 { 0 } else { self.st.cal_month + d };
             }
-            Act::VolSlider | Act::MicSlider | Act::AppVol(_) | Act::CtlVol | Act::CtlBright => {}
+            Act::VolSlider | Act::MicSlider | Act::AppVol(_) | Act::CtlVol | Act::CtlBright | Act::SideVol | Act::SideBright | Act::SideNotifScroll | Act::SideDrag => {}
+            Act::SideCaffeine => {
+                crate::sidebar::toggle_caffeine();
+                self.dirty(&SKind::Popup);
+            }
+            Act::SideShot => self.ipc("screenshot area"),
+            Act::GameModeToggle => self.toggle_game_mode(),
+            Act::SideClose => self.close_popup(),
             Act::BarBg => match button {
                 RMB => {
                     // у бокового бара панель встаёт напротив щелчка, а не у начала бара
@@ -299,6 +306,8 @@ impl App {
             }
             Act::Wifi(on) => net::wifi_cmd(vec!["radio".into(), "wifi".into(), if on { "on" } else { "off" }.into()], self.tx.clone(), self.st.net.clone()),
             Act::WifiNet(ssid) => self.wifi_connect(&ssid),
+            Act::WifiBand(ssid) => self.wifi_toggle_band(&ssid),
+            Act::WifiDisconnect(ssid) => self.wifi_disconnect(&ssid),
             Act::WifiRescan => {
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
@@ -306,9 +315,29 @@ impl App {
                 });
             }
             Act::NetEditor => {
-                self.close_popup();
-                App::open_tool(&["nm-connection-editor"], &["nmtui"]);
+                crate::popups::toggle_net_saved_view();
+                self.st.wifi_target.clear();
+                self.st.field_focus = None;
+                net::refresh_wifi(self.tx.clone());
+                self.resize_popup();
+                self.dirty(&SKind::Popup);
             }
+            Act::NetUp(uuid) => net::wifi_cmd(vec!["connection".into(), "up".into(), "uuid".into(), uuid], self.tx.clone(), self.st.net.clone()),
+            Act::NetDown(uuid) => net::wifi_cmd(vec!["connection".into(), "down".into(), "uuid".into(), uuid], self.tx.clone(), self.st.net.clone()),
+            Act::NetAuto(uuid, on) => net::wifi_cmd(
+                vec![
+                    "connection".into(),
+                    "modify".into(),
+                    "uuid".into(),
+                    uuid,
+                    "connection.autoconnect".into(),
+                    if on { "yes" } else { "no" }.into(),
+                ],
+                self.tx.clone(),
+                self.st.net.clone(),
+            ),
+            Act::NetForget(uuid) => net::wifi_cmd(vec!["connection".into(), "delete".into(), "uuid".into(), uuid], self.tx.clone(), self.st.net.clone()),
+            Act::NetScroll => {}
             Act::BtManager => {
                 self.close_popup();
                 App::open_tool(&["blueman-manager", "overskride"], &["bluetoothctl"]);
@@ -425,8 +454,8 @@ impl App {
             }
             Act::WallPick(_) | Act::WallsScroll => self.walls_scroll(if up { -1 } else { 1 }),
             // ползунки панели управления: шаг 5 %
-            Act::CtlVol => audio::step_volume(if up { 1 } else { -1 }),
-            Act::CtlBright => {
+            Act::CtlVol | Act::SideVol => audio::step_volume(if up { 1 } else { -1 }),
+            Act::CtlBright | Act::SideBright => {
                 if let Some(v) = self.st.bright {
                     self.control_drag(&Act::CtlBright, (v + if up { 0.05 } else { -0.05 }).clamp(0.0, 1.0));
                 }
@@ -447,6 +476,14 @@ impl App {
             Act::DockItem(i) => self.dock_wheel(i, up),
             Act::Popup("profile") | Act::Prof(_) => self.prof_step(if up { -1 } else { 1 }),
             Act::Kb => self.st.niri.act(serde_json::json!({"SwitchLayout": {"layout": if up { "Prev" } else { "Next" }}})),
+            Act::NetScroll | Act::NetUp(_) | Act::NetDown(_) | Act::NetAuto(..) | Act::NetForget(_) => {
+                crate::popups::net_saved_wheel(d, self.st.net.saved.len());
+                self.dirty(&SKind::Popup);
+            }
+            Act::SideNotifScroll | Act::NotifClick(_) | Act::NotifDel(_) => {
+                crate::sidebar::notif_wheel(d, self.st.notifs.history.len());
+                self.dirty(&SKind::Popup);
+            }
             Act::CalMonth(_) | Act::Popup("cal") => {
                 self.st.cal_month += if up { -1 } else { 1 };
                 self.dirty(&SKind::Popup);
@@ -502,12 +539,7 @@ impl App {
             return true;
         }
         let Some(bin) = tui.iter().find(|b| crate::doctor::which(b)) else { return false };
-        let term = crate::launcher::term();
-        let mut v = vec![term.clone()];
-        if !term.ends_with("kitty") {
-            v.push("-e".into());
-        }
-        v.push(bin.to_string());
+        let v = crate::launcher::in_term(vec![bin.to_string()]);
         App::spawn(&v);
         true
     }

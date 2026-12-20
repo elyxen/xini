@@ -61,6 +61,10 @@ impl App {
         self.sync_widgets();
         crate::trash_sfx::set_enabled(self.st.set.trash_sfx);
         self.sync_dock();
+        self.sync_sidebar_edge();
+        if self.st.popup_is("sidebar") {
+            self.resize_popup();
+        }
         self.sync_bar();
         self.dirty_all();
     }
@@ -256,6 +260,7 @@ pub fn settings_set_f32(s: &mut Settings, key: &str, v: f32) {
         "anim_speed" => s.anim_speed = (v * 10.0).round() / 10.0,
         "float_w" => s.float_w = (v * 20.0).round() / 20.0,
         "dock_size" => s.dock_size = ((v / 4.0).round() * 4.0) as i32,
+        "sidebar_width" => s.sidebar_width = ((v / 10.0).round() * 10.0).clamp(320.0, 640.0) as i32,
         "float_h" => s.float_h = (v * 20.0).round() / 20.0,
         "lock_after" => s.lock_after = v.round() as u32,
         "screen_off_after" => s.screen_off_after = v.round() as u32,
@@ -282,6 +287,7 @@ pub fn settings_get_f32(s: &Settings, key: &str) -> f32 {
         "anim_speed" => s.anim_speed,
         "float_w" => s.float_w,
         "dock_size" => s.dock_size as f32,
+        "sidebar_width" => s.sidebar_width as f32,
         "float_h" => s.float_h,
         "lock_after" => s.lock_after as f32,
         "screen_off_after" => s.screen_off_after as f32,

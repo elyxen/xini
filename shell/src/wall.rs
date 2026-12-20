@@ -5,7 +5,7 @@
 
 use crate::app::{App, Msg, SKind, State};
 use crate::config::{self, Settings};
-use crate::font::{self, PX};
+use crate::font::PX;
 use crate::gfx::{BoxStyle, Img, C, R};
 use crate::settings::{opt_btn, title};
 use crate::theme::Theme;
@@ -322,9 +322,7 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
         cover(ui, img, w, h);
     }
     if st.set.wall_kanji {
-        let face = font::jp(32);
-        let kw = ui.w(face, "闇");
-        ui.text(face, w - 40 - kw, h - 32 - ui.f.line(face), "闇", t.red.fade(0.45));
+        crate::brand::draw_logo(ui, R::new(w - 86, h - 82, 54, 54), 0.72);
     }
 }
 

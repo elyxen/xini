@@ -78,6 +78,5 @@ pub fn clock<A: Action>(ui: &mut Ui<A>, w: i32, h: i32) -> i32 {
 
 /// 闇 в правом нижнем углу
 pub fn kanji<A: Action>(ui: &mut Ui<A>, w: i32, h: i32) {
-    let t = ui.t;
-    ui.text(font::jp(32), w - 72, h - 64, "闇", t.red.fade(0.5));
+    crate::brand::draw_lock_logo(ui, R::new(w - 92, h - 88, 56, 56), 0.84);
 }

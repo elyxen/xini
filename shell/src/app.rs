@@ -82,6 +82,7 @@ pub enum SKind {
     CurtainBadge,
     Dock,
     DockEdge,
+    SideEdge,
 }
 
 pub struct Surf {
@@ -1043,6 +1044,7 @@ impl App {
         self.sync_bar();
         self.sync_widgets();
         self.sync_dock();
+        self.sync_sidebar_edge();
         self.sync_lock_surfs();
     }
 
