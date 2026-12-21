@@ -7692,6 +7692,483 @@ fn draw_ql_sdf_card(
     draw_ql_glint_line(ui, bot_lx + 4.0, y + h - 2, w - 8.0, 2, 1.0 - glint_phase, glint_c);
 }
 
+struct QlSmoothLuts {
+    gauss: [f32; 256],
+    lin: [f32; 256],
+    srgb: [f32; 512],
+    cov_gamma: [f32; 256],
+}
+
+fn ql_smooth_luts() -> &'static QlSmoothLuts {
+    static LUTS: std::sync::OnceLock<QlSmoothLuts> = std::sync::OnceLock::new();
+    LUTS.get_or_init(|| {
+        let mut gauss = [0.0_f32; 256];
+        for (i, slot) in gauss.iter_mut().enumerate() {
+            let d = -3.0 + 6.0 * (i as f32 / 255.0);
+            // Smooth Gaussian CDF (sigma = 0.62px -> k = 1.372) minimizes 0.18-slope roping
+            *slot = 0.5 + 0.5 * (d * 1.372_f32).tanh();
+        }
+        let mut lin = [0.0_f32; 256];
+        for (i, slot) in lin.iter_mut().enumerate() {
+            let u = i as f32 / 255.0;
+            *slot = if u <= 0.04045 {
+                u / 12.92
+            } else {
+                ((u + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        let mut srgb = [0.0_f32; 512];
+        for (i, slot) in srgb.iter_mut().enumerate() {
+            let v = i as f32 / 511.0;
+            *slot = if v <= 0.0031308 {
+                12.92 * v
+            } else {
+                1.055 * v.powf(1.0 / 2.4) - 0.055
+            };
+        }
+        let mut cov_gamma = [0.0_f32; 256];
+        for (i, slot) in cov_gamma.iter_mut().enumerate() {
+            *slot = (i as f32 / 255.0).powf(0.66);
+        }
+        QlSmoothLuts { gauss, lin, srgb, cov_gamma }
+    })
+}
+
+#[inline]
+fn ql_lut_gauss(luts: &QlSmoothLuts, d: f32) -> f32 {
+    if d <= -3.0 {
+        return 0.0;
+    }
+    if d >= 3.0 {
+        return 1.0;
+    }
+    let f = (d + 3.0) * (255.0 / 6.0);
+    let i = (f as usize).min(254);
+    let frac = f - i as f32;
+    luts.gauss[i] + (luts.gauss[i + 1] - luts.gauss[i]) * frac
+}
+
+#[inline]
+fn ql_lut_srgb(luts: &QlSmoothLuts, v: f32) -> f32 {
+    if v <= 0.0 {
+        return 0.0;
+    }
+    if v >= 1.0 {
+        return 1.0;
+    }
+    // Exact IEC linear segment avoids quantizing dark fills (#0a0b0e) down to #000000
+    if v <= 0.0031308 {
+        return 12.92 * v;
+    }
+    let f = v * 511.0;
+    let i = (f as usize).min(510);
+    let frac = f - i as f32;
+    luts.srgb[i] + (luts.srgb[i + 1] - luts.srgb[i]) * frac
+}
+
+#[inline]
+fn ql_lut_cov_gamma(luts: &QlSmoothLuts, c: f32) -> f32 {
+    if c <= 0.0 {
+        return 0.0;
+    }
+    if c >= 1.0 {
+        return 1.0;
+    }
+    luts.cov_gamma[((c * 255.0 + 0.5) as usize).min(255)]
+}
+
+#[inline]
+fn ql_col_to_lin(luts: &QlSmoothLuts, c: crate::gfx::C) -> (f32, f32, f32, f32) {
+    let r = ((c.0 >> 16) & 255) as usize;
+    let g = ((c.0 >> 8) & 255) as usize;
+    let b = (c.0 & 255) as usize;
+    (luts.lin[r], luts.lin[g], luts.lin[b], c.a() as f32 / 255.0)
+}
+
+#[inline]
+fn ql_blend_over_lin(
+    luts: &QlSmoothLuts,
+    dst: u32,
+    sr_l: f32,
+    sg_l: f32,
+    sb_l: f32,
+    sa: f32,
+) -> u32 {
+    if sa <= 0.004 {
+        return dst;
+    }
+    if sa >= 0.996 {
+        return crate::gfx::C::from_f(
+            ql_lut_srgb(luts, sr_l),
+            ql_lut_srgb(luts, sg_l),
+            ql_lut_srgb(luts, sb_l),
+        )
+        .premul();
+    }
+    let da_u = dst >> 24;
+    if da_u == 0 {
+        return crate::gfx::C::from_f(
+            ql_lut_srgb(luts, sr_l),
+            ql_lut_srgb(luts, sg_l),
+            ql_lut_srgb(luts, sb_l),
+        )
+        .alpha(sa)
+        .premul();
+    }
+    let (dr_u, dg_u, db_u) = if da_u == 255 {
+        (((dst >> 16) & 255) as usize, ((dst >> 8) & 255) as usize, (dst & 255) as usize)
+    } else {
+        (
+            ((((dst >> 16) & 255) * 255) / da_u).min(255) as usize,
+            ((((dst >> 8) & 255) * 255) / da_u).min(255) as usize,
+            (((dst & 255) * 255) / da_u).min(255) as usize,
+        )
+    };
+    let da = da_u as f32 / 255.0;
+    let inv = 1.0 - sa;
+    let out_a = sa + da * inv;
+    if out_a <= 0.004 {
+        return 0;
+    }
+    let k_dst = da * inv;
+    let inv_out = 1.0 / out_a;
+    let or_l = (sr_l * sa + luts.lin[dr_u] * k_dst) * inv_out;
+    let og_l = (sg_l * sa + luts.lin[dg_u] * k_dst) * inv_out;
+    let ob_l = (sb_l * sa + luts.lin[db_u] * k_dst) * inv_out;
+    crate::gfx::C::from_f(
+        ql_lut_srgb(luts, or_l),
+        ql_lut_srgb(luts, og_l),
+        ql_lut_srgb(luts, ob_l),
+    )
+    .alpha(out_a)
+    .premul()
+}
+
+/// Push rounded-corner slanted blur slices tucked strictly underneath the opaque 2.05px border
+/// (inset = 0.65px + exact slanted corner arc centers) so Niri's integer blur edge is 100% hidden.
+#[allow(clippy::too_many_arguments)]
+fn push_ql_rpara_blur(ui: &mut Ui, top_x: f32, y: i32, w: f32, h: i32, slope: f32, rad: f32) {
+    if h <= 4 || w <= 8.0 {
+        return;
+    }
+    let inv_len = (1.0 + slope * slope).sqrt();
+    let hf = h as f32;
+    let r = rad.clamp(0.0, (hf * 0.48).min(w / (2.0 * inv_len) * 0.94));
+    let tl_x = top_x - r * slope + r * inv_len;
+    let tr_x = top_x - r * slope + w - r * inv_len;
+    let bl_x = top_x - (hf - r) * slope + r * inv_len;
+    let br_x = top_x - (hf - r) * slope + w - r * inv_len;
+
+    let y_start = 1_i32;
+    let y_end = h - 1;
+    let mut run_y = y_start;
+    let mut run_lx = 0_i32;
+    let mut run_bw = 0_i32;
+    let mut active = false;
+
+    for dy in y_start..y_end {
+        let py = dy as f32 + 0.5;
+        let (lx_f, rx_f) = if py < r {
+            let cy = r - py;
+            let dx = (r * r - cy * cy).max(0.0).sqrt();
+            (tl_x - dx, tr_x + dx)
+        } else if py > hf - r {
+            let cy = py - (hf - r);
+            let dx = (r * r - cy * cy).max(0.0).sqrt();
+            (bl_x - dx, br_x + dx)
+        } else {
+            let lx0 = top_x - py * slope;
+            (lx0, lx0 + w)
+        };
+        let lx = (lx_f + 0.65).round() as i32;
+        let rx = (rx_f - 0.65).round() as i32;
+        let bw = (rx - lx).max(0);
+        if bw <= 2 {
+            if active {
+                ui.cv.blur.push(R::new(run_lx + ui.cv.ox, y + run_y + ui.cv.oy, run_bw, dy - run_y));
+                active = false;
+            }
+            continue;
+        }
+        if !active {
+            run_y = dy;
+            run_lx = lx;
+            run_bw = bw;
+            active = true;
+        } else if lx != run_lx || bw != run_bw {
+            ui.cv.blur.push(R::new(run_lx + ui.cv.ox, y + run_y + ui.cv.oy, run_bw, dy - run_y));
+            run_y = dy;
+            run_lx = lx;
+            run_bw = bw;
+        }
+    }
+    if active && y_end > run_y {
+        ui.cv.blur.push(R::new(run_lx + ui.cv.ox, y + run_y + ui.cv.oy, run_bw, y_end - run_y));
+    }
+}
+
+#[inline]
+fn ql_dist_seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let ab2 = abx * abx + aby * aby;
+    if ab2 <= 1e-6 {
+        return (px - ax).hypot(py - ay);
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / ab2).clamp(0.0, 1.0);
+    (px - (ax + abx * t)).hypot(py - (ay + aby * t))
+}
+
+/// Exact true-Euclidean rounded parallelogram SDF (|grad sd| == 1.00000 everywhere,
+/// exact circular arcs tangent to all 4 edges with zero acute/obtuse corner distortion).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn ql_rpara_sd_exact(
+    px: f32,
+    py: f32,
+    top_x: f32,
+    y0: f32,
+    y1: f32,
+    w: f32,
+    slope: f32,
+    inv_len: f32,
+    r: f32,
+    tl_x: f32,
+    tr_x: f32,
+    bl_x: f32,
+    br_x: f32,
+) -> f32 {
+    let yt = y0 + r;
+    let yb = y1 - r;
+    let d_top = yt - py;
+    let d_bot = py - yb;
+    let lx = top_x - (py - y0) * slope;
+    let d_left = (lx - px) / inv_len + r;
+    let d_right = (px - (lx + w)) / inv_len + r;
+    let d_max = d_top.max(d_bot).max(d_left).max(d_right);
+    if d_max <= 0.0 {
+        return d_max - r;
+    }
+    let mut best = f32::INFINITY;
+    if d_top > 0.0 {
+        let cx = px.clamp(tl_x, tr_x);
+        best = best.min((px - cx).hypot(py - yt));
+    }
+    if d_bot > 0.0 {
+        let cx = px.clamp(bl_x, br_x);
+        best = best.min((px - cx).hypot(py - yb));
+    }
+    if d_left > 0.0 {
+        best = best.min(ql_dist_seg(px, py, tl_x, yt, bl_x, yb));
+    }
+    if d_right > 0.0 {
+        best = best.min(ql_dist_seg(px, py, tr_x, yt, br_x, yb));
+    }
+    best - r
+}
+
+/// Exact-SDF LUT Linear-Light Gaussian CDF rounded slanted box:
+/// - True Euclidean corners (no bulge/pinch), true linear-light blending over existing pixels,
+///   and 0 powf()/tanh() calls per pixel for smooth 60-144 FPS rendering.
+#[allow(clippy::too_many_arguments)]
+fn draw_ql_rpara_box(
+    ui: &mut Ui,
+    top_x: f32,
+    y: i32,
+    w: f32,
+    h: i32,
+    slope: f32,
+    rad: f32,
+    border_w: f32,
+    fill_c: crate::gfx::C,
+    border_c: crate::gfx::C,
+) {
+    if h <= 2 || w <= 2.0 {
+        return;
+    }
+    let clip = ui.cv.clip_rect();
+    if clip.empty() {
+        return;
+    }
+    let op = ui.cv.opacity.clamp(0.0, 1.0);
+    if op <= 0.01 {
+        return;
+    }
+    let luts = ql_smooth_luts();
+    let y0 = y as f32;
+    let hf = h as f32;
+    let y1 = y0 + hf;
+    let inv_len = (1.0 + slope * slope).sqrt();
+    let r = rad.clamp(0.0, (hf * 0.48).min(w / (2.0 * inv_len) * 0.94));
+    let tl_x = top_x - r * slope + r * inv_len;
+    let tr_x = top_x - r * slope + w - r * inv_len;
+    let bl_x = top_x - (hf - r) * slope + r * inv_len;
+    let br_x = top_x - (hf - r) * slope + w - r * inv_len;
+
+    let pad_px = 2.2_f32;
+    let side_band = (border_w + pad_px + 1.5) * inv_len;
+    let corner_band = (r + border_w + pad_px + 2.5) * inv_len;
+
+    let (fr_l, fg_l, fb_l, fa) = ql_col_to_lin(luts, fill_c);
+    let (br_l, bg_l, bb_l, ba) = ql_col_to_lin(luts, border_c);
+    let has_border = border_w > 0.05 && ba > 0.005;
+    let fill_premul = if fa > 0.005 {
+        fill_c.fade(op).premul()
+    } else {
+        0
+    };
+
+    let blend_sd = |dst: u32, sd: f32| -> u32 {
+        let d_in = -sd;
+        let c0 = ql_lut_gauss(luts, d_in);
+        if c0 <= 0.010 {
+            return dst;
+        }
+        if !has_border {
+            if c0 >= 0.994 {
+                return if fill_premul != 0 { crate::gfx::over(dst, fill_premul) } else { dst };
+            }
+            if dst >> 24 == 0 {
+                let eff_a = fa * ql_lut_cov_gamma(luts, c0) * op;
+                return crate::gfx::C::from_f(
+                    ql_lut_srgb(luts, fr_l),
+                    ql_lut_srgb(luts, fg_l),
+                    ql_lut_srgb(luts, fb_l),
+                )
+                .alpha(eff_a)
+                .premul();
+            }
+            return ql_blend_over_lin(luts, dst, fr_l, fg_l, fb_l, fa * c0 * op);
+        }
+
+        let c1 = ql_lut_gauss(luts, d_in - border_w);
+        if c1 >= 0.994 {
+            return if fill_premul != 0 { crate::gfx::over(dst, fill_premul) } else { dst };
+        }
+        let w_b = (c0 - c1).max(0.0) * ba;
+        let w_f = c1.max(0.0) * fa;
+        let a_sum = w_b + w_f;
+        if a_sum <= 0.010 {
+            return dst;
+        }
+        let inv_a = 1.0 / a_sum;
+        let lr = (w_b * br_l + w_f * fr_l) * inv_a;
+        let lg = (w_b * bg_l + w_f * fg_l) * inv_a;
+        let lb = (w_b * bb_l + w_f * fb_l) * inv_a;
+
+        if dst >> 24 == 0 {
+            let eff_a = if c0 < 0.992 {
+                (a_sum / c0.max(1e-4)) * ql_lut_cov_gamma(luts, c0)
+            } else {
+                a_sum
+            } * op;
+            if eff_a <= 0.008 {
+                return dst;
+            }
+            return crate::gfx::C::from_f(
+                ql_lut_srgb(luts, lr),
+                ql_lut_srgb(luts, lg),
+                ql_lut_srgb(luts, lb),
+            )
+            .alpha(eff_a)
+            .premul();
+        }
+        ql_blend_over_lin(luts, dst, lr, lg, lb, a_sum * op)
+    };
+
+    let ox = ui.cv.ox;
+    let oy = ui.cv.oy;
+    let buf_w = ui.cv.w;
+    let buf_h = ui.cv.h;
+    let cx_min = (clip.x - ox).max(-ox);
+    let cx_max = (clip.right() - ox).min(buf_w - ox);
+    let iy_start = (y - 2).max(clip.y - oy).max(-oy);
+    let iy_end = (y + h + 3).min(clip.bottom() - oy).min(buf_h - oy);
+    let cap_y = (r + border_w + pad_px + 1.0).ceil() as i32;
+
+    for py_i in iy_start..iy_end {
+        let dst_y = py_i + oy;
+        let row_off = (dst_y * buf_w) as usize;
+        let py = py_i as f32 + 0.5;
+        let lx = top_x - (py - y0) * slope;
+        let rx = lx + w;
+        let x0 = ((lx - pad_px * inv_len - 1.0).floor() as i32).max(cx_min);
+        let x1 = ((rx + pad_px * inv_len + 1.0).ceil() as i32).min(cx_max);
+        if x1 <= x0 {
+            continue;
+        }
+        let in_cap = py_i < y + cap_y || py_i >= y + h - cap_y;
+        let band = if in_cap { corner_band } else { side_band };
+        let fl = ((lx + band).ceil() as i32).clamp(x0, x1);
+        let fr = ((rx - band).floor() as i32).clamp(fl, x1);
+
+        for px_i in x0..fl {
+            let idx = row_off + (px_i + ox) as usize;
+            let sd = ql_rpara_sd_exact(px_i as f32 + 0.5, py, top_x, y0, y1, w, slope, inv_len, r, tl_x, tr_x, bl_x, br_x);
+            ui.cv.buf[idx] = blend_sd(ui.cv.buf[idx], sd);
+        }
+        if fr > fl {
+            let a = (fl + ox) as usize;
+            let b = (fr + ox) as usize;
+            if in_cap {
+                let d_vert = (y0 - py).max(py - y1);
+                for p in &mut ui.cv.buf[row_off + a..row_off + b] {
+                    *p = blend_sd(*p, d_vert);
+                }
+            } else if fill_premul != 0 {
+                if fill_premul >> 24 == 255 {
+                    ui.cv.buf[row_off + a..row_off + b].fill(fill_premul);
+                } else {
+                    for p in &mut ui.cv.buf[row_off + a..row_off + b] {
+                        *p = crate::gfx::over(*p, fill_premul);
+                    }
+                }
+            }
+        }
+        for px_i in fr..x1 {
+            let idx = row_off + (px_i + ox) as usize;
+            let sd = ql_rpara_sd_exact(px_i as f32 + 0.5, py, top_x, y0, y1, w, slope, inv_len, r, tl_x, tr_x, bl_x, br_x);
+            ui.cv.buf[idx] = blend_sd(ui.cv.buf[idx], sd);
+        }
+    }
+}
+
+/// Fast single-pass rounded Slant Box chip (exact Euclidean corners + true linear-light AA).
+#[allow(clippy::too_many_arguments)]
+fn draw_ql_slant_chip(
+    ui: &mut Ui,
+    top_x: f32,
+    y: i32,
+    w: f32,
+    h: i32,
+    slope: f32,
+    rad: f32,
+    border_w: f32,
+    fill_c: crate::gfx::C,
+    border_c: crate::gfx::C,
+) {
+    draw_ql_rpara_box(ui, top_x, y, w, h, slope, rad, border_w, fill_c, border_c);
+}
+
+/// Fast single-pass rounded slanted container card (2.05px opaque border completely covers rounded blur edge).
+#[allow(clippy::too_many_arguments)]
+fn draw_ql_rpara_card(
+    ui: &mut Ui,
+    top_x: f32,
+    y: i32,
+    w: f32,
+    h: i32,
+    slope: f32,
+    rad: f32,
+    fill_c: crate::gfx::C,
+    border_c: crate::gfx::C,
+) {
+    if h <= 4 || w <= 8.0 {
+        return;
+    }
+    draw_ql_rpara_box(ui, top_x, y, w, h, slope, rad, 2.05, fill_c, border_c);
+}
+
 /// Smoothstep + gamma-aware anti-aliased solid circle (for the inner 3-dot rails).
 fn draw_ql_dot(ui: &mut Ui, cx: f32, cy: f32, radius: f32, col: crate::gfx::C) {
     if radius <= 0.2 || col.a() == 0 {
@@ -8017,20 +8494,28 @@ fn draw_ql_preview_card(
     };
 
     if ql_blur && enter_t >= 0.20 && prev_open >= 0.25 {
-        push_ql_slant_blur(ui, prev_x, prev_y, prev_w, prev_h, slope);
+        if st.set.quick_launcher_style != "classic" {
+            push_ql_rpara_blur(ui, prev_x, prev_y, prev_w, prev_h, slope, 12.0);
+        } else {
+            push_ql_slant_blur(ui, prev_x, prev_y, prev_w, prev_h, slope);
+        }
     }
-    draw_ql_sdf_card(
-        ui,
-        prev_x,
-        prev_y,
-        prev_w,
-        prev_h,
-        slope,
-        bg_card,
-        frame_outer,
-        glint_phase,
-        glint_c,
-    );
+    if st.set.quick_launcher_style != "classic" {
+        draw_ql_rpara_card(ui, prev_x, prev_y, prev_w, prev_h, slope, 12.0, bg_card, frame_outer);
+    } else {
+        draw_ql_sdf_card(
+            ui,
+            prev_x,
+            prev_y,
+            prev_w,
+            prev_h,
+            slope,
+            bg_card,
+            frame_outer,
+            glint_phase,
+            glint_c,
+        );
+    }
 
     // Only capture pointer clicks once the card has emerged clear of the bottom box
     if prev_open >= 0.75 {
@@ -8302,6 +8787,9 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
     };
 
     const SLANT: f32 = 0.18;
+    let slant_box = st.set.quick_launcher_style != "classic";
+    let chip_dark = crate::gfx::C::hex(0x111215).alpha(if ql_blur { 0.84 } else { 0.98 });
+    let chip_hov = crate::gfx::C::hex(0x1b1d24).alpha(if ql_blur { 0.88 } else { 0.98 });
     const VIS_ROWS: usize = 6;
     const ROW_H: i32 = 44;
     const ROW_GAP: i32 = 8;
@@ -8392,20 +8880,28 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
 
     // ── 1. Above Slanted Box: Inner Dual 3-Dot Rails + Search + Scrollable 6 Pills ──
     if ql_blur && enter_t >= 0.20 {
-        push_ql_slant_blur(ui, top_x, top_y, box_w, top_h, SLANT);
+        if slant_box {
+            push_ql_rpara_blur(ui, top_x, top_y, box_w, top_h, SLANT, 12.0);
+        } else {
+            push_ql_slant_blur(ui, top_x, top_y, box_w, top_h, SLANT);
+        }
     }
-    draw_ql_sdf_card(
-        ui,
-        top_x,
-        top_y,
-        box_w,
-        top_h,
-        SLANT,
-        bg_card,
-        frame_outer,
-        (elapsed * 0.28).rem_euclid(1.0),
-        glint_c,
-    );
+    if slant_box {
+        draw_ql_rpara_card(ui, top_x, top_y, box_w, top_h, SLANT, 12.0, bg_card, frame_outer);
+    } else {
+        draw_ql_sdf_card(
+            ui,
+            top_x,
+            top_y,
+            box_w,
+            top_h,
+            SLANT,
+            bg_card,
+            frame_outer,
+            (elapsed * 0.28).rem_euclid(1.0),
+            glint_c,
+        );
+    }
 
     // Dual 3-dot rails INSIDE the left & right slanted walls of the above box
     // Smoothly adapts vertical spacing & dot size as the top box collapses/expands with pills_vis
@@ -8436,17 +8932,21 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let search_w = box_w - top_side_pad * 2.0;
     let search_tx = top_x - (search_y - top_y) as f32 * SLANT + top_side_pad;
 
-    draw_ql_sdf_box(
-        ui,
-        search_tx,
-        search_y,
-        search_w,
-        search_h,
-        SLANT,
-        1.75,
-        bg_deep,
-        frame_outer.alpha(0.92),
-    );
+    if slant_box {
+        draw_ql_rpara_box(ui, search_tx, search_y, search_w, search_h, SLANT, 8.0, 1.5, bg_deep, frame_outer.alpha(0.85));
+    } else {
+        draw_ql_sdf_box(
+            ui,
+            search_tx,
+            search_y,
+            search_w,
+            search_h,
+            SLANT,
+            1.75,
+            bg_deep,
+            frame_outer.alpha(0.92),
+        );
+    }
 
     let placeholder = "Search";
 
@@ -8599,9 +9099,15 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
         };
         let pill_rad = QUICK_PILL_H / 2;
 
-        ui.cv.push_clip(pill_draw_clip);
+        let eff_pill_clip = if slant_box {
+            R::new(pill_draw_clip.x - 5, pill_draw_clip.y - 1, pill_draw_clip.w + 10, pill_draw_clip.h + 2)
+        } else {
+            pill_draw_clip
+        };
+        ui.cv.push_clip(eff_pill_clip);
 
-        // 1) Inactive capsule pills (clean monochrome; subtle skwd-wall hover outline if enabled)
+        // 1) Inactive filter chips (Slant Box or Classic capsule)
+        let half_slant_dx = QUICK_PILL_H as f32 * 0.5 * SLANT;
         for (fi, &_label) in QUICK_PILL_LABELS.iter().enumerate() {
             let px = content_x + fi as i32 * QUICK_PILL_STEP;
             let p_right = px + QUICK_PILL_W;
@@ -8620,35 +9126,65 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
 
             ui.cv.opacity = (pill_alpha * edge_k).clamp(0.0, 1.0);
             if !is_act {
-                ui.cv.rounded_fill(pr, pill_rad, if is_hov { bg_tag } else { bg_tab });
-                ui.cv.rounded_outline(
-                    pr,
-                    pill_rad,
-                    1,
-                    if is_hov { acc_hi.alpha(0.90) } else { border_dim.alpha(0.85) },
-                );
+                if slant_box {
+                    draw_ql_slant_chip(
+                        ui,
+                        px as f32 + half_slant_dx + 2.0,
+                        pill_clip_r.y,
+                        (QUICK_PILL_W - 4) as f32,
+                        QUICK_PILL_H,
+                        SLANT,
+                        8.0,
+                        1.35,
+                        if is_hov { chip_hov } else { chip_dark },
+                        if is_hov { acc_hi.alpha(0.88) } else { border_dim.alpha(0.88) },
+                    );
+                } else {
+                    ui.cv.rounded_fill(pr, pill_rad, if is_hov { bg_tag } else { bg_tab });
+                    ui.cv.rounded_outline(
+                        pr,
+                        pill_rad,
+                        1,
+                        if is_hov { acc_hi.alpha(0.90) } else { border_dim.alpha(0.85) },
+                    );
+                }
             }
             if pills_vis > 0.65 && vis_w >= 14 {
                 ui.zone(hit_r, Act::LFilter(fi), Cur::Pointer);
             }
         }
 
-        // 2) Spring-gliding active capsule pill (pure white monochrome, or skwd-wall accent when enabled)
+        // 2) Spring-gliding active filter chip (glowing white Slant Box or Classic capsule)
         let act_px = content_x + (pill_pos * QUICK_PILL_STEP as f32).round() as i32;
         let act_pr = R::new(act_px, pill_clip_r.y, QUICK_PILL_W, QUICK_PILL_H);
         ui.cv.opacity = pill_alpha;
-        ui.cv.rounded_fill(
-            R::new(act_pr.x + 2, act_pr.y + 2, act_pr.w, act_pr.h),
-            pill_rad,
-            ink_dark.alpha(0.55),
-        );
-        ui.cv.rounded_fill(act_pr, pill_rad, active_pill_bg);
-        ui.cv.rounded_outline(
-            act_pr,
-            pill_rad,
-            1,
-            if acc_col.is_some() { ink_dark.alpha(0.85) } else { mono_hi.alpha(0.95) },
-        );
+        if slant_box {
+            draw_ql_slant_chip(
+                ui,
+                act_px as f32 + half_slant_dx + 2.0,
+                pill_clip_r.y,
+                (QUICK_PILL_W - 4) as f32,
+                QUICK_PILL_H,
+                SLANT,
+                8.0,
+                1.4,
+                active_pill_bg,
+                if acc_col.is_some() { active_pill_bg.lerp(pure_white, 0.25) } else { mono_hi.alpha(0.95) },
+            );
+        } else {
+            ui.cv.rounded_fill(
+                R::new(act_pr.x + 2, act_pr.y + 2, act_pr.w, act_pr.h),
+                pill_rad,
+                ink_dark.alpha(0.55),
+            );
+            ui.cv.rounded_fill(act_pr, pill_rad, active_pill_bg);
+            ui.cv.rounded_outline(
+                act_pr,
+                pill_rad,
+                1,
+                if acc_col.is_some() { ink_dark.alpha(0.85) } else { mono_hi.alpha(0.95) },
+            );
+        }
 
         // 3) Crisp labels on top of both inactive & gliding active capsules
         for (fi, &label) in QUICK_PILL_LABELS.iter().enumerate() {
@@ -8731,20 +9267,28 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
     // ── 2. Below Slanted Box (Equal Width — Dedicated to 4 Separated Rows) ──
     ui.cv.opacity = base_alpha;
     if ql_blur && enter_t >= 0.20 {
-        push_ql_slant_blur(ui, bot_x, bot_y, bot_w, bot_h, SLANT);
+        if slant_box {
+            push_ql_rpara_blur(ui, bot_x, bot_y, bot_w, bot_h, SLANT, 12.0);
+        } else {
+            push_ql_slant_blur(ui, bot_x, bot_y, bot_w, bot_h, SLANT);
+        }
     }
-    draw_ql_sdf_card(
-        ui,
-        bot_x,
-        bot_y,
-        bot_w,
-        bot_h,
-        SLANT,
-        bg_card,
-        frame_outer,
-        (elapsed * 0.24 + 0.5).rem_euclid(1.0),
-        glint_c,
-    );
+    if slant_box {
+        draw_ql_rpara_card(ui, bot_x, bot_y, bot_w, bot_h, SLANT, 12.0, bg_card, frame_outer);
+    } else {
+        draw_ql_sdf_card(
+            ui,
+            bot_x,
+            bot_y,
+            bot_w,
+            bot_h,
+            SLANT,
+            bg_card,
+            frame_outer,
+            (elapsed * 0.24 + 0.5).rem_euclid(1.0),
+            glint_c,
+        );
+    }
 
     let inner_pad = 22.0_f32;
     let row_total_w = bot_w - inner_pad * 2.0;
@@ -8789,10 +9333,20 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
         let is_hov = !is_cur && ui.hover(hit_r);
 
         ui.cv.opacity = (base_alpha * (0.12 + 0.88 * row_ease)).clamp(0.0, 1.0);
-        let bg_c = if is_hov { bg_tab } else { bg_row };
-        let bd_c = if is_hov { acc_hi.alpha(0.82) } else { border_dim };
-        draw_ql_sdf_box(ui, ico_tx, ry, ico_box_w, ROW_H, SLANT, 1.40, bg_c, bd_c);
-        draw_ql_sdf_box(ui, bar_tx, ry, bar_w, ROW_H, SLANT, 1.40, bg_c, bd_c);
+        if slant_box {
+            if is_cur && (sel_y - ry as f32).abs() < 0.75 {
+                continue;
+            }
+            let bg_c = if is_hov { chip_hov } else { chip_dark };
+            let bd_c = if is_hov { acc_hi.alpha(0.82) } else { border_dim };
+            draw_ql_slant_chip(ui, ico_tx, ry, ico_box_w, ROW_H, SLANT, 9.0, 1.45, bg_c, bd_c);
+            draw_ql_slant_chip(ui, bar_tx, ry, bar_w, ROW_H, SLANT, 9.0, 1.45, bg_c, bd_c);
+        } else {
+            let bg_c = if is_hov { bg_tab } else { bg_row };
+            let bd_c = if is_hov { acc_hi.alpha(0.82) } else { border_dim };
+            draw_ql_sdf_box(ui, ico_tx, ry, ico_box_w, ROW_H, SLANT, 1.40, bg_c, bd_c);
+            draw_ql_sdf_box(ui, bar_tx, ry, bar_w, ROW_H, SLANT, 1.40, bg_c, bd_c);
+        }
     }
 
     // Pass B: Spring-gliding pure-white active slanted icon tile + main row bar (smooth SDF!)
@@ -8800,9 +9354,15 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
     let act_ry = sel_y.round() as i32;
     let act_ico_tx = bot_x - (sel_y - bot_y as f32) * SLANT + inner_pad;
     let act_bar_tx = act_ico_tx + ico_box_w + ico_gap;
-    let act_rim = acc_col.unwrap_or_else(|| pure_white.lerp(mono_mid, 0.20));
-    draw_ql_sdf_box(ui, act_ico_tx, act_ry, ico_box_w, ROW_H, SLANT, 1.75, pure_white, act_rim);
-    draw_ql_sdf_box(ui, act_bar_tx, act_ry, bar_w, ROW_H, SLANT, 1.75, pure_white, act_rim);
+    if slant_box {
+        let act_rim = acc_col.unwrap_or_else(|| pure_white.lerp(mono_mid, 0.20));
+        draw_ql_slant_chip(ui, act_ico_tx, act_ry, ico_box_w, ROW_H, SLANT, 9.0, 1.55, pure_white, act_rim);
+        draw_ql_slant_chip(ui, act_bar_tx, act_ry, bar_w, ROW_H, SLANT, 9.0, 1.55, pure_white, act_rim);
+    } else {
+        let act_rim = acc_col.unwrap_or_else(|| pure_white.lerp(mono_mid, 0.20));
+        draw_ql_sdf_box(ui, act_ico_tx, act_ry, ico_box_w, ROW_H, SLANT, 1.75, pure_white, act_rim);
+        draw_ql_sdf_box(ui, act_bar_tx, act_ry, bar_w, ROW_H, SLANT, 1.75, pure_white, act_rim);
+    }
 
     // Pass C: Icons, text, subtitles, `RUN`/category badges, and click zones
     for (vi, it) in l.items.iter().enumerate().skip(scroll).take(vis_rows) {
@@ -8889,7 +9449,16 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
         let by = cy - bh / 2;
         let br = R::new(bx, by, bw, bh);
 
-        if is_cur {
+        if slant_box {
+            let b_tx = bx as f32 + (bh as f32 * 0.5 * SLANT);
+            if is_cur {
+                draw_ql_rpara_box(ui, b_tx, by, bw as f32, bh, SLANT, 6.0, 1.0, ink_dark, acc_hi.alpha(0.85));
+                ui.cv.text_center(ui.f, PX, br, badge_txt, pure_white);
+            } else {
+                draw_ql_rpara_box(ui, b_tx, by, bw as f32, bh, SLANT, 6.0, 1.0, bg_tag, border_dim.alpha(0.80));
+                ui.cv.text_center(ui.f, PX, br, badge_txt, pure_white.fade(0.86));
+            }
+        } else if is_cur {
             ui.cv.fill(br, ink_dark);
             ui.cv.outline(br, acc_hi.alpha(0.88), 1);
             ui.cv.text_center(ui.f, PX, br, badge_txt, pure_white);
