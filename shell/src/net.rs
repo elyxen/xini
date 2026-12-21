@@ -496,10 +496,621 @@ pub fn system() -> Option<Connection> {
 
 type Objects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
+/// Extract and normalize a 6-byte Bluetooth MAC (`AA:BB:CC:DD:EE:FF`, `AA_BB_CC_DD_EE_FF`,
+/// or `aa-bb-cc-dd-ee-ff`) into lowercase 12-hex-char form (`aabbccddeeff`) for matching
+/// across BlueZ, UPower, and Linux sysfs.
+fn bt_norm_mac(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 17 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 17 {
+        let sep = bytes[i + 2];
+        if !matches!(sep, b':' | b'_' | b'-') {
+            continue;
+        }
+        let mut ok = true;
+        for g in 0..6 {
+            let p = i + g * 3;
+            if !bytes[p].is_ascii_hexdigit() || !bytes[p + 1].is_ascii_hexdigit() {
+                ok = false;
+                break;
+            }
+            if g < 5 && bytes[p + 2] != sep {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let mut out = String::with_capacity(12);
+            for g in 0..6 {
+                let p = i + g * 3;
+                out.push((bytes[p] as char).to_ascii_lowercase());
+                out.push((bytes[p + 1] as char).to_ascii_lowercase());
+            }
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// Query UPower on the existing system D-Bus for Bluetooth peripheral battery percentages
+/// (handles HID mice, keyboards, controllers, and headsets where BlueZ `Battery1` is absent).
+fn upower_bt_batteries(c: &Connection) -> (HashMap<String, u8>, HashMap<String, u8>) {
+    let mut by_mac = HashMap::new();
+    let mut by_name = HashMap::new();
+    let Ok(up) = Proxy::new(c, "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower") else {
+        return (by_mac, by_name);
+    };
+    let Ok(m) = up.call_method("EnumerateDevices", &()) else {
+        return (by_mac, by_name);
+    };
+    let Ok(paths) = m.body().deserialize::<Vec<OwnedObjectPath>>() else {
+        return (by_mac, by_name);
+    };
+    for path in paths {
+        let Ok(props_p) = Proxy::new(c, "org.freedesktop.UPower", path.as_str(), "org.freedesktop.DBus.Properties") else {
+            continue;
+        };
+        let Ok(pm) = props_p.call_method("GetAll", &("org.freedesktop.UPower.Device",)) else {
+            continue;
+        };
+        let Ok(props) = pm.body().deserialize::<HashMap<String, OwnedValue>>() else {
+            continue;
+        };
+        let power_supply = matches!(props.get("PowerSupply").map(|v| &**v), Some(Value::Bool(true)));
+        if power_supply {
+            continue;
+        }
+        let present = !matches!(props.get("IsPresent").map(|v| &**v), Some(Value::Bool(false)));
+        if !present {
+            continue;
+        }
+        let pct_f = match props.get("Percentage").map(|v| &**v) {
+            Some(Value::F64(x)) if x.is_finite() && *x > 0.0 => Some(x.round().clamp(0.0, 100.0) as u8),
+            _ => None,
+        };
+        let level_pct = match props.get("BatteryLevel").map(|v| &**v) {
+            Some(Value::U32(3)) => Some(10u8),
+            Some(Value::U32(4)) => Some(55u8),
+            Some(Value::U32(6)) => Some(80u8),
+            Some(Value::U32(7)) => Some(100u8),
+            _ => None,
+        };
+        let Some(pct) = pct_f.or(level_pct) else {
+            continue;
+        };
+        let get_str = |k: &str| match props.get(k).map(|v| &**v) {
+            Some(Value::Str(x)) => x.to_string(),
+            _ => String::new(),
+        };
+        let native = get_str("NativePath");
+        let serial = get_str("Serial");
+        let model = get_str("Model");
+        if let Some(mac) = bt_norm_mac(&serial).or_else(|| bt_norm_mac(&native)).or_else(|| bt_norm_mac(path.as_str())) {
+            by_mac.insert(mac, pct);
+        }
+        let m_low = model.trim().to_ascii_lowercase();
+        if !m_low.is_empty() {
+            by_name.insert(m_low, pct);
+        }
+    }
+    (by_mac, by_name)
+}
+
+/// Fallback scan of `/sys/class/power_supply/*` for kernel HID/Bluetooth peripheral batteries.
+fn sysfs_bt_batteries() -> HashMap<String, u8> {
+    let mut by_mac = HashMap::new();
+    let Ok(rd) = std::fs::read_dir("/sys/class/power_supply") else {
+        return by_mac;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let dir_name = ent.file_name();
+        let name_s = dir_name.to_string_lossy();
+        let Some(mac) = bt_norm_mac(&name_s) else {
+            continue;
+        };
+        if let Ok(cap_s) = std::fs::read_to_string(p.join("capacity")) {
+            if let Ok(pct) = cap_s.trim().parse::<u8>() {
+                by_mac.insert(mac, pct.min(100));
+            }
+        }
+    }
+    by_mac
+}
+
+// ── Native Rust Sony MDR v1/v2 RFCOMM battery reader (L2CAP SDP + Init Handshake, zero new crates) ──
+const AF_BLUETOOTH: libc::c_int = 31;
+const BTPROTO_L2CAP: libc::c_int = 0;
+const BTPROTO_RFCOMM: libc::c_int = 3;
+const SONY_MDR_V2_UUIDS: [&str; 2] = [
+    "956c7b26-d49a-4ba8-b03f-b17d393cb6e2",
+    "956c7b26-b496-4447-ad7b-3a47900d8c86",
+];
+const SONY_MDR_V1_UUIDS: [&str; 2] = [
+    "96cc203e-5068-46ad-b32d-e316f5e069ba",
+    "96cc203e-50f8-4944-9c22-edcb48f6216f",
+];
+
+#[repr(C)]
+struct SockAddrRc {
+    rc_family: libc::sa_family_t,
+    rc_bdaddr: [u8; 6],
+    rc_channel: u8,
+}
+
+#[repr(C)]
+struct SockAddrL2 {
+    l2_family: libc::sa_family_t,
+    l2_psm: u16,
+    l2_bdaddr: [u8; 6],
+    l2_cid: u16,
+    l2_bdaddr_type: u8,
+}
+
+struct BtFd(libc::c_int);
+
+impl Drop for BtFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+static SONY_BAT_CACHE: OnceLock<std::sync::Mutex<HashMap<String, (Option<u8>, u8, std::time::Instant)>>> =
+    OnceLock::new();
+
+fn sony_bat_cache() -> &'static std::sync::Mutex<HashMap<String, (Option<u8>, u8, std::time::Instant)>> {
+    SONY_BAT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn bt_mac_to_bdaddr(norm_mac: &str) -> Option<[u8; 6]> {
+    if norm_mac.len() != 12 {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    for i in 0..6 {
+        let byte = u8::from_str_radix(&norm_mac[i * 2..i * 2 + 2], 16).ok()?;
+        // Linux BlueZ `bdaddr_t` is LSB-first (reversed MAC byte order)
+        out[5 - i] = byte;
+    }
+    Some(out)
+}
+
+fn uuid_str_to_bytes(s: &str) -> Option<[u8; 16]> {
+    let hex: String = s.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Resolve the exact RFCOMM channel for a 128-bit UUID via pure-Rust L2CAP SDP (PSM 1).
+/// Needs zero root and zero `sdptool`.
+fn sdp_resolve_rfcomm_channel(bdaddr: [u8; 6], uuid: [u8; 16]) -> Option<u8> {
+    let fd = unsafe {
+        libc::socket(
+            AF_BLUETOOTH,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            BTPROTO_L2CAP,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let sock = BtFd(fd);
+    let addr = SockAddrL2 {
+        l2_family: AF_BLUETOOTH as libc::sa_family_t,
+        l2_psm: 1u16.to_le(),
+        l2_bdaddr: bdaddr,
+        l2_cid: 0,
+        l2_bdaddr_type: 0,
+    };
+    let r = unsafe {
+        libc::connect(
+            sock.0,
+            &addr as *const SockAddrL2 as *const libc::sockaddr,
+            std::mem::size_of::<SockAddrL2>() as libc::socklen_t,
+        )
+    };
+    if r < 0 {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err != libc::EINPROGRESS {
+            return None;
+        }
+        let mut pfd = libc::pollfd {
+            fd: sock.0,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pfd, 1, 900) } <= 0 {
+            return None;
+        }
+        let mut so_err: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let g = unsafe {
+            libc::getsockopt(
+                sock.0,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut so_err as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if g < 0 || so_err != 0 {
+            return None;
+        }
+    }
+
+    // SDP ServiceSearchAttributeRequest (PDU 0x06) for 128-bit UUID, Attribute 0x0004 (ProtocolDescriptorList)
+    let mut pdu = Vec::with_capacity(32);
+    pdu.extend_from_slice(&[0x06, 0x00, 0x01, 0x00, 0x1B, 0x35, 0x11, 0x1C]);
+    pdu.extend_from_slice(&uuid);
+    pdu.extend_from_slice(&[0x04, 0x00, 0x35, 0x03, 0x09, 0x00, 0x04, 0x00]);
+    if !bt_write_all(sock.0, &pdu) {
+        return None;
+    }
+
+    let mut pfd = libc::pollfd {
+        fd: sock.0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    if unsafe { libc::poll(&mut pfd, 1, 900) } <= 0 {
+        return None;
+    }
+    let mut resp = [0u8; 1024];
+    let n = unsafe { libc::read(sock.0, resp.as_mut_ptr() as *mut libc::c_void, resp.len()) };
+    if n < 12 {
+        return None;
+    }
+    let slice = &resp[..n as usize];
+    if slice[0] != 0x07 {
+        return None;
+    }
+    // Find UUID16 RFCOMM (0x19, 0x00, 0x03) followed by uint8 channel (0x08, ch)
+    for i in 7..slice.len().saturating_sub(4) {
+        if slice[i] == 0x19 && slice[i + 1] == 0x00 && slice[i + 2] == 0x03 && slice[i + 3] == 0x08 {
+            let ch = slice[i + 4];
+            if (1..=30).contains(&ch) {
+                return Some(ch);
+            }
+        }
+    }
+    None
+}
+
+fn mdr_pack(pkt_type: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len() as u32;
+    let mut body = Vec::with_capacity(7 + payload.len());
+    body.push(pkt_type);
+    body.push(seq);
+    body.extend_from_slice(&len.to_be_bytes());
+    body.extend_from_slice(payload);
+    let csum = body.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    body.push(csum);
+
+    let mut frame = Vec::with_capacity(body.len() + 6);
+    frame.push(0x3E);
+    for b in body {
+        if matches!(b, 0x3C..=0x3E) {
+            frame.push(0x3D);
+            frame.push(b - 0x10);
+        } else {
+            frame.push(b);
+        }
+    }
+    frame.push(0x3C);
+    frame
+}
+
+fn mdr_extract_frame(buf: &mut Vec<u8>) -> Option<(u8, u8, Vec<u8>)> {
+    loop {
+        let start = buf.iter().position(|&b| b == 0x3E)?;
+        if start > 0 {
+            buf.drain(..start);
+        }
+        let end = buf.iter().skip(1).position(|&b| b == 0x3C).map(|p| p + 1)?;
+        let raw: Vec<u8> = buf.drain(..=end).collect();
+        let inner = &raw[1..raw.len() - 1];
+        let mut unesc = Vec::with_capacity(inner.len());
+        let mut i = 0;
+        let mut ok = true;
+        while i < inner.len() {
+            if inner[i] == 0x3D {
+                if i + 1 >= inner.len() {
+                    ok = false;
+                    break;
+                }
+                unesc.push(inner[i + 1].wrapping_add(0x10));
+                i += 2;
+            } else {
+                unesc.push(inner[i]);
+                i += 1;
+            }
+        }
+        if !ok || unesc.len() < 7 {
+            continue;
+        }
+        let pkt_type = unesc[0];
+        let seq = unesc[1];
+        let plen = u32::from_be_bytes([unesc[2], unesc[3], unesc[4], unesc[5]]) as usize;
+        if unesc.len() != 6 + plen + 1 {
+            continue;
+        }
+        let calc = unesc[..6 + plen].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        if calc != unesc[6 + plen] {
+            continue;
+        }
+        return Some((pkt_type, seq, unesc[6..6 + plen].to_vec()));
+    }
+}
+
+fn rfcomm_connect(bdaddr: [u8; 6], channel: u8, timeout_ms: i32) -> Option<BtFd> {
+    let fd = unsafe {
+        libc::socket(
+            AF_BLUETOOTH,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            BTPROTO_RFCOMM,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let guard = BtFd(fd);
+    let addr = SockAddrRc {
+        rc_family: AF_BLUETOOTH as libc::sa_family_t,
+        rc_bdaddr: bdaddr,
+        rc_channel: channel,
+    };
+    let r = unsafe {
+        libc::connect(
+            guard.0,
+            &addr as *const SockAddrRc as *const libc::sockaddr,
+            std::mem::size_of::<SockAddrRc>() as libc::socklen_t,
+        )
+    };
+    if r < 0 {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err != libc::EINPROGRESS {
+            return None;
+        }
+        let mut pfd = libc::pollfd {
+            fd: guard.0,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pfd, 1, timeout_ms) } <= 0 {
+            return None;
+        }
+        let mut so_err: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let g = unsafe {
+            libc::getsockopt(
+                guard.0,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut so_err as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if g < 0 || so_err != 0 {
+            return None;
+        }
+    }
+    Some(guard)
+}
+
+fn bt_write_all(fd: libc::c_int, data: &[u8]) -> bool {
+    let mut off = 0;
+    while off < data.len() {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pfd, 1, 500) } <= 0 {
+            return false;
+        }
+        let n = unsafe {
+            libc::write(
+                fd,
+                data[off..].as_ptr() as *const libc::c_void,
+                data.len() - off,
+            )
+        };
+        if n <= 0 {
+            return false;
+        }
+        off += n as usize;
+    }
+    true
+}
+
+fn mdr_parse_battery(payload: &[u8]) -> Option<u8> {
+    if payload.len() < 3 {
+        return None;
+    }
+    match payload[0] {
+        // V2: POWER_RET_STATUS (0x23) / POWER_NTFY_STATUS (0x25)
+        // V1: COMMON_RET_BATTERY_LEVEL (0x11) / COMMON_NTFY_BATTERY_LEVEL (0x13)
+        0x23 | 0x25 | 0x11 | 0x13 => match payload[1] {
+            // Single battery (WH-CH720N, WH-1000XM5/XM6, ULT WEAR, WH-XB910N, etc.)
+            0x00 | 0x01 | 0x08 | 0x0A => (payload[2] <= 100).then_some(payload[2]),
+            // Dual earbuds (left at [2], right at [4]): report minimum active earbud %
+            0x02 | 0x0B if payload.len() >= 5 => {
+                let l = (payload[2] > 0 && payload[2] <= 100).then_some(payload[2]);
+                let r = (payload[4] > 0 && payload[4] <= 100).then_some(payload[4]);
+                match (l, r) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Send one MDR command using Stop-and-Wait ARQ (`tx_seq` tracked from headset ACK `0x01`),
+/// ACKing every incoming DATA_MDR frame immediately. Returns `Some(pct)` if a battery reply arrives.
+fn mdr_exchange(
+    fd: libc::c_int,
+    rx: &mut Vec<u8>,
+    tx_seq: &mut u8,
+    pkt_type: u8,
+    payload: &[u8],
+    expect_cmd: Option<u8>,
+    wait_ms_total: u64,
+) -> (Option<u8>, bool) {
+    let req = mdr_pack(pkt_type, *tx_seq, payload);
+    if !bt_write_all(fd, &req) {
+        return (None, false);
+    }
+    let mut got_ack = false;
+    let mut got_expected = false;
+    let mut tmp = [0u8; 256];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms_total);
+    while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let w = rem.as_millis().clamp(1, wait_ms_total as u128) as i32;
+        let pr = unsafe { libc::poll(&mut pfd, 1, w) };
+        if pr <= 0 {
+            break;
+        }
+        let n = unsafe { libc::read(fd, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len()) };
+        if n <= 0 {
+            return (None, false);
+        }
+        rx.extend_from_slice(&tmp[..n as usize]);
+        while let Some((rtype, rseq, rpay)) = mdr_extract_frame(rx) {
+            if rtype == 0x01 {
+                *tx_seq = rseq & 1;
+                got_ack = true;
+            } else if rtype == 0x0C || rtype == 0x0E {
+                let ack = mdr_pack(0x01, 1u8.wrapping_sub(rseq & 1), &[]);
+                let _ = bt_write_all(fd, &ack);
+                if let Some(pct) = mdr_parse_battery(&rpay) {
+                    return (Some(pct), true);
+                }
+                if let Some(exp) = expect_cmd {
+                    if rpay.first().copied() == Some(exp) {
+                        got_expected = true;
+                    }
+                }
+            }
+        }
+        if got_ack && got_expected {
+            break;
+        }
+    }
+    if !got_ack {
+        *tx_seq ^= 1;
+    }
+    (None, got_ack || got_expected)
+}
+
+fn sony_query_on_channel(bdaddr: [u8; 6], channel: u8, proto: u8) -> Option<u8> {
+    let sock = rfcomm_connect(bdaddr, channel, 1200)?;
+    let mut rx = Vec::with_capacity(512);
+    let mut tx_seq = 0u8;
+
+    // 1. Required Sony MDR Init handshake: CONNECT_GET_PROTOCOL_INFO [0x00, 0x00] -> [0x01, ...]
+    let (early_bat, _) = mdr_exchange(sock.0, &mut rx, &mut tx_seq, 0x0C, &[0x00, 0x00], Some(0x01), 900);
+    if early_bat.is_some() {
+        return early_bat;
+    }
+
+    // 2. Battery inquiry (NEVER send 0x22 to V1 devices — 0x22 is POWER_OFF on V1!)
+    let queries: &[(u8, &[u8])] = if proto == 2 {
+        &[
+            (0x0C, &[0x22, 0x00]),
+            (0x0C, &[0x22, 0x01]),
+            (0x0C, &[0x22, 0x02]),
+            (0x0E, &[0x22, 0x00]),
+        ]
+    } else {
+        &[(0x0C, &[0x10, 0x00]), (0x0C, &[0x10, 0x01])]
+    };
+
+    for &(ptype, pay) in queries {
+        let (bat, alive) = mdr_exchange(sock.0, &mut rx, &mut tx_seq, ptype, pay, None, 700);
+        if bat.is_some() {
+            return bat;
+        }
+        if !alive {
+            // Connection dropped or unresponsive on this channel
+            break;
+        }
+    }
+    None
+}
+
+/// Query Sony MDR v1/v2 battery directly over Linux Bluetooth RFCOMM (L2CAP SDP channel lookup
+/// + Init handshake + Stop-and-Wait ARQ; 0% idle CPU, 45s cache on success / 6s retry on miss).
+fn sony_mdr_battery(norm_mac: &str, proto: u8, uuid_str: &str) -> Option<u8> {
+    if proto == 0 {
+        return None;
+    }
+    let mut cached_ch = 0u8;
+    if let Ok(g) = sony_bat_cache().lock() {
+        if let Some(&(pct, ch, at)) = g.get(norm_mac) {
+            let ttl = if pct.is_some() { 45 } else { 6 };
+            if at.elapsed().as_secs() < ttl {
+                return pct;
+            }
+            cached_ch = ch;
+        }
+    }
+    let bdaddr = bt_mac_to_bdaddr(norm_mac)?;
+    let mut channels = Vec::with_capacity(8);
+    if cached_ch > 0 {
+        channels.push(cached_ch);
+    } else if let Some(uuid_bytes) = uuid_str_to_bytes(uuid_str) {
+        if let Some(sdp_ch) = sdp_resolve_rfcomm_channel(bdaddr, uuid_bytes) {
+            channels.push(sdp_ch);
+        }
+    }
+    for &c in &[9u8, 18u8, 10u8, 21u8, 22u8, 8u8] {
+        if !channels.contains(&c) {
+            channels.push(c);
+        }
+    }
+    let mut found = None;
+    let mut used_ch = cached_ch;
+    for ch in channels {
+        if let Some(pct) = sony_query_on_channel(bdaddr, ch, proto) {
+            found = Some(pct);
+            used_ch = ch;
+            break;
+        }
+    }
+    if found.is_none() {
+        eprintln!("yami-shell bt: sony_mdr_battery mac={norm_mac} proto={proto} uuid={uuid_str} ch={used_ch} -> None");
+    }
+    if let Ok(mut g) = sony_bat_cache().lock() {
+        g.insert(norm_mac.to_string(), (found, used_ch, std::time::Instant::now()));
+    }
+    found
+}
+
 fn query_bt() -> BtState {
     let mut s = BtState::default();
-    let Some(c) = SYS.get() else { return s };
-    let Ok(p) = Proxy::new(c, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager") else { return s };
+    let Some(c) = system() else { return s };
+    let Ok(p) = Proxy::new(&c, "org.bluez", "/", "org.freedesktop.DBus.ObjectManager") else { return s };
     let Ok(m) = p.call_method("GetManagedObjects", &()) else { return s };
     let Ok(objs) = m.body().deserialize::<Objects>() else { return s };
     let b = |m: &HashMap<String, OwnedValue>, k: &str| matches!(m.get(k).map(|v| &**v), Some(Value::Bool(true)));
@@ -507,6 +1118,8 @@ fn query_bt() -> BtState {
         Some(Value::Str(x)) => x.to_string(),
         _ => String::new(),
     };
+    let (up_mac, up_name) = upower_bt_batteries(&c);
+    let sys_mac = sysfs_bt_batteries();
     for (path, ifs) in &objs {
         if let Some(a) = ifs.get("org.bluez.Adapter1") {
             if s.adapter.is_empty() {
@@ -521,11 +1134,59 @@ fn query_bt() -> BtState {
             if name.is_empty() {
                 continue;
             }
-            let battery = ifs.get("org.bluez.Battery1").and_then(|bt| match bt.get("Percentage").map(|v| &**v) {
+            let connected = b(d, "Connected");
+            let mac = bt_norm_mac(&st(d, "Address")).or_else(|| bt_norm_mac(path.as_str()));
+            if !connected {
+                if let (Some(m), Ok(mut g)) = (mac.as_deref(), sony_bat_cache().lock()) {
+                    g.remove(m);
+                }
+            }
+            let (sony_proto, sony_uuid): (u8, &'static str) = if connected {
+                match d.get("UUIDs").map(|v| &**v) {
+                    Some(Value::Array(arr)) => {
+                        let mut found = (0u8, "");
+                        for u in arr.inner() {
+                            if let Value::Str(us) = u {
+                                if let Some(&v2u) = SONY_MDR_V2_UUIDS.iter().find(|&&cand| us.eq_ignore_ascii_case(cand)) {
+                                    found = (2, v2u);
+                                    break;
+                                }
+                                if found.0 == 0 {
+                                    if let Some(&v1u) = SONY_MDR_V1_UUIDS.iter().find(|&&cand| us.eq_ignore_ascii_case(cand)) {
+                                        found = (1, v1u);
+                                    }
+                                }
+                            }
+                        }
+                        found
+                    }
+                    _ => (0, ""),
+                }
+            } else {
+                (0, "")
+            };
+            let bluez_bat = ifs.get("org.bluez.Battery1").and_then(|bt| match bt.get("Percentage").map(|v| &**v) {
                 Some(Value::U8(x)) => Some(*x),
                 _ => None,
             });
-            s.devices.push(BtDev { path: path.to_string(), name, icon: st(d, "Icon"), connected: b(d, "Connected"), paired: b(d, "Paired"), trusted: b(d, "Trusted"), battery });
+            let battery = bluez_bat
+                .or_else(|| mac.as_ref().and_then(|m| up_mac.get(m).copied()))
+                .or_else(|| mac.as_ref().and_then(|m| sys_mac.get(m).copied()))
+                .or_else(|| {
+                    if connected {
+                        up_name.get(&name.trim().to_ascii_lowercase()).copied()
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if connected && sony_proto > 0 {
+                        mac.as_deref().and_then(|m| sony_mdr_battery(m, sony_proto, sony_uuid))
+                    } else {
+                        None
+                    }
+                });
+            s.devices.push(BtDev { path: path.to_string(), name, icon: st(d, "Icon"), connected, paired: b(d, "Paired"), trusted: b(d, "Trusted"), battery });
         }
     }
     s.devices.sort_by(|a, b| b.connected.cmp(&a.connected).then(b.paired.cmp(&a.paired)).then(a.name.cmp(&b.name)));

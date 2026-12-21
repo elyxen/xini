@@ -69,7 +69,7 @@ pub fn size(kind: &str, st: &State) -> (i32, i32) {
         "gpuproc" => (410, crate::gpuproc::popup_h(st)),
         "control" => crate::control::size(st),
         "sidebar" => crate::sidebar::size(st),
-        "bt" => (380, 44 + 40 + if st.bt.msg.is_empty() { 0 } else { 24 } + if st.bt.powered { st.bt.devices.len().clamp(1, 8) as i32 * 34 } else { 30 } + 50),
+        "bt" => (410, 44 + 40 + if st.bt.msg.is_empty() { 0 } else { 24 } + if st.bt.powered { st.bt.devices.len().clamp(1, 8) as i32 * 36 } else { 30 } + 50),
         "sys" => (440, 44 + 4 * 74 + 40 + 50),
         "tray" => (300, 66 + tray_items(st).count().clamp(1, 12) as i32 * 32),
         // погода: шапка, сейчас, пять дней, строка о свежести; без города — подсказка
@@ -784,7 +784,18 @@ fn bt(ui: &mut Ui, st: &State, b: R) {
     let t = ui.t;
     let s = &st.bt;
     let conn = s.devices.iter().filter(|d| d.connected).count();
-    let sub = if !s.present { "нет адаптера".to_string() } else if conn > 0 { crate::tf!("подключено {conn}", "{conn} connected", "{conn} conectados") } else { String::new() };
+    let head_bat = s.devices.iter().filter(|d| d.connected).filter_map(|d| d.battery).min();
+    let sub = if !s.present {
+        "нет адаптера".to_string()
+    } else if conn > 0 {
+        let c_txt = crate::tf!("подключено {conn}", "{conn} connected", "{conn} conectados");
+        match head_bat {
+            Some(p) => format!("{p}% · {c_txt}"),
+            None => c_txt,
+        }
+    } else {
+        String::new()
+    };
     let mut y = head(ui, b, "bt", "bluetooth", &sub);
     if !s.present {
         ui.text_in(PX, R::new(b.x, y, b.w, 20), "адаптер не найден (bluez не запущен?)", t.text_faint);
@@ -806,17 +817,66 @@ fn bt(ui: &mut Ui, st: &State, b: R) {
     }
     if s.powered {
         for d in s.devices.iter().take(8) {
-            let r = R::new(b.x, y, b.w, 30);
+            let r = R::new(b.x, y, b.w, 32);
             ui.button(r, "", "", Tone::Ghost, d.connected, true, Act::BtDev(d.path.clone()));
             ui.cv.icon(d.icon7(), r.x + 8, r.cy() - 7, 2, if d.connected { t.ember } else { t.text_dim });
-            ui.text_in(PX, R::new(r.x + 30, r.y, r.w - 130, r.h), &d.name, if d.connected { t.text_hi } else { t.text });
-            let st_txt = if s.busy == d.path { "подождите…".to_string() } else if d.connected { "подключено".to_string() } else if d.paired { "сопряжено".to_string() } else { "новое".to_string() };
-            let st_txt = match d.battery {
-                Some(p) => format!("{p}% · {}", crate::i18n::tr(&st_txt)),
-                None => st_txt,
+
+            let busy = s.busy == d.path;
+            let st_raw = if busy {
+                "подождите…"
+            } else if d.connected {
+                "подключено"
+            } else if d.paired {
+                "сопряжено"
+            } else {
+                "новое"
             };
-            ui.text_right(PX, R::new(r.x, r.y, r.w - 8, r.h), &st_txt, t.text_faint);
-            y += 34;
+            let st_tr = crate::i18n::tr(st_raw);
+            let st_w = ui.f.width(PX, st_tr);
+            let st_col = if busy {
+                t.ember
+            } else if d.connected {
+                t.ok
+            } else {
+                t.text_faint
+            };
+            let mut rx = r.right() - 8;
+            ui.cv.text_right(ui.f, PX, R::new(rx - st_w - 4, r.y, st_w + 4, r.h), st_tr, st_col);
+            rx -= st_w + 10;
+
+            // Visual battery teller pill (live % with battery meter, or muted N/A when connected without telemetry)
+            if let Some(p) = d.battery {
+                let col = if p <= 15 {
+                    t.red
+                } else if p <= 30 {
+                    t.warn
+                } else {
+                    t.ok
+                };
+                let pct_s = format!("{p}%");
+                let pct_w = ui.f.width(PX, &pct_s);
+                let pw = 6 + 23 + 5 + pct_w + 6;
+                let pr = R::new(rx - pw, r.cy() - 11, pw, 22);
+                ui.cv.rounded_fill(pr, 4, col.alpha(0.14));
+                ui.cv.rounded_outline(pr, 4, 1, col.alpha(0.42));
+                ui.cv.battery(pr.x + 6, pr.cy() - 7, 2, p as f32 / 100.0, t.text_dim, col, t.surface_hi.lerp(t.border, 0.45));
+                ui.cv.text_in(ui.f, PX, R::new(pr.x + 34, pr.y, pct_w + 2, pr.h), &pct_s, col);
+                rx = pr.x - 8;
+            } else if d.connected {
+                let na_s = "N/A";
+                let na_w = ui.f.width(PX, na_s);
+                let pw = 6 + 23 + 5 + na_w + 6;
+                let pr = R::new(rx - pw, r.cy() - 11, pw, 22);
+                ui.cv.rounded_fill(pr, 4, t.surface.alpha(0.85));
+                ui.cv.rounded_outline(pr, 4, 1, t.border.alpha(0.65));
+                ui.cv.battery(pr.x + 6, pr.cy() - 7, 2, 0.0, t.text_faint, t.text_faint, t.code_bg);
+                ui.cv.text_in(ui.f, PX, R::new(pr.x + 34, pr.y, na_w + 2, pr.h), na_s, t.text_faint);
+                rx = pr.x - 8;
+            }
+
+            let name_w = (rx - (r.x + 30)).max(60);
+            ui.cv.text_in(ui.f, PX, R::new(r.x + 30, r.y, name_w, r.h), &d.name, if d.connected { t.text_hi } else { t.text });
+            y += 36;
         }
     }
     ui.button(R::new(b.x, b.bottom() - 28, b.w, 28), "все устройства", "gear", Tone::Plain, false, true, Act::BtSettings);
