@@ -54,11 +54,6 @@ fn ensure_wireplumber_hq_conf() -> bool {
     if fs::create_dir_all(&dir).is_err() {
         return false;
     }
-    // Remove older device-specific file if user created one manually so rules do not conflict
-    let legacy = dir.join("51-wh-ch720n-hq.conf");
-    if legacy.exists() {
-        let _ = fs::remove_file(&legacy);
-    }
     let path = dir.join("51-yami-bt-hq.conf");
     if let Ok(existing) = fs::read_to_string(&path) {
         if existing == WP_BT_HQ_CONF {
