@@ -8788,6 +8788,7 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
 
     const SLANT: f32 = 0.18;
     let slant_box = st.set.quick_launcher_style != "classic";
+    let slant_pills = slant_box || st.set.quick_launcher_classic_slant_pills;
     let chip_dark = crate::gfx::C::hex(0x111215).alpha(if ql_blur { 0.84 } else { 0.98 });
     let chip_hov = crate::gfx::C::hex(0x1b1d24).alpha(if ql_blur { 0.88 } else { 0.98 });
     const VIS_ROWS: usize = 6;
@@ -9099,8 +9100,10 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
         };
         let pill_rad = QUICK_PILL_H / 2;
 
-        let eff_pill_clip = if slant_box {
-            R::new(pill_draw_clip.x - 5, pill_draw_clip.y - 1, pill_draw_clip.w + 10, pill_draw_clip.h + 2)
+        let eff_pill_clip = if slant_pills {
+            let py0 = (pill_draw_clip.y - 2).max(top_y + 2);
+            let py1 = (pill_draw_clip.bottom() + 2).min(top_y + top_h - 2);
+            R::new(pill_draw_clip.x - 6, py0, pill_draw_clip.w + 12, (py1 - py0).max(1))
         } else {
             pill_draw_clip
         };
@@ -9126,7 +9129,14 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
 
             ui.cv.opacity = (pill_alpha * edge_k).clamp(0.0, 1.0);
             if !is_act {
-                if slant_box {
+                if slant_pills {
+                    let p_fill = if slant_box {
+                        if is_hov { chip_hov } else { chip_dark }
+                    } else if is_hov {
+                        bg_tag
+                    } else {
+                        bg_tab
+                    };
                     draw_ql_slant_chip(
                         ui,
                         px as f32 + half_slant_dx + 2.0,
@@ -9136,7 +9146,7 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
                         SLANT,
                         8.0,
                         1.35,
-                        if is_hov { chip_hov } else { chip_dark },
+                        p_fill,
                         if is_hov { acc_hi.alpha(0.88) } else { border_dim.alpha(0.88) },
                     );
                 } else {
@@ -9154,11 +9164,11 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
             }
         }
 
-        // 2) Spring-gliding active filter chip (glowing white Slant Box or Classic capsule)
+        // 2) Spring-gliding active filter chip (Slant Box or Classic capsule)
         let act_px = content_x + (pill_pos * QUICK_PILL_STEP as f32).round() as i32;
         let act_pr = R::new(act_px, pill_clip_r.y, QUICK_PILL_W, QUICK_PILL_H);
         ui.cv.opacity = pill_alpha;
-        if slant_box {
+        if slant_pills {
             draw_ql_slant_chip(
                 ui,
                 act_px as f32 + half_slant_dx + 2.0,

@@ -150,6 +150,7 @@ impl App {
                     "quick_launcher" => s.quick_launcher = !s.quick_launcher,
                     "quick_launcher_blur" => s.quick_launcher_blur = !s.quick_launcher_blur,
                     "quick_launcher_accent" => s.quick_launcher_accent = !s.quick_launcher_accent,
+                    "quick_launcher_classic_slant_pills" => s.quick_launcher_classic_slant_pills = !s.quick_launcher_classic_slant_pills,
                     "startup_anim" => {
                         self.toggle_startup_anim();
                         self.settings_changed();
@@ -356,6 +357,17 @@ impl App {
                         "float" => "drawer",
                         _ => "list",
                     }.into();
+                }
+                "ql_style_dd" => {
+                    crate::settabs::toggle_ql_style_dd();
+                }
+                "ql_style_slantbox" => {
+                    s.quick_launcher_style = "slantbox".into();
+                    crate::settabs::close_ql_style_dd();
+                }
+                "ql_style_classic" => {
+                    s.quick_launcher_style = "classic".into();
+                    crate::settabs::close_ql_style_dd();
                 }
                 "drawer_layout" => s.drawer_layout = (s.drawer_layout + 1) % 2,
                 "drawer_rows" => {
@@ -574,6 +586,18 @@ impl App {
                         "sidebar_w_360" => 360,
                         "sidebar_w_520" => 520,
                         _ => 430,
+                    };
+                    self.settings_changed();
+                }
+                "sidebar_footer_compact" | "sidebar_footer_tiles" => {
+                    self.st.set.sidebar_footer_compact = *k == "sidebar_footer_compact";
+                    self.settings_changed();
+                }
+                "sidebar_gal_1" | "sidebar_gal_2" | "sidebar_gal_3" => {
+                    self.st.set.sidebar_gallery_count = match *k {
+                        "sidebar_gal_2" => 2,
+                        "sidebar_gal_3" => 3,
+                        _ => 1,
                     };
                     self.settings_changed();
                 }
@@ -931,6 +955,33 @@ impl App {
                 s.sidebar_modules = crate::sidebar::default_module_ids();
                 s.sidebar_hidden.clear();
                 self.settings_changed();
+            }
+            Act::SSideGalAdd(page) => {
+                s.sidebar_galleries.push(crate::config::SidebarGallery {
+                    page: (*page).min(2),
+                    ..Default::default()
+                });
+                self.settings_changed();
+            }
+            Act::SSideGalDel(slot) => {
+                if *slot < s.sidebar_galleries.len() {
+                    s.sidebar_galleries.remove(*slot);
+                    crate::sidebar::gallery_clear_slide_states();
+                    self.settings_changed();
+                }
+            }
+            Act::SSideGalPage(slot, page) => {
+                if let Some(g) = s.sidebar_galleries.get_mut(*slot) {
+                    g.page = (*page).min(2);
+                    self.settings_changed();
+                }
+            }
+            Act::SSideGalClear(slot) => {
+                if let Some(g) = s.sidebar_galleries.get_mut(*slot) {
+                    g.images.clear();
+                    g.idx = 0;
+                    self.settings_changed();
+                }
             }
             _ => return self.wall_click(a) || self.keys_click(a) || self.update_click(a),
         }

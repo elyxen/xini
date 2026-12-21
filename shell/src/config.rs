@@ -104,6 +104,26 @@ impl Widget {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
+pub struct SidebarGallery {
+    pub images: Vec<String>,
+    pub idx: usize,
+    pub fit: bool,
+    pub page: u8,
+}
+
+impl Default for SidebarGallery {
+    fn default() -> Self {
+        Self {
+            images: vec![],
+            idx: 0,
+            fit: false,
+            page: 0,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     /// язык интерфейса: "" — по языку системы, иначе код из yami_px::i18n::LANGS ("ru", "en", "pt-BR", "de"…)
     pub lang: String,
@@ -352,6 +372,20 @@ pub struct Settings {
     pub sidebar_drag_close: bool,
     pub sidebar_modules: Vec<String>,
     pub sidebar_hidden: Vec<String>,
+    pub sidebar_footer_compact: bool,
+    pub sidebar_gallery: Vec<String>,
+    pub sidebar_gallery_idx: usize,
+    pub sidebar_gallery_fit: bool,
+    pub sidebar_gallery_focus: std::collections::BTreeMap<String, [f32; 2]>,
+    pub sidebar_gallery_count: usize,
+    pub sidebar_gallery_pages: [u8; 3],
+    pub sidebar_gallery2: Vec<String>,
+    pub sidebar_gallery2_idx: usize,
+    pub sidebar_gallery2_fit: bool,
+    pub sidebar_gallery3: Vec<String>,
+    pub sidebar_gallery3_idx: usize,
+    pub sidebar_gallery3_fit: bool,
+    pub sidebar_galleries: Vec<SidebarGallery>,
     pub dock_pins: Vec<String>,
 
     // курсор: yami (пиксельный в палитре) | system
@@ -459,6 +493,10 @@ pub struct Settings {
     pub quick_launcher_blur: bool,
     /// sync Quick Launcher accent color with skwd-wall wallpaper palette (false = pure monochrome)
     pub quick_launcher_accent: bool,
+    /// Quick Launcher layout style: "slantbox" (rounded slanted boxes) | "classic"
+    pub quick_launcher_style: String,
+    /// Classic Quick Launcher: use slanted pill boxes for the filter bar below Search
+    pub quick_launcher_classic_slant_pills: bool,
     pub launcher_dim: f32,
     /// свои имена звуковых устройств: имя PipeWire (`pactl list sinks`) → как показывать
     pub audio_names: std::collections::BTreeMap<String, String>,
@@ -717,6 +755,20 @@ impl Default for Settings {
             sidebar_drag_close: true,
             sidebar_modules: crate::sidebar::default_module_ids(),
             sidebar_hidden: vec![],
+            sidebar_footer_compact: true,
+            sidebar_gallery: vec![],
+            sidebar_gallery_idx: 0,
+            sidebar_gallery_fit: false,
+            sidebar_gallery_focus: std::collections::BTreeMap::new(),
+            sidebar_gallery_count: 1,
+            sidebar_gallery_pages: [0, 1, 2],
+            sidebar_gallery2: vec![],
+            sidebar_gallery2_idx: 0,
+            sidebar_gallery2_fit: false,
+            sidebar_gallery3: vec![],
+            sidebar_gallery3_idx: 0,
+            sidebar_gallery3_fit: false,
+            sidebar_galleries: vec![SidebarGallery::default()],
             cursor: "yami".into(),
             cursor_size: 24,
             font_size: 0,
@@ -775,6 +827,8 @@ impl Default for Settings {
             quick_launcher: true,
             quick_launcher_blur: false,
             quick_launcher_accent: false,
+            quick_launcher_style: "slantbox".into(),
+            quick_launcher_classic_slant_pills: true,
             launcher_dim: 0.55,
             audio_names: Default::default(),
             portal_files: true,
@@ -807,6 +861,24 @@ impl Settings {
                 s.widgets.retain(|w| w.kind != "agent");
                 if !s.settings_paper && s.settings_paper_mode == "eink" && !s.light {
                     s.settings_paper_mode = "black".into();
+                }
+                if !t.contains("\"sidebarGalleries\"") {
+                    let cnt = s.sidebar_gallery_count.clamp(1, 3);
+                    let mut v = Vec::with_capacity(cnt);
+                    for slot in 0..cnt {
+                        let (images, idx, fit) = match slot {
+                            1 => (s.sidebar_gallery2.clone(), s.sidebar_gallery2_idx, s.sidebar_gallery2_fit),
+                            2 => (s.sidebar_gallery3.clone(), s.sidebar_gallery3_idx, s.sidebar_gallery3_fit),
+                            _ => (s.sidebar_gallery.clone(), s.sidebar_gallery_idx, s.sidebar_gallery_fit),
+                        };
+                        v.push(SidebarGallery {
+                            images,
+                            idx,
+                            fit,
+                            page: s.sidebar_gallery_pages[slot].min(2),
+                        });
+                    }
+                    s.sidebar_galleries = v;
                 }
                 s.sanitize();
                 s
@@ -910,6 +982,9 @@ impl Settings {
             self.launcher_layout = "list".into();
         }
         self.drawer_rows = self.drawer_rows.clamp(2, 4);
+        if !matches!(self.quick_launcher_style.as_str(), "classic" | "slantbox") {
+            self.quick_launcher_style = "slantbox".into();
+        }
         self.launcher_dim = if self.launcher_dim.is_finite() { self.launcher_dim.clamp(0.0, 0.9) } else { 0.55 };
         if !crate::notif::POS.iter().any(|(k, _)| *k == self.notif_pos) {
             self.notif_pos = "top-right".into();

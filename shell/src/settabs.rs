@@ -701,6 +701,80 @@ pub(crate) fn tab_look(ui: &mut Ui, st: &State, b: R) {
             Act::KeyRec("quick-launcher".to_string()),
         );
         y += 34;
+        let dd_open = QL_STYLE_DD.with(|c| c.get());
+        let ql_style_lbl = if s.quick_launcher_style == "classic" {
+            "Classic"
+        } else {
+            "Slant Box"
+        };
+        let dd_r = R::new(b.x, y, b.w, 28);
+        let dd_hov = ui.hover(dd_r);
+        let t = ui.t;
+        ui.cv.rounded_fill(dd_r, 4, if dd_open || dd_hov { t.surface_hi } else { t.surface });
+        ui.cv.rounded_outline(dd_r, 4, 1, if dd_open || dd_hov { t.red } else { t.border });
+        ui.text_in(PX, R::new(dd_r.x + 10, dd_r.y, dd_r.w / 2, dd_r.h), "Quick Launcher layout", t.text_dim);
+        ui.cv.text_right(ui.f, PX, R::new(dd_r.x, dd_r.y, dd_r.w - 26, dd_r.h), ql_style_lbl, t.text_hi);
+        ui.cv.icon(if dd_open { "up" } else { "down" }, dd_r.right() - 20, dd_r.cy() - 7, 2, t.red);
+        ui.zone(dd_r, Act::SCycle("ql_style_dd"), Cur::Pointer);
+        y += 32;
+        if dd_open {
+            let menu_h = 2 * 34 + 8;
+            let mr = R::new(b.x, y, b.w, menu_h);
+            ui.cv.rounded_fill(mr, 4, t.code_bg);
+            ui.cv.rounded_outline(mr, 4, 1, t.red.alpha(0.75));
+            let opts: [(&str, &str, &str, &str); 2] = [
+                ("slantbox", "Slant Box", "Fast rounded slanted boxes with crisp borders", "ql_style_slantbox"),
+                ("classic", "Classic", "Sharp slanted cards with capsule filter pills", "ql_style_classic"),
+            ];
+            for (oi, (id, name, desc, act_k)) in opts.into_iter().enumerate() {
+                let ir = R::new(mr.x + 4, mr.y + 4 + oi as i32 * 34, mr.w - 8, 30);
+                let sel = s.quick_launcher_style == id;
+                let ihov = ui.hover(ir);
+                ui.cv.rounded_fill(
+                    ir,
+                    4,
+                    if sel {
+                        t.red.alpha(0.18)
+                    } else if ihov {
+                        t.surface_hi
+                    } else {
+                        t.surface.alpha(0.65)
+                    },
+                );
+                if sel || ihov {
+                    ui.cv.rounded_outline(ir, 4, 1, if sel { t.red } else { t.border });
+                }
+                if sel {
+                    ui.cv.icon("check", ir.x + 8, ir.cy() - 7, 2, t.red);
+                }
+                let nw = ui.cv.text_in(
+                    ui.f,
+                    PX,
+                    R::new(ir.x + 28, ir.y, 110, ir.h),
+                    name,
+                    if sel || ihov { t.text_hi } else { t.text },
+                );
+                let dx = ir.x + 36 + nw;
+                let dw = (ir.right() - dx - 8).max(0);
+                if dw > 40 {
+                    ui.cv.text_in(ui.f, PX, R::new(dx, ir.y, dw, ir.h), desc, t.text_dim);
+                }
+                ui.zone(ir, Act::SCycle(act_k), Cur::Pointer);
+            }
+            y += menu_h + 6;
+        } else {
+            y += 2;
+        }
+        if s.quick_launcher_style == "classic" {
+            ui.toggle(
+                R::new(b.x, y, b.w, 36),
+                "Classic slant filter pills",
+                "Use slanted pill boxes for the filter bar below Search",
+                s.quick_launcher_classic_slant_pills,
+                Act::SBool("quick_launcher_classic_slant_pills"),
+            );
+            y += 42;
+        }
         ui.toggle(
             R::new(b.x, y, b.w, 36),
             "Quick Launcher blur",
@@ -1102,3 +1176,15 @@ pub(crate) fn tab_about(ui: &mut Ui, st: &State, b: R) {
     ui.button(R::new(b.x + bw + 12, y, bw, 30), "модули: поставить или убрать", "gear", Tone::Primary, false, true, Act::SCycle("open_setup"));
 }
 
+
+std::thread_local! {
+    static QL_STYLE_DD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn toggle_ql_style_dd() {
+    QL_STYLE_DD.with(|c| c.set(!c.get()));
+}
+
+pub fn close_ql_style_dd() {
+    QL_STYLE_DD.with(|c| c.set(false));
+}
