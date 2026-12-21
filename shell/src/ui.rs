@@ -128,6 +128,7 @@ pub enum Act {
     SideVol,
     SideBright,
     SideCaffeine,
+    SideControlsToggle,
     GameModeToggle,
     DnsSet(&'static str),
     GpuModeSet(&'static str),

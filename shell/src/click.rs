@@ -214,6 +214,10 @@ impl App {
                 crate::sidebar::toggle_caffeine();
                 self.dirty(&SKind::Popup);
             }
+            Act::SideControlsToggle => {
+                crate::sidebar::toggle_controls();
+                self.dirty(&SKind::Popup);
+            }
             Act::SideShot => self.ipc("screenshot area"),
             Act::GameModeToggle => self.toggle_game_mode(),
             Act::DnsSet(id) => {

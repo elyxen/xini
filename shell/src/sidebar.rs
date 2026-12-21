@@ -71,6 +71,160 @@ pub fn reset_leave() {
     SIDE_LEAVE.with(|c| c.set(None));
 }
 
+#[derive(Clone, Copy)]
+struct ControlsDrawer {
+    open: bool,
+    from: f32,
+    t0: Option<Instant>,
+}
+
+impl ControlsDrawer {
+    const fn closed() -> Self {
+        Self { open: false, from: 0.0, t0: None }
+    }
+}
+
+thread_local! {
+    static SIDE_CONTROLS: std::cell::Cell<ControlsDrawer> = const { std::cell::Cell::new(ControlsDrawer::closed()) };
+}
+
+fn is_drawer_mod(id: &str) -> bool {
+    matches!(id, "toggles" | "sliders" | "profiles" | "stats")
+}
+
+fn controls_eval(d: ControlsDrawer, anim_on: bool) -> (f32, bool) {
+    let target = if d.open { 1.0 } else { 0.0 };
+    if !anim_on {
+        return (target, false);
+    }
+    match d.t0 {
+        None => (target, false),
+        Some(t0) => {
+            let p = (t0.elapsed().as_secs_f32() * 1000.0 / 180.0).clamp(0.0, 1.0);
+            if p >= 1.0 {
+                (target, false)
+            } else {
+                let ease = 1.0 - (1.0 - p).powi(3);
+                (d.from + (target - d.from) * ease, true)
+            }
+        }
+    }
+}
+
+pub fn reset_controls() {
+    SIDE_CONTROLS.with(|c| c.set(ControlsDrawer::closed()));
+}
+
+pub fn toggle_controls() {
+    SIDE_CONTROLS.with(|c| {
+        let d = c.get();
+        let (cur, _) = controls_eval(d, true);
+        c.set(ControlsDrawer {
+            open: !d.open,
+            from: cur,
+            t0: Some(Instant::now()),
+        });
+    });
+}
+
+fn controls_state(anim_on: bool) -> (bool, f32, bool) {
+    SIDE_CONTROLS.with(|c| {
+        let mut d = c.get();
+        let (k, anim) = controls_eval(d, anim_on);
+        if !anim && d.t0.is_some() {
+            d.t0 = None;
+            d.from = if d.open { 1.0 } else { 0.0 };
+            c.set(d);
+        }
+        (d.open, k, anim)
+    })
+}
+
+fn draw_controls_header(ui: &mut Ui, st: &State, b: R, y: i32, open: bool) -> i32 {
+    let t = ui.t;
+    let r = R::new(b.x, y, b.w, 38);
+    let hov = ui.hover(r);
+
+    ui.cv.rounded_fill(r, 4, if hov { t.surface_hi } else { t.surface });
+    ui.cv.rounded_outline(
+        r,
+        4,
+        1,
+        if open || hov { t.red.alpha(0.75) } else { t.border },
+    );
+
+    let mut lx = r.x + 12;
+    let lw = ui.cv.text_in(
+        ui.f,
+        PX,
+        R::new(lx, r.y, 96, r.h),
+        "Controls",
+        if open || hov { t.text_hi } else { t.text },
+    );
+    lx += lw + 10;
+
+    let wifi_on = st.net.wifi_present && st.net.wifi_on;
+    ui.cv.icon("wifi", lx, r.cy() - 7, 2, if wifi_on { t.red } else { t.text_faint });
+    lx += 20;
+
+    let bt_conn = st.bt.devices.iter().any(|d| d.connected);
+    let bt_col = if !st.bt.powered {
+        t.text_faint
+    } else if bt_conn {
+        t.red
+    } else {
+        t.text_dim
+    };
+    ui.cv.icon("bt", lx, r.cy() - 7, 2, bt_col);
+    lx += 20;
+
+    if st.night.on {
+        ui.cv.icon("moon", lx, r.cy() - 7, 2, t.ember);
+        lx += 18;
+    }
+    if st.set.dnd {
+        ui.cv.icon("bellx", lx, r.cy() - 7, 2, t.ember);
+        lx += 18;
+    }
+
+    let chev_x = r.right() - 24;
+    ui.cv.icon(
+        if open { "up" } else { "down" },
+        chev_x,
+        r.cy() - 7,
+        2,
+        if open || hov { t.red } else { t.text_dim },
+    );
+
+    let gsnap = crate::gpuproc::snapshot();
+    let cpu_p = (st.sys.cpu.clamp(0.0, 1.0) * 100.0).round() as i32;
+    let stat_s = if gsnap.has_nvidia {
+        if gsnap.nv_d3cold {
+            format!("CPU {cpu_p}% · 0W")
+        } else {
+            format!("CPU {cpu_p}% · NV {:.0}%", gsnap.nv_load_pct.round())
+        }
+    } else {
+        let mem_p = (st.sys.mem.clamp(0.0, 1.0) * 100.0).round() as i32;
+        format!("CPU {cpu_p}% · RAM {mem_p}%")
+    };
+    let pw = ui.f.width(PX, &stat_s) + 14;
+    let px = chev_x - 8 - pw;
+    if px >= lx + 6 {
+        let pr = R::new(px, r.cy() - 11, pw, 22);
+        ui.cv.rounded_fill(pr, 4, t.code_bg.alpha(0.85));
+        let pfg = if gsnap.has_nvidia && gsnap.nv_d3cold {
+            crate::gpuproc::NVIDIA_GREEN
+        } else {
+            t.text_dim
+        };
+        ui.cv.text_center(ui.f, PX, pr, &stat_s, pfg);
+    }
+
+    ui.zone(r, Act::SideControlsToggle, Cur::Pointer);
+    y + 48
+}
+
 pub fn notif_wheel(d: i32, total: usize) {
     let max_sc = total.saturating_sub(3);
     SIDE_NOTIF_SCROLL.with(|c| {
@@ -1006,7 +1160,30 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
         .filter(|id| module_visible(&st.set, id))
         .collect();
 
-    let fixed_h: i32 = visible.iter().map(|id| fixed_mod_height(st, id)).sum();
+    let drawer_mods: Vec<&'static str> = visible
+        .iter()
+        .copied()
+        .filter(|id| is_drawer_mod(id))
+        .collect();
+    let has_drawer = !drawer_mods.is_empty();
+    let (ctrl_open, ctrl_k, ctrl_anim) = if has_drawer {
+        controls_state(st.set.animations && !st.set.lite)
+    } else {
+        (false, 0.0, false)
+    };
+    if ctrl_anim {
+        ui.anim = true;
+    }
+    let raw_drawer_h: i32 = drawer_mods.iter().map(|id| fixed_mod_height(st, id)).sum();
+    let drawer_body_h = ((raw_drawer_h as f32) * ctrl_k).round() as i32;
+    let drawer_total_h = if has_drawer { 48 + drawer_body_h } else { 0 };
+
+    let fixed_h: i32 = visible
+        .iter()
+        .filter(|id| !is_drawer_mod(id))
+        .map(|id| fixed_mod_height(st, id))
+        .sum::<i32>()
+        + drawer_total_h;
     let has_notifs = visible.contains(&"notifs");
     let notifs_h = if has_notifs {
         (b.h - fixed_h).max(96)
@@ -1015,16 +1192,51 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
     };
 
     let mut y = b.y;
+    let mut drew_drawer = false;
     let last_idx = visible.len().saturating_sub(1);
     for (idx, id) in visible.into_iter().enumerate() {
+        if is_drawer_mod(id) {
+            if !drew_drawer {
+                drew_drawer = true;
+                y = draw_controls_header(ui, st, b, y, ctrl_open);
+                if drawer_body_h > 0 {
+                    let body_y = y;
+                    let clip_r = R::new(b.x, body_y, b.w, drawer_body_h);
+                    ui.cv.rounded_fill(
+                        R::new(b.x - 6, body_y, 2, (drawer_body_h - 10).max(4)),
+                        1,
+                        ui.t.red.alpha(0.65 * ctrl_k),
+                    );
+                    let clipping = ctrl_k < 0.999;
+                    if clipping {
+                        ui.cv.push_clip(clip_r);
+                    }
+                    let z0 = ui.zones.len();
+                    let mut dy = body_y;
+                    for dm in &drawer_mods {
+                        dy = match *dm {
+                            "toggles" => draw_toggles(ui, st, b, dy),
+                            "sliders" => draw_sliders(ui, st, b, dy),
+                            "profiles" => draw_profiles(ui, st, b, dy),
+                            "stats" => draw_stats(ui, st, b, dy),
+                            _ => dy,
+                        };
+                    }
+                    if ctrl_k < 0.85 {
+                        ui.zones.truncate(z0);
+                    }
+                    if clipping {
+                        ui.cv.pop_clip();
+                    }
+                    y = body_y + drawer_body_h;
+                }
+            }
+            continue;
+        }
         y = match id {
             "header" => draw_header(ui, st, b, y),
-            "toggles" => draw_toggles(ui, st, b, y),
             "gamemode" => draw_gamemode(ui, st, b, y),
             "dns" => draw_dns(ui, st, b, y),
-            "sliders" => draw_sliders(ui, st, b, y),
-            "profiles" => draw_profiles(ui, st, b, y),
-            "stats" => draw_stats(ui, st, b, y),
             "media" => draw_media(ui, st, b, y),
             "notifs" => draw_notifs(ui, st, b, y, notifs_h),
             "footer" => {
