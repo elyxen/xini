@@ -509,7 +509,11 @@ pub fn apply_launcher_auto_env(cmd: &mut Command) {
         "VKD3D_FILTER_DEVICE_NAME",
         "WLR_DRM_DEVICES",
         "AQ_DRM_DEVICES",
-    ] {
+            "PROTON_DISABLE_NVAPI",
+        "DXVK_ENABLE_NVAPI",
+        "PROTON_HIDE_NVIDIA_GPU",
+        "APPIMAGE_EXTRACT_AND_RUN",
+] {
         cmd.env_remove(k);
     }
     cmd.env("MESA_VK_DEVICE_SELECT", find_intel_pci_id())
@@ -533,11 +537,14 @@ pub fn apply_intel_env(cmd: &mut Command) {
             .env("VK_ICD_FILENAMES", &icds);
     }
     cmd.env("MESA_VK_DEVICE_SELECT", find_intel_pci_id())
-        
+        .env("__GLX_VENDOR_LIBRARY_NAME", "mesa")
         .env("VK_LOADER_DRIVERS_DISABLE", "*nvidia*")
         .env("CUDA_VISIBLE_DEVICES", "")
         .env("DXVK_FILTER_DEVICE_NAME", "Intel")
-        .env("VKD3D_FILTER_DEVICE_NAME", "Intel");
+        .env("VKD3D_FILTER_DEVICE_NAME", "Intel")
+        .env("PROTON_DISABLE_NVAPI", "1")
+        .env("DXVK_ENABLE_NVAPI", "0")
+        .env("PROTON_HIDE_NVIDIA_GPU", "1");
     let mesa_egl = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
     if Path::new(mesa_egl).exists() {
         cmd.env("__EGL_VENDOR_LIBRARY_FILENAMES", mesa_egl);
@@ -559,7 +566,11 @@ pub fn apply_nvidia_env(cmd: &mut Command) {
         "VKD3D_FILTER_DEVICE_NAME",
         "WLR_DRM_DEVICES",
         "AQ_DRM_DEVICES",
-    ] {
+            "PROTON_DISABLE_NVAPI",
+        "DXVK_ENABLE_NVAPI",
+        "PROTON_HIDE_NVIDIA_GPU",
+        "APPIMAGE_EXTRACT_AND_RUN",
+] {
         cmd.env_remove(k);
     }
     cmd.env("__NV_PRIME_RENDER_OFFLOAD", "1")
@@ -577,6 +588,238 @@ pub fn apply_nvidia_env(cmd: &mut Command) {
     if Path::new(nv_egl).exists() {
         cmd.env("__EGL_VENDOR_LIBRARY_FILENAMES", nv_egl);
     }
+}
+
+static BWRAP_SYSFS_OK: OnceLock<bool> = OnceLock::new();
+
+fn find_bwrap_bin() -> Option<String> {
+    if Path::new("/usr/bin/bwrap").is_file() {
+        return Some("/usr/bin/bwrap".to_string());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join("bwrap");
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn effective_exec_bin(argv: &[String]) -> String {
+    let mut i = 0;
+    while i < argv.len() {
+        let base = argv[i]
+            .rsplit('/')
+            .next()
+            .unwrap_or(&argv[i])
+            .to_ascii_lowercase();
+        if base == "env" {
+            i += 1;
+            while i < argv.len() {
+                let tok = &argv[i];
+                if tok == "-u" || tok == "--unset" || tok == "-C" || tok == "--chdir" {
+                    i += 2;
+                } else if tok.starts_with('-') || tok.contains('=') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        return base;
+    }
+    String::new()
+}
+
+/// Apps that must stay unwrapped in `Intel` mode (terminals need setuid `sudo`/`pkexec`;
+/// Flatpak creates its own nested `bwrap` namespace; system utilities stay native).
+fn is_bwrap_excluded(argv: &[String]) -> bool {
+    if argv.is_empty() {
+        return true;
+    }
+    let bin = effective_exec_bin(argv);
+    if bin.is_empty() || bin.starts_with("yami-") {
+        return true;
+    }
+    if matches!(
+        bin.as_str(),
+        "bwrap"
+            | "flatpak"
+            | "sudo"
+            | "pkexec"
+            | "systemctl"
+            | "niri"
+            | "xdg-open"
+            | "blueman-manager"
+            | "nm-connection-editor"
+            | "pavucontrol"
+            | "plasma-systemmonitor"
+            | "ghostty"
+            | "kitty"
+            | "alacritty"
+            | "foot"
+            | "wezterm"
+            | "konsole"
+            | "xterm"
+            | "gnome-terminal"
+            | "ptyxis"
+            | "tilix"
+            | "terminator"
+            | "st"
+            | "urxvt"
+    ) {
+        return true;
+    }
+    if matches!(bin.as_str(), "sh" | "bash" | "fish" | "zsh" | "nu" | "dash") {
+        if argv.len() <= 1 {
+            return true;
+        }
+        let joined = argv.join(" ").to_ascii_lowercase();
+        if ["sudo", "pkexec", "flatpak", "systemctl", "bwrap"]
+            .iter()
+            .any(|k| joined.contains(k))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Native Rust `bwrap` NVIDIA cloak for strict `Intel` mode (`D3cold · 0W`).
+/// Hides `/dev/nvidia*`, NVIDIA DRM nodes, NVIDIA Vulkan/EGL ICD manifests, and the NVIDIA PCI
+/// sysfs directory from GUI apps and game launchers so probing or per-game overrides cannot wake
+/// the dGPU. Returns `None` in `Auto`/`NVIDIA` modes, on excluded apps, or if `bwrap` is absent.
+pub fn build_intel_cloak_argv(argv: &[String]) -> Option<Vec<String>> {
+    if GPU_MODE_ATOMIC.load(Ordering::Relaxed) != MODE_INTEL || is_bwrap_excluded(argv) {
+        return None;
+    }
+    let nv_pci = find_nvidia_pci()?;
+    let bwrap = find_bwrap_bin()?;
+
+    let base_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let blk = base_dir.join("yami-nv-block");
+    let emp = base_dir.join("yami-nv-empty");
+    if !blk.exists() {
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&blk);
+    }
+    let _ = std::fs::create_dir_all(&emp);
+    if !blk.exists() || !emp.is_dir() {
+        return None;
+    }
+
+    let blk_s = blk.to_string_lossy().into_owned();
+    let emp_s = emp.to_string_lossy().into_owned();
+
+    let mut out = vec![
+        bwrap.clone(),
+        "--dev-bind".to_string(),
+        "/".to_string(),
+        "/".to_string(),
+    ];
+
+    // 1. Hide /dev/nvidia* device nodes
+    if let Ok(rd) = std::fs::read_dir("/dev") {
+        let mut nv_devs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("nvidia"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        nv_devs.sort();
+        for p in nv_devs {
+            let src = if p.is_dir() { &emp_s } else { &blk_s };
+            out.push("--ro-bind".to_string());
+            out.push(src.clone());
+            out.push(p.to_string_lossy().into_owned());
+        }
+    }
+
+    // 2. Hide NVIDIA DRM card* / renderD* nodes under /dev/dri
+    let drm_dir = nv_pci.join("drm");
+    if let Ok(rd) = std::fs::read_dir(&drm_dir) {
+        let mut nodes: Vec<PathBuf> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                let dev_node = Path::new("/dev/dri").join(name);
+                if dev_node.exists() {
+                    Some(dev_node)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        nodes.sort();
+        for node in nodes {
+            out.push("--ro-bind".to_string());
+            out.push(blk_s.clone());
+            out.push(node.to_string_lossy().into_owned());
+        }
+    }
+
+    // 3. Hide NVIDIA Vulkan ICD and GLVND EGL vendor manifests
+    for dir in [
+        "/usr/share/vulkan/icd.d",
+        "/usr/share/glvnd/egl_vendor.d",
+    ] {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut manifests: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| {
+                            let low = n.to_ascii_lowercase();
+                            low.contains("nvidia") && low.ends_with(".json")
+                        })
+                        .unwrap_or(false)
+                })
+                .collect();
+            manifests.sort();
+            for m in manifests {
+                out.push("--ro-bind".to_string());
+                out.push(blk_s.clone());
+                out.push(m.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    // 4. Hide NVIDIA PCI sysfs directory (probed once and cached for zero launch overhead)
+    if let Ok(real_pci) = std::fs::canonicalize(&nv_pci) {
+        let real_pci_s = real_pci.to_string_lossy().into_owned();
+        let ok = *BWRAP_SYSFS_OK.get_or_init(|| {
+            Command::new(&bwrap)
+                .args(["--dev-bind", "/", "/", "--ro-bind", &emp_s, &real_pci_s, "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        });
+        if ok {
+            out.push("--ro-bind".to_string());
+            out.push(emp_s);
+            out.push(real_pci_s);
+        }
+    }
+
+    out.push("--".to_string());
+    out.extend(argv.iter().cloned());
+    Some(out)
 }
 
 fn find_nvidia_pci() -> Option<PathBuf> {
