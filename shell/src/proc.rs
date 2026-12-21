@@ -143,10 +143,17 @@ impl App {
         // setsid -f: процесс отвязывается от шелла и не становится зомби
         let mut cmd = std::process::Command::new("setsid");
         let cloaked = crate::games::build_intel_cloak_argv(argv);
+        let beast = if cloaked.is_none() {
+            crate::games::build_nvidia_beast_argv(argv, desktop_prefers_dgpu)
+        } else {
+            None
+        };
         cmd.arg("-f");
         if let Some(ref wrapped) = cloaked {
             cmd.args(wrapped);
             cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+        } else if let Some(ref wrapped) = beast {
+            cmd.args(wrapped);
         } else {
             cmd.args(argv);
         }

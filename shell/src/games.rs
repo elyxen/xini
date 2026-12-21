@@ -513,11 +513,12 @@ pub fn apply_launcher_auto_env(cmd: &mut Command) {
         "DXVK_ENABLE_NVAPI",
         "PROTON_HIDE_NVIDIA_GPU",
         "APPIMAGE_EXTRACT_AND_RUN",
+        "PROTON_ENABLE_NVAPI",
+        "__GL_THREADED_OPTIMIZATIONS",
 ] {
         cmd.env_remove(k);
     }
-    cmd.env("MESA_VK_DEVICE_SELECT", find_intel_pci_id())
-        .env("__GLX_VENDOR_LIBRARY_NAME", "mesa");
+    cmd.env_remove("MESA_VK_DEVICE_SELECT").env_remove("MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE").env_remove("__GLX_VENDOR_LIBRARY_NAME");
 }
 
 /// Strict Intel iGPU isolation (prevents Vulkan/EGL/GLX probes from waking RTX from D3cold).
@@ -528,7 +529,9 @@ pub fn apply_intel_env(cmd: &mut Command) {
         "__VK_LAYER_NV_optimus",
         "NV_PRIME_RENDER_OFFLOAD",
         "DRI_PRIME",
-    ] {
+            "PROTON_ENABLE_NVAPI",
+        "__GL_THREADED_OPTIMIZATIONS",
+] {
         cmd.env_remove(k);
     }
     let icds = intel_vk_icds();
@@ -577,7 +580,13 @@ pub fn apply_nvidia_env(cmd: &mut Command) {
         .env("__NV_PRIME_RENDER_OFFLOAD_PROVIDER", "NVIDIA-G0")
         .env("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
         .env("__VK_LAYER_NV_optimus", "NVIDIA_only")
-        .env("NV_PRIME_RENDER_OFFLOAD", "1");
+        .env("NV_PRIME_RENDER_OFFLOAD", "1")
+        .env("__GL_SHADER_DISK_CACHE", "1")
+        .env("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")
+        .env("__GL_SHADER_DISK_CACHE_SIZE", "10737418240")
+        .env("__GL_THREADED_OPTIMIZATIONS", "1")
+        .env("PROTON_ENABLE_NVAPI", "1")
+        .env("DXVK_ENABLE_NVAPI", "1");
 
     let nv_icds = nvidia_vk_icds();
     if !nv_icds.is_empty() {
@@ -691,6 +700,66 @@ fn is_bwrap_excluded(argv: &[String]) -> bool {
 /// Hides `/dev/nvidia*`, NVIDIA DRM nodes, NVIDIA Vulkan/EGL ICD manifests, and the NVIDIA PCI
 /// sysfs directory from GUI apps and game launchers so probing or per-game overrides cannot wake
 /// the dGPU. Returns `None` in `Auto`/`NVIDIA` modes, on excluded apps, or if `bwrap` is absent.
+fn find_gamemoderun_bin() -> Option<String> {
+    if Path::new("/usr/bin/gamemoderun").is_file() {
+        return Some("/usr/bin/gamemoderun".to_string());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join("gamemoderun");
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Syncs Fedora `power-profiles-daemon` (`intel_pstate` + ACPI `platform_profile`)
+/// whenever the active GPU mode changes:
+/// - `NVIDIA` (Beast) -> `performance` (full fan curve, CPU turbo & RTX TGP)
+/// - `Auto`           -> `balanced`
+/// - `Intel`          -> `power-saver` (quiet fans, low watts, D3cold)
+fn apply_mode_power_profile(mode: u8) {
+    let profile = match mode {
+        MODE_NVIDIA => "performance",
+        MODE_INTEL => "power-saver",
+        _ => "balanced",
+    };
+    let _ = std::thread::spawn(move || {
+        let _ = Command::new("powerprofilesctl")
+            .args(["set", profile])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
+}
+
+/// Wraps NVIDIA-offloaded games/apps (and game launchers in `NVIDIA` Beast mode) with
+/// `gamemoderun` when installed. Keeps light 2D/iGPU-locked apps, terminals, shells,
+/// Flatpak, and all `Intel`-mode launches unwrapped.
+pub fn build_nvidia_beast_argv(argv: &[String], desktop_prefers_dgpu: bool) -> Option<Vec<String>> {
+    let mode = GPU_MODE_ATOMIC.load(Ordering::Relaxed);
+    if mode == MODE_INTEL || argv.is_empty() || is_bwrap_excluded(argv) || is_igpu_locked(argv) {
+        return None;
+    }
+    if effective_exec_bin(argv) == "gamemoderun" {
+        return None;
+    }
+    let should_boost = match mode {
+        MODE_NVIDIA => true,
+        _ => should_use_nvidia_app(argv, desktop_prefers_dgpu),
+    };
+    if !should_boost {
+        return None;
+    }
+    let gm = find_gamemoderun_bin()?;
+    let mut out = Vec::with_capacity(argv.len() + 1);
+    out.push(gm);
+    out.extend(argv.iter().cloned());
+    Some(out)
+}
+
 pub fn build_intel_cloak_argv(argv: &[String]) -> Option<Vec<String>> {
     if GPU_MODE_ATOMIC.load(Ordering::Relaxed) != MODE_INTEL || is_bwrap_excluded(argv) {
         return None;
@@ -977,7 +1046,7 @@ impl App {
         let prev_mode = self.st.set.gpu_mode.clone();
         let changed = prev_mode != norm;
         self.st.set.gpu_mode = norm.to_string();
-        GPU_MODE_ATOMIC.store(mode_to_u8(norm), Ordering::Relaxed);
+        { let __yami_mode = mode_to_u8(norm); if GPU_MODE_ATOMIC.swap(__yami_mode, Ordering::Relaxed) != __yami_mode { apply_mode_power_profile(__yami_mode); } };
 
         let nv = norm == "nvidia";
         self.st.game.manual = nv;
