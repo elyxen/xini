@@ -20,7 +20,8 @@ use zbus::blocking::Proxy;
 pub const ALL_MODULES: &[(&str, &str, &str)] = &[
     ("header", "Header", "Logo, clock, date, battery & settings"),
     ("toggles", "Quick Toggles", "Wi-Fi, Bluetooth, Night Light, DND"),
-    ("gamemode", "GPU Mode", "Switch between Intel Mode (0W) & NVIDIA Mode"),
+    ("gamemode", "GPU Mode", "Auto (Hybrid), Intel (0W), or NVIDIA Mode"),
+    ("dns", "DNS Switcher", "Auto, Cloudflare, Google & AdGuard (DoT)"),
     ("sliders", "Sliders", "Volume & brightness controls"),
     ("profiles", "Power Profiles", "Saver, Balanced & Performance"),
     ("stats", "System & GPU", "CPU, RAM, Intel iGPU & NVIDIA dGPU"),
@@ -335,7 +336,8 @@ fn fixed_mod_height(st: &State, id: &str) -> i32 {
     match id {
         "header" => 72,
         "toggles" => 144,
-        "gamemode" => 84,
+        "gamemode" => 98,
+        "dns" => 94,
         "sliders" => 96,
         "profiles" => if st.prof.present { 46 } else { 0 },
         "stats" => 68,
@@ -470,20 +472,36 @@ fn draw_toggles(ui: &mut Ui, st: &State, b: R, mut y: i32) -> i32 {
 
 fn draw_gamemode(ui: &mut Ui, st: &State, b: R, y: i32) -> i32 {
     let t = ui.t;
-    let nv = st.game.manual;
+    let mode = st.set.gpu_mode.as_str();
+    let nv = mode == "nvidia";
+    let intel = mode == "intel";
+    let auto_m = !nv && !intel;
     let awake = crate::games::gpu_is_awake();
-    let r = R::new(b.x, y, b.w, 74);
+    let r = R::new(b.x, y, b.w, 88);
 
     ui.cv.rounded_fill(r, 4, t.surface);
-    ui.cv.rounded_outline(r, 4, 1, if nv { t.red.alpha(0.75) } else { t.border });
+    ui.cv.rounded_outline(
+        r,
+        4,
+        1,
+        if nv {
+            t.red.alpha(0.75)
+        } else if intel {
+            crate::gpuproc::INTEL_BLUE.alpha(0.55)
+        } else {
+            t.border
+        },
+    );
 
-    // Top row: label + live hardware power badge
+    // Top row: title + live hardware D3cold / RTX pill
     let (pill_lbl, pill_bg, pill_fg) = if nv && awake {
         ("RTX ACTIVE", t.red.alpha(0.22), t.red)
     } else if nv {
         ("WAKING...", t.red.alpha(0.16), t.text_dim)
     } else if !awake {
         ("D3cold · 0W", crate::gpuproc::NVIDIA_GREEN.alpha(0.16), crate::gpuproc::NVIDIA_GREEN)
+    } else if auto_m {
+        ("RTX ON · AUTO", crate::gpuproc::NVIDIA_GREEN.alpha(0.20), crate::gpuproc::NVIDIA_GREEN)
     } else {
         ("dGPU AWAKE", t.ember.alpha(0.20), t.ember)
     };
@@ -493,82 +511,174 @@ fn draw_gamemode(ui: &mut Ui, st: &State, b: R, y: i32) -> i32 {
     ui.cv.text_center(ui.f, PX, pr, pill_lbl, pill_fg);
 
     let title_w = (pr.x - (r.x + 10) - 8).max(60);
-    ui.cv.text_in(ui.f, PX, R::new(r.x + 10, r.y + 9, title_w, 18), "GPU Mode", t.text_hi);
+    ui.cv.text_in(ui.f, PX, R::new(r.x + 10, r.y + 8, title_w, 18), "GPU Mode", t.text_hi);
 
-    // Bottom row: two explicit mode buttons [ Intel Mode ] [ NVIDIA Mode ]
+    let sub = if nv {
+        "RTX awake · All non-desktop apps -> RTX"
+    } else if intel {
+        "All apps on Intel iGPU · Max battery"
+    } else {
+        "Desktop -> iGPU · 3D & Games -> RTX"
+    };
+    ui.cv.text_in(ui.f, PX, R::new(r.x + 10, r.y + 28, r.w - 20, 15), sub, t.text_dim);
+
+    // Bottom row: 3 explicit mode buttons [ Auto ] [ Intel ] [ NVIDIA ]
     let gap = 6;
-    let bw = (r.w - 20 - gap) / 2;
-    let r_intel = R::new(r.x + 10, r.y + 34, bw, 30);
-    let r_nv = R::new(r_intel.right() + gap, r.y + 34, r.right() - 10 - (r_intel.right() + gap), 30);
+    let inner_w = r.w - 20;
+    let bw = (inner_w - gap * 2) / 3;
+    let x0 = r.x + 10;
+    let x1 = x0 + bw + gap;
+    let x2 = x1 + bw + gap;
+    let w2 = (r.right() - 10 - x2).max(bw);
+    let by = r.y + 48;
+    let bh = 30;
 
-    let hov_i = ui.hover(r_intel);
-    let intel_on = !nv;
-    ui.cv.rounded_fill(
-        r_intel,
-        4,
-        if intel_on {
-            crate::gpuproc::INTEL_BLUE
-        } else if hov_i {
-            t.surface_hi
-        } else {
-            t.code_bg.alpha(0.85)
-        },
-    );
-    ui.cv.rounded_outline(
-        r_intel,
-        4,
-        1,
-        if intel_on {
-            crate::gpuproc::INTEL_BLUE
-        } else if hov_i {
-            crate::gpuproc::INTEL_BLUE.alpha(0.65)
-        } else {
-            t.border
-        },
-    );
-    ui.cv.text_center(
-        ui.f,
-        PX,
-        r_intel,
-        "Intel Mode",
-        if intel_on { t.on_accent } else if hov_i { t.text_hi } else { t.text_dim },
-    );
-    ui.zone(r_intel, Act::GpuModeSet(false), Cur::Pointer);
+    let btns: [(&'static str, &'static str, R, bool, crate::gfx::C); 3] = [
+        ("auto", "Auto", R::new(x0, by, bw, bh), auto_m, crate::gpuproc::NVIDIA_GREEN),
+        ("intel", "Intel", R::new(x1, by, bw, bh), intel, crate::gpuproc::INTEL_BLUE),
+        ("nvidia", "NVIDIA", R::new(x2, by, w2, bh), nv, t.red),
+    ];
 
-    let hov_n = ui.hover(r_nv);
-    ui.cv.rounded_fill(
-        r_nv,
-        4,
-        if nv {
+    for (key, lbl, br, active, col) in btns {
+        let hov = ui.hover(br);
+        ui.cv.rounded_fill(
+            br,
+            4,
+            if active {
+                col
+            } else if hov {
+                t.surface_hi
+            } else {
+                t.code_bg.alpha(0.85)
+            },
+        );
+        ui.cv.rounded_outline(
+            br,
+            4,
+            1,
+            if active {
+                col
+            } else if hov {
+                col.alpha(0.70)
+            } else {
+                t.border
+            },
+        );
+        ui.cv.text_center(
+            ui.f,
+            PX,
+            br,
+            lbl,
+            if active {
+                t.on_accent
+            } else if hov {
+                t.text_hi
+            } else {
+                t.text_dim
+            },
+        );
+        ui.zone(br, Act::GpuModeSet(key), Cur::Pointer);
+    }
+
+    y + 98
+}
+
+fn draw_dns(ui: &mut Ui, _st: &State, b: R, y: i32) -> i32 {
+    let t = ui.t;
+    let ds = crate::dns::snapshot();
+    let r = R::new(b.x, y, b.w, 84);
+
+    ui.cv.rounded_fill(r, 4, t.surface);
+    ui.cv.rounded_outline(r, 4, 1, t.border);
+
+    let (pill_lbl, pill_bg, pill_fg) = if ds.busy {
+        ("SWITCHING...", t.surface_hi, t.text_dim)
+    } else if !ds.err.is_empty() {
+        ("AUTH NEEDED", t.red.alpha(0.18), t.red)
+    } else if ds.iface.is_empty() {
+        ("OFFLINE", t.code_bg.alpha(0.85), t.text_faint)
+    } else {
+        match ds.active.as_str() {
+            "cloudflare" => ("1.1.1.1 · DoT", crate::gpuproc::INTEL_BLUE.alpha(0.18), crate::gpuproc::INTEL_BLUE),
+            "google" => ("8.8.8.8 · DoT", crate::gpuproc::INTEL_BLUE.alpha(0.18), crate::gpuproc::INTEL_BLUE),
+            "adguard" => ("AdBlock · DoT", crate::gpuproc::NVIDIA_GREEN.alpha(0.18), crate::gpuproc::NVIDIA_GREEN),
+            _ => ("ISP · Auto", t.code_bg.alpha(0.90), t.text_dim),
+        }
+    };
+    let pw = ui.f.width(PX, pill_lbl) + 14;
+    let pr = R::new(r.right() - pw - 10, r.y + 8, pw, 20);
+    ui.cv.rounded_fill(pr, 4, pill_bg);
+    ui.cv.text_center(ui.f, PX, pr, pill_lbl, pill_fg);
+
+    let title_w = (pr.x - (r.x + 10) - 8).max(60);
+    ui.cv.text_in(ui.f, PX, R::new(r.x + 10, r.y + 9, title_w, 18), "DNS", t.text_hi);
+
+    let gap = 6;
+    let inner_w = r.w - 20;
+    let bw = (inner_w - gap * 3) / 4;
+    let by = r.y + 42;
+    let bh = 30;
+    let cf_lbl = if bw < 76 { "CF" } else { "Cloudflare" };
+    let presets: [(&'static str, &str); 4] = [
+        ("auto", "Auto"),
+        ("cloudflare", cf_lbl),
+        ("google", "Google"),
+        ("adguard", "AdGuard"),
+    ];
+
+    for (idx, (id, lbl)) in presets.into_iter().enumerate() {
+        let bx = r.x + 10 + idx as i32 * (bw + gap);
+        let w = if idx == 3 { (r.right() - 10 - bx).max(bw) } else { bw };
+        let br = R::new(bx, by, w, bh);
+        let active = ds.active == id;
+        let hov = ui.hover(br);
+        let col = if id == "adguard" {
+            crate::gpuproc::NVIDIA_GREEN
+        } else if id == "auto" {
             t.red
-        } else if hov_n {
-            t.surface_hi
         } else {
-            t.code_bg.alpha(0.85)
-        },
-    );
-    ui.cv.rounded_outline(
-        r_nv,
-        4,
-        1,
-        if nv {
-            t.ember
-        } else if hov_n {
-            t.red.alpha(0.75)
-        } else {
-            t.border
-        },
-    );
-    ui.cv.text_center(
-        ui.f,
-        PX,
-        r_nv,
-        "NVIDIA Mode",
-        if nv { t.on_accent } else if hov_n { t.text_hi } else { t.text_dim },
-    );
-    ui.zone(r_nv, Act::GpuModeSet(true), Cur::Pointer);
+            crate::gpuproc::INTEL_BLUE
+        };
+        ui.cv.rounded_fill(
+            br,
+            4,
+            if active {
+                col
+            } else if hov {
+                t.surface_hi
+            } else {
+                t.code_bg.alpha(0.85)
+            },
+        );
+        ui.cv.rounded_outline(
+            br,
+            4,
+            1,
+            if active {
+                col
+            } else if hov {
+                col.alpha(0.70)
+            } else {
+                t.border
+            },
+        );
+        ui.cv.text_center(
+            ui.f,
+            PX,
+            br,
+            lbl,
+            if active {
+                t.on_accent
+            } else if hov {
+                t.text_hi
+            } else {
+                t.text_dim
+            },
+        );
+        ui.zone(br, Act::DnsSet(id), Cur::Pointer);
+    }
 
-    y + 84
+    y + 94
 }
 
 fn draw_sliders(ui: &mut Ui, st: &State, b: R, y: i32) -> i32 {
@@ -911,6 +1021,7 @@ pub fn draw(ui: &mut Ui, st: &State, b: R) {
             "header" => draw_header(ui, st, b, y),
             "toggles" => draw_toggles(ui, st, b, y),
             "gamemode" => draw_gamemode(ui, st, b, y),
+            "dns" => draw_dns(ui, st, b, y),
             "sliders" => draw_sliders(ui, st, b, y),
             "profiles" => draw_profiles(ui, st, b, y),
             "stats" => draw_stats(ui, st, b, y),

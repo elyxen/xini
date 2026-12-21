@@ -216,7 +216,11 @@ impl App {
             }
             Act::SideShot => self.ipc("screenshot area"),
             Act::GameModeToggle => self.toggle_game_mode(),
-            Act::GpuModeSet(nv) => self.set_gpu_mode(nv),
+            Act::DnsSet(id) => {
+                crate::dns::apply_async(id);
+                self.dirty(&SKind::Popup);
+            }
+            Act::GpuModeSet(m) => self.set_gpu_mode(m, true),
             Act::SideClose => self.close_popup(),
             Act::BarBg => match button {
                 RMB => {

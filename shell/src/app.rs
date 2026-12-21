@@ -794,6 +794,7 @@ pub fn run() {
     // обои: при старте палитра обычно та же, recolor не запускается — готовим картинку сами
     app.sync_wall();
     app.write_fx();
+    app.init_gpu_mode_startup();
     crate::keys::write(&app.st.set);
     crate::plugmgr::write_plugins_kdl(&app.st.set);
     app.setup_idle();

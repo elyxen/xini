@@ -419,6 +419,8 @@ pub struct Settings {
     pub night_off_h: i32,
     /// свои app-id игр: через запятую, `name*` — по началу
     pub game_apps: String,
+    /// hybrid GPU routing mode: "auto" | "intel" | "nvidia"
+    pub gpu_mode: String,
 
     // службы (agents.rs): что из D-Bus делает сам шелл; выключенное отдаётся другим программам
     /// сервер уведомлений org.freedesktop.Notifications
@@ -753,6 +755,7 @@ impl Default for Settings {
             night_on_h: 20,
             night_off_h: 7,
             game_apps: String::new(),
+            gpu_mode: "auto".into(),
             agent_notif: true,
             agent_tray: true,
             notif_max: 4,
@@ -838,6 +841,9 @@ impl Settings {
         ids(&mut self.float_apps);
         ids(&mut self.cast_hide);
         ids(&mut self.game_apps);
+        if !matches!(self.gpu_mode.as_str(), "auto" | "intel" | "nvidia") {
+            self.gpu_mode = "auto".into();
+        }
         self.kb_switch.retain(|c| c.is_ascii_alphanumeric() || "_:,()-".contains(c));
         for o in self.bar_outputs.iter_mut() {
             o.retain(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));

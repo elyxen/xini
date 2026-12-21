@@ -134,6 +134,9 @@ impl App {
 
     // ── запуск программ ─────────────────────────────────────────────────────
     pub fn spawn(argv: &[String]) {
+        Self::spawn_app(argv, false);
+    }
+    pub fn spawn_app(argv: &[String], desktop_prefers_dgpu: bool) {
         if argv.is_empty() {
             return;
         }
@@ -144,12 +147,7 @@ impl App {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        // Dual-Mode GPU routing: NVIDIA for games & Blender in NVIDIA Mode, strict Intel iGPU for everything else
-        if crate::games::should_use_nvidia(argv) {
-            crate::games::apply_nvidia_env(&mut cmd);
-        } else {
-            crate::games::apply_intel_env(&mut cmd);
-        }
+        crate::games::apply_spawn_gpu_env(&mut cmd, argv, desktop_prefers_dgpu);
         let _ = cmd.status();
     }
     pub fn spawn_nvidia(argv: &[String]) {

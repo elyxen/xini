@@ -153,6 +153,9 @@ impl App {
             self.sync_notifs();
         }
         self.dock_tick();
+        if self.st.popup_is("sidebar") && crate::dns::take_dirty() {
+            self.dirty(&SKind::Popup);
+        }
         self.sidebar_tick();
         self.sync_sidebar_edge();
         self.disp_tick();

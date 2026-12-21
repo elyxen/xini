@@ -28,6 +28,7 @@ pub struct Item {
     pub exec: String,
     pub terminal: bool,
     pub pinned: bool,
+    pub prefers_dgpu: bool,
     pub wins: Vec<Win>,
 }
 
@@ -62,7 +63,7 @@ pub fn items(st: &State) -> Vec<Item> {
         if a.is_none() && !st.niri.wins.iter().any(|w| key_of(&st.apps, w) == *id) {
             continue;
         }
-        out.push(Item { id: id.clone(), name: a.map(|a| a.name.clone()).unwrap_or_else(|| id.clone()), icon: a.map(|a| a.icon.clone()).unwrap_or_else(|| id.clone()), exec: a.map(|a| a.exec.clone()).unwrap_or_default(), terminal: a.map(|a| a.terminal).unwrap_or(false), pinned: true, wins: vec![] });
+        out.push(Item { id: id.clone(), name: a.map(|a| a.name.clone()).unwrap_or_else(|| id.clone()), icon: a.map(|a| a.icon.clone()).unwrap_or_else(|| id.clone()), exec: a.map(|a| a.exec.clone()).unwrap_or_default(), terminal: a.map(|a| a.terminal).unwrap_or(false), pinned: true, prefers_dgpu: a.map(|a| a.is_game || a.prefers_dgpu).unwrap_or(false), wins: vec![] });
     }
     let mut wins: Vec<Win> = st.niri.wins.iter().filter(|w| !w.app_id.is_empty()).cloned().collect();
     wins.sort_by_key(|w| w.id);
@@ -83,6 +84,7 @@ pub fn items(st: &State) -> Vec<Item> {
             exec: a.map(|a| a.exec.clone()).unwrap_or_default(),
             terminal: a.map(|a| a.terminal).unwrap_or(false),
             pinned: false,
+            prefers_dgpu: a.map(|a| a.is_game || a.prefers_dgpu).unwrap_or(false),
             wins: vec![w],
         });
     }
@@ -640,7 +642,7 @@ impl App {
         if it.terminal {
             argv.insert(0, "kitty".into());
         }
-        App::spawn(&argv);
+        App::spawn_app(&argv, it.prefers_dgpu);
         if self.st.set.dock_hide != "never" {
             self.st.dock_hover = false;
             self.st.dock_leave = None;

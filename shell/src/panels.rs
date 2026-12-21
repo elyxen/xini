@@ -283,6 +283,7 @@ impl App {
                 crate::sidebar::reset_scroll();
                 crate::sidebar::drag_reset();
                 crate::sidebar::reset_leave();
+                crate::dns::refresh_async();
                 net::refresh_wifi(self.tx.clone());
                 net::refresh_bt(self.tx.clone());
                 crate::profile::refresh(None, self.tx.clone());

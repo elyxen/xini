@@ -394,11 +394,17 @@ fn refresh_item(bus: &str, path: &str, tx: &Sender<Msg>) {
         pm = pixmap(p.get_property::<OwnedValue>("IconPixmap").ok());
     }
     let id = s("Id");
+    let title_raw = s("Title");
+    // Drop unresponsive/ghost SNI registrations (empty props -> unclickable ":1.xxxx" three dots)
+    if status.is_empty() && id.is_empty() && title_raw.is_empty() && icon.is_empty() && pm.is_none() && menu.is_empty() {
+        let _ = tx.send(Msg::Tray(TrayEv::Remove(format!("{bus}{path}"))));
+        return;
+    }
     let _ = tx.send(Msg::Tray(TrayEv::Upsert {
         service: format!("{bus}{path}"),
         bus: bus.into(),
         path: path.into(),
-        title: { let t = s("Title"); if t.is_empty() { id.clone() } else { t } },
+        title: if title_raw.is_empty() { id.clone() } else { title_raw },
         id,
         status,
         icon,

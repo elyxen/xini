@@ -185,13 +185,17 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
     ui.toggle(R::new(r, y, half, 40), "большой кеш шейдеров", "меньше фризов в новых сценах", s.game_cache, Act::SBool("game_cache"));
 }
 
-// ── Dual-Mode GPU Manager: Intel Mode (0W D3cold) + NVIDIA Mode (Games & Blender -> RTX) ──
+// ── 3-Mode GPU Manager: Smart Auto (Desktop 0W iGPU, Launchers pick GPU, 3D/Games RTX), Intel (0W), NVIDIA (RTX) ──
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-static GAME_MODE_ON: AtomicBool = AtomicBool::new(false);
+const MODE_AUTO: u8 = 0;
+const MODE_INTEL: u8 = 1;
+const MODE_NVIDIA: u8 = 2;
+
+static GPU_MODE_ATOMIC: AtomicU8 = AtomicU8::new(MODE_AUTO);
 static EXTRA_GAME_APPS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 fn extra_game_apps() -> &'static Mutex<Vec<String>> {
@@ -209,6 +213,23 @@ fn sync_extra_game_apps(raw: &str) {
     }
 }
 
+fn mode_to_u8(m: &str) -> u8 {
+    match m {
+        "intel" => MODE_INTEL,
+        "nvidia" => MODE_NVIDIA,
+        _ => MODE_AUTO,
+    }
+}
+
+#[allow(dead_code)]
+pub fn gpu_mode_str() -> &'static str {
+    match GPU_MODE_ATOMIC.load(Ordering::Relaxed) {
+        MODE_INTEL => "intel",
+        MODE_NVIDIA => "nvidia",
+        _ => "auto",
+    }
+}
+
 struct GpuWakeHold {
     child: Option<Child>,
     _inhibit: Option<zbus::zvariant::OwnedFd>,
@@ -222,9 +243,10 @@ fn gpu_hold() -> &'static Mutex<Option<GpuWakeHold>> {
     GPU_HOLD.get_or_init(|| Mutex::new(None))
 }
 
-/// Fast lock-free check: true when NVIDIA Mode is active.
+/// Fast lock-free check: true when explicit NVIDIA Mode is active.
+#[allow(dead_code)]
 pub fn is_manual_active() -> bool {
-    GAME_MODE_ON.load(Ordering::Relaxed)
+    GPU_MODE_ATOMIC.load(Ordering::Relaxed) == MODE_NVIDIA
 }
 
 fn intel_vk_icds() -> String {
@@ -236,6 +258,22 @@ fn intel_vk_icds() -> String {
         if Path::new(p).exists() {
             out.push(p);
         }
+    }
+    out.join(":")
+}
+
+fn nvidia_vk_icds() -> String {
+    let mut out = Vec::new();
+    for p in [
+        "/usr/share/vulkan/icd.d/nvidia_icd.x86_64.json",
+        "/usr/share/vulkan/icd.d/nvidia_icd.i686.json",
+    ] {
+        if Path::new(p).exists() {
+            out.push(p);
+        }
+    }
+    if out.is_empty() && Path::new("/usr/share/vulkan/icd.d/nvidia_icd.json").exists() {
+        out.push("/usr/share/vulkan/icd.d/nvidia_icd.json");
     }
     out.join(":")
 }
@@ -263,8 +301,8 @@ fn find_intel_pci_id() -> String {
     "8086:a7a8!".to_string()
 }
 
-/// Writes Intel-only default environment lines into `~/.config/yami/niri/rules.kdl` on hybrid
-/// Intel+NVIDIA systems so basic desktop apps never probe the dGPU.
+/// Appends Intel-only default environment lines into `~/.config/yami/niri/rules.kdl` on hybrid
+/// Intel+NVIDIA systems so basic desktop apps and daemons never probe the dGPU.
 fn append_igpu_kdl_env(env: &mut Vec<String>) {
     if find_nvidia_pci().is_none() {
         return;
@@ -283,12 +321,9 @@ fn append_igpu_kdl_env(env: &mut Vec<String>) {
     env.push("    __GLX_VENDOR_LIBRARY_NAME \"mesa\"".into());
 }
 
-/// Scoped target filter: in NVIDIA Mode, ONLY Blender, games, and game launchers receive
-/// NVIDIA PRIME offload. In Intel Mode, EVERY app stays on the Intel iGPU.
-pub fn should_use_nvidia(argv: &[String]) -> bool {
-    if !is_manual_active() || argv.is_empty() {
-        return false;
-    }
+/// Core desktop & 2D apps that stay strictly locked on Intel iGPU (0W D3cold) unless launched
+/// explicitly via Dock -> "Run on NVIDIA".
+fn is_igpu_locked(argv: &[String]) -> bool {
     let bin = argv[0]
         .rsplit('/')
         .next()
@@ -297,27 +332,62 @@ pub fn should_use_nvidia(argv: &[String]) -> bool {
     if bin.starts_with("yami-")
         || matches!(
             bin.as_str(),
-            "krita" | "helium" | "zen" | "firefox" | "chromium" | "ghostty" | "kitty" | "sonora"
+            "krita" | "helium" | "zen" | "zen-bin" | "firefox" | "chromium" | "google-chrome"
+                | "brave" | "ghostty" | "kitty" | "alacritty" | "foot" | "wezterm" | "sonora"
                 | "systemctl" | "pavucontrol" | "nm-connection-editor" | "blueman-manager"
+                | "xdg-open" | "sh" | "bash" | "fish" | "zsh" | "plasma-systemmonitor"
         )
     {
-        return false;
+        return true;
     }
     let joined = argv.join(" ").to_lowercase();
-    if joined.contains("krita") {
-        return false;
-    }
+    joined.contains("krita") || joined.contains("/opt/helium/")
+}
 
-    const TARGETS: &[&str] = &[
-        "blender",
+/// Game launchers with their own built-in GPU selector (Irori, Lutris, Heroic, Steam, Bottles, etc.).
+/// In `Auto` mode these receive a soft Intel default (`apply_launcher_auto_env`, without
+/// `VK_DRIVER_FILES` / `50_mesa.json`) so choosing dGPU or iGPU inside the launcher works natively.
+fn is_hybrid_launcher(argv: &[String]) -> bool {
+    let bin = argv[0]
+        .rsplit('/')
+        .next()
+        .unwrap_or(&argv[0])
+        .to_lowercase();
+    let joined = argv.join(" ").to_lowercase();
+    const LAUNCHERS: &[&str] = &[
         "irori",
-        "steam",
         "lutris",
         "heroic",
         "bottles",
+        "steam",
         "prismlauncher",
         "polymc",
         "multimc",
+        "cartridges",
+        "faugus",
+        "minigalaxy",
+        "rare",
+    ];
+    LAUNCHERS.iter().any(|k| bin.contains(k) || joined.contains(k))
+}
+
+/// Standalone games, emulators, and heavy 3D apps that should automatically wake and render on
+/// the NVIDIA RTX dGPU in `Auto` mode (and let RTX sleep back to D3cold 0W once closed).
+fn is_auto_nvidia_app(argv: &[String], desktop_prefers_dgpu: bool) -> bool {
+    if desktop_prefers_dgpu {
+        return true;
+    }
+    let bin = argv[0]
+        .rsplit('/')
+        .next()
+        .unwrap_or(&argv[0])
+        .to_lowercase();
+    let joined = argv.join(" ").to_lowercase();
+    const TARGETS: &[&str] = &[
+        "blender",
+        "godot",
+        "unityhub",
+        "unreal",
         "minecraft",
         "gamescope",
         "gamemoderun",
@@ -341,11 +411,6 @@ pub fn should_use_nvidia(argv: &[String]) -> bool {
         "yuzu",
         "osu!",
         "osu-lazer",
-        "minigalaxy",
-        "cartridges",
-        "rare",
-        "legendary",
-        "faugus",
         "sober",
         "vinegar",
         ".exe",
@@ -361,7 +426,97 @@ pub fn should_use_nvidia(argv: &[String]) -> bool {
     false
 }
 
-/// Strict Intel iGPU isolation for desktop apps (prevents Vulkan/EGL/GLX probes from waking RTX).
+#[allow(dead_code)]
+pub fn should_use_nvidia_app(argv: &[String], desktop_prefers_dgpu: bool) -> bool {
+    if argv.is_empty() || is_hybrid_launcher(argv) || is_igpu_locked(argv) {
+        return GPU_MODE_ATOMIC.load(Ordering::Relaxed) == MODE_NVIDIA
+            && !argv.is_empty()
+            && !is_igpu_locked(argv);
+    }
+    match GPU_MODE_ATOMIC.load(Ordering::Relaxed) {
+        MODE_INTEL => false,
+        MODE_NVIDIA => true,
+        _ => is_auto_nvidia_app(argv, desktop_prefers_dgpu),
+    }
+}
+
+#[allow(dead_code)]
+pub fn should_use_nvidia(argv: &[String]) -> bool {
+    should_use_nvidia_app(argv, false)
+}
+
+/// Smart GPU routing for every app spawned by `yami-shell`:
+/// - Game launchers (`irori`, `steam`, `lutris`, `heroic`, etc.):
+///     * `Auto` -> soft Intel default (`apply_launcher_auto_env`) so built-in GPU pickers work natively.
+///     * `Intel` -> strict Intel lock (`apply_intel_env`).
+///     * `NVIDIA` -> full NVIDIA PRIME offload (`apply_nvidia_env`).
+/// - Core desktop & 2D apps (`helium`, `zen`, `krita`, `sonora`, terminals, `yami-*`):
+///     * Always strict Intel lock (`apply_intel_env`, 0W D3cold) unless Dock -> "Run on NVIDIA".
+/// - Everything else (standalone games, emulators, `.desktop` `PrefersNonDefaultGPU=true` /
+///   `Categories=Game`, Blender, Kdenlive, utilities):
+///     * `NVIDIA` -> full NVIDIA PRIME offload.
+///     * `Intel` -> strict Intel lock (0W).
+///     * `Auto` -> NVIDIA PRIME offload for standalone games / emulators / 3D / `PrefersNonDefaultGPU`
+///       / Settings->Games; strict Intel lock (0W) for regular apps like Kdenlive UI (CUDA/NVENC still
+///       wakes RTX on demand during export).
+pub fn apply_spawn_gpu_env(cmd: &mut Command, argv: &[String], desktop_prefers_dgpu: bool) {
+    if argv.is_empty() {
+        apply_intel_env(cmd);
+        return;
+    }
+    let mode = GPU_MODE_ATOMIC.load(Ordering::Relaxed);
+    if is_hybrid_launcher(argv) {
+        match mode {
+            MODE_NVIDIA => apply_nvidia_env(cmd),
+            MODE_INTEL => apply_intel_env(cmd),
+            _ => apply_launcher_auto_env(cmd),
+        }
+        return;
+    }
+    if is_igpu_locked(argv) {
+        apply_intel_env(cmd);
+        return;
+    }
+    match mode {
+        MODE_NVIDIA => apply_nvidia_env(cmd),
+        MODE_INTEL => apply_intel_env(cmd),
+        _ => {
+            if is_auto_nvidia_app(argv, desktop_prefers_dgpu) {
+                apply_nvidia_env(cmd);
+            } else {
+                apply_intel_env(cmd);
+            }
+        }
+    }
+}
+
+/// Soft Intel default for game launchers in `Auto` mode: launcher UI defaults to Intel via
+/// `MESA_VK_DEVICE_SELECT`, while `VK_DRIVER_FILES` / `VK_ICD_FILENAMES` / `50_mesa.json` are
+/// cleared so selecting RTX 5050 or Intel inside Irori / Lutris / Heroic / Steam works natively.
+pub fn apply_launcher_auto_env(cmd: &mut Command) {
+    for k in [
+        "VK_DRIVER_FILES",
+        "VK_ICD_FILENAMES",
+        "__EGL_VENDOR_LIBRARY_FILENAMES",
+        "__NV_PRIME_RENDER_OFFLOAD",
+        "__NV_PRIME_RENDER_OFFLOAD_PROVIDER",
+        "__VK_LAYER_NV_optimus",
+        "NV_PRIME_RENDER_OFFLOAD",
+        "DRI_PRIME",
+        "VK_LOADER_DRIVERS_DISABLE",
+        "CUDA_VISIBLE_DEVICES",
+        "DXVK_FILTER_DEVICE_NAME",
+        "VKD3D_FILTER_DEVICE_NAME",
+        "WLR_DRM_DEVICES",
+        "AQ_DRM_DEVICES",
+    ] {
+        cmd.env_remove(k);
+    }
+    cmd.env("MESA_VK_DEVICE_SELECT", find_intel_pci_id())
+        .env("__GLX_VENDOR_LIBRARY_NAME", "mesa");
+}
+
+/// Strict Intel iGPU isolation (prevents Vulkan/EGL/GLX probes from waking RTX from D3cold).
 pub fn apply_intel_env(cmd: &mut Command) {
     for k in [
         "__NV_PRIME_RENDER_OFFLOAD",
@@ -378,21 +533,30 @@ pub fn apply_intel_env(cmd: &mut Command) {
             .env("VK_ICD_FILENAMES", &icds);
     }
     cmd.env("MESA_VK_DEVICE_SELECT", find_intel_pci_id())
-        .env("__GLX_VENDOR_LIBRARY_NAME", "mesa");
+        
+        .env("VK_LOADER_DRIVERS_DISABLE", "*nvidia*")
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("DXVK_FILTER_DEVICE_NAME", "Intel")
+        .env("VKD3D_FILTER_DEVICE_NAME", "Intel");
     let mesa_egl = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
     if Path::new(mesa_egl).exists() {
         cmd.env("__EGL_VENDOR_LIBRARY_FILENAMES", mesa_egl);
     }
 }
 
-/// Full NVIDIA PRIME render offload + explicit NVIDIA EGL for native Wayland apps like Blender.
+/// Full NVIDIA PRIME render offload + NVIDIA Vulkan ICD + NVIDIA EGL for games, emulators & 3D apps.
 pub fn apply_nvidia_env(cmd: &mut Command) {
     for k in [
         "VK_ICD_FILENAMES",
         "VK_DRIVER_FILES",
         "MESA_VK_DEVICE_SELECT",
+        "MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE",
         "__EGL_VENDOR_LIBRARY_FILENAMES",
         "DRI_PRIME",
+        "VK_LOADER_DRIVERS_DISABLE",
+        "CUDA_VISIBLE_DEVICES",
+        "DXVK_FILTER_DEVICE_NAME",
+        "VKD3D_FILTER_DEVICE_NAME",
         "WLR_DRM_DEVICES",
         "AQ_DRM_DEVICES",
     ] {
@@ -404,6 +568,11 @@ pub fn apply_nvidia_env(cmd: &mut Command) {
         .env("__VK_LAYER_NV_optimus", "NVIDIA_only")
         .env("NV_PRIME_RENDER_OFFLOAD", "1");
 
+    let nv_icds = nvidia_vk_icds();
+    if !nv_icds.is_empty() {
+        cmd.env("VK_DRIVER_FILES", &nv_icds)
+            .env("VK_ICD_FILENAMES", &nv_icds);
+    }
     let nv_egl = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json";
     if Path::new(nv_egl).exists() {
         cmd.env("__EGL_VENDOR_LIBRARY_FILENAMES", nv_egl);
@@ -490,7 +659,6 @@ pub fn gpu_is_awake() -> bool {
 }
 
 pub fn set_gpu_awake(on: bool) {
-    GAME_MODE_ON.store(on, Ordering::Relaxed);
     let mut slot = gpu_hold().lock().unwrap();
     if !on {
         if let Some(mut h) = slot.take() {
@@ -549,13 +717,30 @@ pub fn keep_gpu_awake_tick(active: bool) {
 }
 
 impl App {
-    pub fn set_gpu_mode(&mut self, nvidia: bool) {
-        sync_extra_game_apps(&self.st.set.game_apps);
-        let changed = self.st.game.manual != nvidia;
-        self.st.game.manual = nvidia;
-        set_gpu_awake(nvidia);
+    /// Restore saved GPU mode (`auto` / `intel` / `nvidia`) silently at shell startup.
+    pub fn init_gpu_mode_startup(&mut self) {
+        let m = self.st.set.gpu_mode.clone();
+        self.set_gpu_mode(&m, false);
+        crate::btauto::init_startup();
+    }
 
-        if nvidia {
+    pub fn set_gpu_mode(&mut self, mode: &str, toast: bool) {
+        let norm = match mode {
+            "intel" => "intel",
+            "nvidia" => "nvidia",
+            _ => "auto",
+        };
+        sync_extra_game_apps(&self.st.set.game_apps);
+        let prev_mode = self.st.set.gpu_mode.clone();
+        let changed = prev_mode != norm;
+        self.st.set.gpu_mode = norm.to_string();
+        GPU_MODE_ATOMIC.store(mode_to_u8(norm), Ordering::Relaxed);
+
+        let nv = norm == "nvidia";
+        self.st.game.manual = nv;
+        set_gpu_awake(nv);
+
+        if nv {
             if self.st.prof.present
                 && self.st.prof.active != "performance"
                 && self.st.prof.list.iter().any(|p| p == "performance")
@@ -566,8 +751,8 @@ impl App {
                 self.prof_set("performance".into());
             }
             crate::gpuproc::maybe_scan(true);
-            if changed {
-                self.toast_note("NVIDIA Mode", "RTX active · Games & Blender -> RTX · Perf");
+            if toast && changed {
+                self.toast_note("NVIDIA Mode", "RTX active · Launches -> RTX · Perf");
             }
         } else {
             if !self.st.game.game {
@@ -576,15 +761,27 @@ impl App {
                 }
             }
             crate::gpuproc::maybe_scan(true);
-            if changed {
-                self.toast_note("Intel Mode", "All apps on Intel iGPU · RTX -> D3cold (0W)");
+            if toast && changed {
+                if norm == "intel" {
+                    self.toast_note("Intel Mode", "All apps locked to Intel · RTX -> D3cold");
+                } else {
+                    self.toast_note("Auto Mode", "Desktop -> iGPU · 3D & Games -> RTX");
+                }
             }
+        }
+        if changed {
+            self.settings_changed();
         }
         self.dirty(&crate::app::SKind::Bar);
         self.dirty(&crate::app::SKind::Popup);
     }
 
+    /// Keybind/IPC toggle: flips between NVIDIA Mode and Auto.
     pub fn toggle_game_mode(&mut self) {
-        self.set_gpu_mode(!self.st.game.manual);
+        if self.st.set.gpu_mode == "nvidia" {
+            self.set_gpu_mode("auto", true);
+        } else {
+            self.set_gpu_mode("nvidia", true);
+        }
     }
 }

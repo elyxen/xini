@@ -667,7 +667,7 @@ impl LState {
                 out.push(Item {
                     kind: Kind::App(i),
                     name: a.name.clone(),
-                    sub: if a.generic.is_empty() { a.comment.clone() } else { a.generic.clone() },
+                    sub: if a.comment.is_empty() { a.generic.clone() } else { a.comment.clone() },
                     icon: a.icon.clone(),
                 });
             };
@@ -1582,7 +1582,16 @@ fn draw_keyword_results(ui: &mut Ui, st: &State, area: R, framed: bool) {
 
         let nc = if cur { t.text_hi } else { t.text };
         let sc = if cur { t.text } else { t.text_faint };
-        let text_w = (r.right() - x - 14).max(60);
+        let is_win = matches!(it.kind, Kind::Win(_));
+        let win_pw = if is_win { ui.f.width(PX, "WINDOW") + 12 } else { 0 };
+        if is_win {
+            let pr = R::new(r.right() - win_pw - 10, r.y + (r.h - 18) / 2, win_pw, 18);
+            ui.cv.rounded_fill(pr, 4, if cur { t.ember.alpha(0.22) } else { t.surface_hi });
+            ui.cv.rounded_outline(pr, 4, 1, if cur { t.ember } else { t.border });
+            ui.cv.text_center(ui.f, PX, pr, "WINDOW", if cur { t.text_hi } else { t.text });
+        }
+        let right_pad = if is_win { win_pw + 18 } else { 14 };
+        let text_w = (r.right() - x - right_pad).max(60);
         if matches!(it.kind, Kind::Yt(_)) {
             ui.cv.text_in(ui.f, PX, R::new(x, r.y + 6, text_w, 18), &it.name, nc);
             if !it.sub.is_empty() {
@@ -1598,7 +1607,7 @@ fn draw_keyword_results(ui: &mut Ui, st: &State, area: R, framed: bool) {
             ui.cv.text_in(ui.f, PX, R::new(x, r.y, nw, r.h - 2), &it.name, nc);
             if !it.sub.is_empty() {
                 let sx = x + nw + 12;
-                let sw = (r.right() - sx - 12).max(20);
+                let sw = (r.right() - sx - right_pad).max(20);
                 ui.cv.text_in(ui.f, PX, R::new(sx, r.y, sw, r.h - 2), &it.sub, sc);
             }
         }
@@ -2222,7 +2231,7 @@ impl App {
                     if a.terminal {
                         argv = in_term(argv);
                     }
-                    App::spawn(&argv);
+                    App::spawn_app(&argv, a.is_game || a.prefers_dgpu);
                 }
             }
             Kind::Clip(line) => {
@@ -2313,7 +2322,7 @@ impl App {
             if a.terminal {
                 argv = in_term(argv);
             }
-            App::spawn(&argv);
+            App::spawn_app(&argv, a.is_game || a.prefers_dgpu);
         }
         self.close_modal();
     }
@@ -3216,10 +3225,20 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
                 ui.cv.text_in(ui.f, PX, R::new(x, r.y + 24, text_w, 16), &it.sub, sc);
             }
         } else {
+            let is_win = matches!(it.kind, Kind::Win(_));
+            let win_pw = if is_win { ui.f.width(PX, "WINDOW") + 12 } else { 0 };
+            if is_win {
+                let pr = R::new(r.right() - win_pw - 10, r.y + (r.h - 18) / 2, win_pw, 18);
+                ui.cv.rounded_fill(pr, 4, if cur { t.ember.alpha(0.22) } else { t.surface_hi });
+                ui.cv.rounded_outline(pr, 4, 1, if cur { t.ember } else { t.border });
+                ui.cv.text_center(ui.f, PX, pr, "WINDOW", if cur { t.text_hi } else { t.text });
+            }
             let maxw = if l.clip {
                 list.w - (x - r.x) - 70
             } else if matches!(it.kind, Kind::Web(_)) {
                 list.w - (x - r.x) - 190
+            } else if is_win {
+                list.w - 230 - win_pw
             } else {
                 list.w - 230
             };
@@ -3232,7 +3251,8 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
             }
             if !it.sub.is_empty() {
                 let sx = x + nw + 10;
-                let sr = R::new(sx, r.y, (r.right() - sx - 16).max(20), r.h - 2);
+                let right_pad = if is_win { win_pw + 18 } else { 16 };
+                let sr = R::new(sx, r.y, (r.right() - sx - right_pad).max(20), r.h - 2);
                 let sc = if cur { t.text } else { t.text_faint };
                 if matches!(it.kind, Kind::App(_) | Kind::File(_) | Kind::Web(_)) {
                     ui.cv.text_in(ui.f, PX, sr, &it.sub, sc);
@@ -4735,18 +4755,30 @@ fn draw_cartridge_module(
     ui.cv.fill(R::new(sep_x, cr.y + 10, 1, (cr.h - 20).max(16)), t.border.alpha(0.28 + 0.25 * active_k));
 
     let tx = sep_x + 10;
-    let cat = cartridge_cat_tag(it);
-    let cat_w = ui.f.width(PX, cat);
+    let is_win = matches!(it.kind, Kind::Win(_));
+    let cat = if is_win { "WINDOW" } else { cartridge_cat_tag(it) };
+    let cat_w = ui.f.width(PX, cat) + if is_win { 12 } else { 0 };
     let cat_x = cr.right() - cat_w - 14;
     let cat_y = cr.y + 9;
     let cat_c = if active_k > 0.25 { t.ember } else { t.text_dim.fade(0.62) };
     if cat_x > tx + 40 {
-        ui.cv.text_in(ui.f, PX, R::new(cat_x, cat_y, cat_w + 2, 13), cat, cat_c);
+        if is_win {
+            let pr = R::new(cat_x, cr.y + 7, cat_w, 18);
+            ui.cv.rounded_fill(pr, 4, if active_k > 0.25 { t.ember.alpha(0.22) } else { t.surface_hi });
+            ui.cv.rounded_outline(pr, 4, 1, if active_k > 0.25 { t.ember } else { t.border });
+            ui.cv.text_center(ui.f, PX, pr, cat, if active_k > 0.25 { t.text_hi } else { t.text });
+        } else {
+            ui.cv.text_in(ui.f, PX, R::new(cat_x, cat_y, cat_w + 2, 13), cat, cat_c);
+        }
     }
 
     let raw = !matches!(it.kind, Kind::Sys(_));
     let name: &str = if raw { &it.name } else { crate::i18n::tr(&it.name) };
-    let name_max_w = ((cat_x - 6) - tx).max((cr.right() - tx - 14).max(40));
+    let name_max_w = if is_win && cat_x > tx + 40 {
+        (cat_x - 8 - tx).max(40)
+    } else {
+        ((cat_x - 6) - tx).max((cr.right() - tx - 14).max(40))
+    };
     let full_w = (cr.right() - tx - 14).max(48);
 
     let info_raw = it.sub.trim();
@@ -6100,6 +6132,13 @@ fn draw_notch_portrait_card(
         white.alpha(0.10 + 0.14 * active_k)
     };
     ui.cv.fill(R::new(main_x + 12, div_y, (main_w - 24).max(12), 1), seam_c);
+    if matches!(it.kind, Kind::Win(_)) {
+        let pw = (ui.f.width(PX, "WINDOW") + 12).min((main_w - 20).max(48));
+        let pr = R::new(main_x + main_w - pw - 10, cr.y + 10, pw, 18);
+        ui.cv.rounded_fill(pr, 4, if active_k > 0.25 { t.ember.alpha(0.22) } else { t.surface_hi });
+        ui.cv.rounded_outline(pr, 4, 1, if active_k > 0.25 { t.ember } else { t.border });
+        ui.cv.text_center(ui.f, PX, pr, "WINDOW", if active_k > 0.25 { t.text_hi } else { t.text });
+    }
 
     let raw = !matches!(it.kind, Kind::Sys(_));
     let name: &str = if raw { &it.name } else { crate::i18n::tr(&it.name) };
@@ -8841,8 +8880,9 @@ fn draw_quick_launcher(ui: &mut Ui, st: &State, w: i32, h: i32) {
         }
 
         let (cat_sub, cat_tag) = quick_item_labels(it);
-        let badge_txt = if is_cur { "RUN" } else { cat_tag };
-        let b_pad = if is_cur { 18 } else { 16 };
+        let is_win = matches!(it.kind, Kind::Win(_));
+        let badge_txt = if is_win { "WINDOW" } else if is_cur { "RUN" } else { cat_tag };
+        let b_pad = if is_cur || is_win { 18 } else { 16 };
         let bw = (ui.f.width(PX, badge_txt) + b_pad).max(46);
         let bh = 28_i32;
         let bx = bar_mid_x + bar_iw - bw - 14;

@@ -24,6 +24,8 @@ mod sleep;
 mod camera;
 mod privacy;
 mod sidebar;
+mod dns;
+mod btauto;
 mod gpuproc;
 mod catalog;
 mod bundle;

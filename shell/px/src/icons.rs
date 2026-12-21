@@ -621,6 +621,10 @@ pub struct App {
     pub mime: Vec<String>,
     /// в Exec есть %f/%F/%u/%U — принимает файлы
     pub takes_files: bool,
+    /// .desktop Categories= contains Game (case-insensitive)
+    pub is_game: bool,
+    /// .desktop PrefersNonDefaultGPU=true or X-KDE-RunOnDiscreteGpu=true
+    pub prefers_dgpu: bool,
 }
 
 fn app_dirs() -> Vec<PathBuf> {
@@ -691,6 +695,8 @@ pub fn load_apps() -> Vec<App> {
                 wm_class: m.get("StartupWMClass").cloned().unwrap_or_default(),
                 mime: m.get("MimeType").map(|v| v.split(';').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect()).unwrap_or_default(),
                 takes_files: m.get("Exec").map(|e| ["%f", "%F", "%u", "%U"].iter().any(|c| e.contains(c))).unwrap_or(false),
+                is_game: m.get("Categories").map(|v| v.split(';').any(|c| c.eq_ignore_ascii_case("Game"))).unwrap_or(false),
+                prefers_dgpu: yes("PrefersNonDefaultGPU") || yes("X-KDE-RunOnDiscreteGpu"),
             });
         }
     }

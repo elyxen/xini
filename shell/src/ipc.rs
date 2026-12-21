@@ -87,8 +87,14 @@ impl crate::app::App {
             c if c.starts_with("launcher ") => self.launcher_with(c["launcher ".len()..].trim()),
             "night" => self.night_toggle(),
             "gamemode" => self.toggle_game_mode(),
-            "intelmode" => self.set_gpu_mode(false),
-            "nvidiamode" => self.set_gpu_mode(true),
+            "bt-reconnect" => crate::btauto::reconnect_async(),
+            "dns-auto" => crate::dns::apply_async("auto"),
+            "dns-cloudflare" => crate::dns::apply_async("cloudflare"),
+            "dns-google" => crate::dns::apply_async("google"),
+            "dns-adguard" => crate::dns::apply_async("adguard"),
+            "automode" => self.set_gpu_mode("auto", true),
+            "intelmode" => self.set_gpu_mode("intel", true),
+            "nvidiamode" => self.set_gpu_mode("nvidia", true),
             "sidebar" => {
                 let out = self.focus_out();
                 self.open_popup("sidebar", &out, (0, 0));
