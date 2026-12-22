@@ -451,6 +451,17 @@ fn resolve_proc_name(proc_dir: &Path, pid: u32) -> String {
     if comm.is_empty() { format!("pid {pid}") } else { comm }
 }
 
+
+/// Idle compositor / system daemons that hold `/dev/nvidia*` for HDMI hotplug readiness
+/// without actively rendering on the dGPU. Ignoring them for background `nvidia-smi`
+/// polling lets the RTX 5050 enter D3cold (0W) automatically when HDMI is unplugged.
+fn is_idle_compositor_proc(name: &str) -> bool {
+    matches!(
+        name,
+        "niri" | "Xwayland" | "nvidia-powerd" | "systemd-logind" | "systemd"
+    )
+}
+
 fn scan_now(mut hist: ScanHistory) -> (GpuProcSnapshot, ScanHistory) {
     let now = Instant::now();
     let dt_secs = hist
@@ -631,7 +642,7 @@ fn scan_now(mut hist: ScanHistory) -> (GpuProcSnapshot, ScanHistory) {
     // NVIDIA dGPU metrics: ONLY query nvidia-smi when awake AND at least 1 process holds the dGPU!
     let mut nv_map: BTreeMap<String, GpuProcEntry> = BTreeMap::new();
     if snap.has_nvidia {
-        if !snap.nv_d3cold && !nv_pids.is_empty() {
+        if !snap.nv_d3cold && nv_pids.iter().any(|p| !is_idle_compositor_proc(&p.1)) {
             let (load, used, total, temp, per_pid) = query_nvidia_active();
             snap.nv_load_pct = load;
             snap.nv_temp_c = temp;
