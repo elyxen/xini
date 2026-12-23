@@ -244,7 +244,8 @@ impl App {
                 panel_alpha = 1.0;
                 ui.cv.opacity = 1.0;
                 ui.cv.oy = 0;
-                let (ox, snap_anim) = crate::sidebar::anim_ox(s.w, k, s.closing, moves && st.set.anim());
+                let slide_w = crate::sidebar::panel_w(s.w);
+                let (ox, snap_anim) = crate::sidebar::anim_ox(slide_w, k, s.closing, moves && st.set.anim());
                 ui.cv.ox = ox;
                 if snap_anim {
                     ui.anim = true;
@@ -467,6 +468,13 @@ impl App {
             blur = raw_blur;
             s.zones = std::mem::take(&mut ui.zones);
             s.anim = ui.anim;
+            if is_sidebar_popup {
+                s.input = if s.closing {
+                    Some(vec![])
+                } else {
+                    Some(crate::sidebar::edit_input_rects(s.w, s.h))
+                };
+            }
         }
         // тот же кадр, что уже у композитора (часы без секунд, датчики не сдвинулись): не отдавать —
         // композитору нечего пересобирать. Обои, скриншот и шторка рисуются один раз и так

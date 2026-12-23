@@ -356,7 +356,7 @@ impl App {
             }
             Act::SideDrag => {
                 if p.moved && p.button == 0x110 && self.st.set.sidebar_drag_close {
-                    let w = self.surfs.get(&sid).map(|s| s.w).unwrap_or(430);
+                    let w = self.surfs.get(&sid).map(|s| crate::sidebar::panel_w(s.w)).unwrap_or(430);
                     crate::sidebar::drag_update(dx, w);
                     self.mark(sid);
                 }
@@ -507,7 +507,7 @@ impl App {
         }
         if let Act::SideDrag = p.act {
             if p.moved && self.st.set.sidebar_drag_close {
-                let w = self.surfs.get(&p.sid).map(|s| s.w).unwrap_or(430);
+                let w = self.surfs.get(&p.sid).map(|s| crate::sidebar::panel_w(s.w)).unwrap_or(430);
                 if crate::sidebar::drag_finish(w) {
                     self.close_popup();
                 } else {
@@ -613,7 +613,9 @@ impl App {
             Some(SKind::Menu) => self.menu_key(e),
             Some(SKind::Widget(_)) => self.widget_key(e),
             Some(SKind::EditBar) => {
-                if matches!(e.keysym, Keysym::Escape | Keysym::Return) {
+                if e.keysym == Keysym::Escape && crate::widgets::edit_widgets_open() {
+                    self.set_edit_widgets_open(false);
+                } else if matches!(e.keysym, Keysym::Escape | Keysym::Return) {
                     self.set_editing(false);
                 }
             }

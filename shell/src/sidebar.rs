@@ -420,6 +420,9 @@ pub enum EditDrop {
 #[derive(Clone, Copy)]
 struct SideEditState {
     open: bool,
+    anim_from: f32,
+    anim_t0: Option<Instant>,
+    anim_cur: f32,
     dragging: bool,
     from_sidebar: bool,
     drag_id: &'static str,
@@ -439,6 +442,9 @@ impl SideEditState {
     const fn idle() -> Self {
         Self {
             open: false,
+            anim_from: 0.0,
+            anim_t0: None,
+            anim_cur: 0.0,
             dragging: false,
             from_sidebar: false,
             drag_id: "",
@@ -461,14 +467,66 @@ thread_local! {
     static SIDE_SLOTS: std::cell::RefCell<Vec<(&'static str, i32, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+pub fn panel_w(surf_w: i32) -> i32 {
+    (surf_w - (EDIT_PALETTE_W + EDIT_PALETTE_GAP)).max(200)
+}
+
 pub fn edit_mode() -> bool {
     SIDE_EDIT.with(|c| c.get().open)
+}
+
+pub fn edit_anim_k() -> f32 {
+    SIDE_EDIT.with(|c| c.get().anim_cur)
+}
+
+fn edit_anim_raw(s: SideEditState, anim_on: bool, anim_speed: f32) -> (f32, bool) {
+    let target = if s.open { 1.0 } else { 0.0 };
+    if !anim_on {
+        return (target, false);
+    }
+    match s.anim_t0 {
+        None => (target, false),
+        Some(t0) => {
+            let base_ms = if s.open { 260.0 } else { 200.0 };
+            let dur = (base_ms * anim_speed.clamp(0.4, 2.0)).clamp(100.0, 460.0);
+            let p = (t0.elapsed().as_secs_f32() * 1000.0 / dur).clamp(0.0, 1.0);
+            if p >= 1.0 {
+                (target, false)
+            } else {
+                let ease = 1.0 - (1.0 - p).powi(3);
+                (s.anim_from + (target - s.anim_from) * ease, true)
+            }
+        }
+    }
+}
+
+pub fn reset_edit_mode() {
+    SIDE_EDIT.with(|c| {
+        let mut s = c.get();
+        s.open = false;
+        s.anim_from = 0.0;
+        s.anim_t0 = None;
+        s.anim_cur = 0.0;
+        s.dragging = false;
+        s.from_sidebar = false;
+        s.drag_id = "";
+        s.over_sidebar = false;
+        s.pal_dragging = false;
+        s.gal_menu_open = false;
+        c.set(s);
+    });
 }
 
 pub fn set_edit_mode(on: bool) {
     SIDE_EDIT.with(|c| {
         let mut s = c.get();
-        s.open = on;
+        if s.open != on {
+            let (cur, _) = edit_anim_raw(s, true, 1.0);
+            s.open = on;
+            s.anim_from = cur;
+            s.anim_cur = cur;
+            s.anim_t0 = Some(Instant::now());
+        }
         s.dragging = false;
         s.from_sidebar = false;
         s.drag_id = "";
@@ -479,6 +537,31 @@ pub fn set_edit_mode(on: bool) {
         }
         c.set(s);
     });
+}
+
+pub fn edit_anim_eval(anim_on: bool, anim_speed: f32) -> (f32, bool) {
+    SIDE_EDIT.with(|c| {
+        let mut s = c.get();
+        let (k, anim) = edit_anim_raw(s, anim_on, anim_speed);
+        s.anim_cur = k;
+        if !anim && s.anim_t0.is_some() {
+            s.anim_t0 = None;
+            s.anim_from = if s.open { 1.0 } else { 0.0 };
+        }
+        c.set(s);
+        (k, anim)
+    })
+}
+
+pub fn edit_input_rects(w: i32, h: i32) -> Vec<R> {
+    let sx = EDIT_PALETTE_W + EDIT_PALETTE_GAP;
+    let sw = (w - sx).max(200);
+    let mut rects = vec![R::new(sx, 0, sw, h)];
+    if edit_mode() {
+        let (py, ph) = palette_rect_y_h(h);
+        rects.push(R::new(0, py, EDIT_PALETTE_W, ph));
+    }
+    rects
 }
 
 pub fn edit_toggle() -> bool {
@@ -838,8 +921,8 @@ pub fn draw_drag_ghost(ui: &mut Ui, _st: &State) {
 
 /// Fallback static size when output dimensions are unavailable.
 pub fn size(st: &State) -> (i32, i32) {
-    let extra = if edit_mode() { EDIT_PALETTE_W + EDIT_PALETTE_GAP } else { 0 };
-    (st.set.sidebar_width.clamp(320, 640) + extra, 900)
+    let base_w = st.set.sidebar_width.clamp(320, 640);
+    (base_w + EDIT_PALETTE_W + EDIT_PALETTE_GAP, 900)
 }
 
 /// Full-height attached right-display drawer dimensions using the user's configured width.
@@ -849,8 +932,8 @@ pub fn size_for_output(st: &State, ow: i32, oh: i32) -> (i32, i32) {
     } else {
         640
     };
-    let extra = if edit_mode() { EDIT_PALETTE_W + EDIT_PALETTE_GAP } else { 0 };
-    let w = st.set.sidebar_width.clamp(320, max_w) + extra;
+    let base_w = st.set.sidebar_width.clamp(320, max_w);
+    let w = base_w + EDIT_PALETTE_W + EDIT_PALETTE_GAP;
     let h = if oh > 0 { oh } else { 900 };
     (w, h)
 }
@@ -3421,10 +3504,15 @@ fn draw_page_body(ui: &mut Ui, st: &State, b: R, tab: u8, editing: bool, record_
                 if h_anim {
                     ui.anim = true;
                 }
-                let h_now = if editing {
-                    morphed.min(200)
+                let normal_h = ((morphed as f32) * (1.0 - ctrl_k)).round() as i32;
+                let edit_h = morphed.min(200);
+                let ek = edit_anim_k();
+                let h_now = if ek <= 0.001 {
+                    normal_h
+                } else if ek >= 0.999 {
+                    edit_h
                 } else {
-                    ((morphed as f32) * (1.0 - ctrl_k)).round() as i32
+                    (normal_h as f32 + (edit_h - normal_h) as f32 * ek).round() as i32
                 };
                 slot_allocs.push((slot, h_now));
                 total_gal_h += h_now;

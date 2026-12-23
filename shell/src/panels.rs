@@ -284,7 +284,7 @@ impl App {
                 crate::sidebar::drag_reset();
                 crate::sidebar::reset_leave();
                 crate::sidebar::reset_controls();
-                crate::sidebar::set_edit_mode(false);
+                crate::sidebar::reset_edit_mode();
                 crate::dns::refresh_async();
                 net::refresh_wifi(self.tx.clone());
                 net::refresh_bt(self.tx.clone());
@@ -312,6 +312,9 @@ impl App {
         if let Some(s) = self.surfs.get_mut(&id) {
             s.margin = (x, top);
             s.applied = s.margin;
+            if kind == "sidebar" {
+                s.input = Some(crate::sidebar::edit_input_rects(w, h));
+            }
         }
         self.sync_sidebar_edge();
     }

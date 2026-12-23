@@ -107,23 +107,40 @@ fn draw_inner(ui: &mut Ui, st: &State, kind: &'static str, w: i32, h: i32) {
     if kind == "sidebar" {
         let t = ui.t;
         let editing = crate::sidebar::edit_mode();
-        let sx = if editing {
-            crate::sidebar::EDIT_PALETTE_W + crate::sidebar::EDIT_PALETTE_GAP
-        } else {
-            0
-        };
+        let sx = crate::sidebar::EDIT_PALETTE_W + crate::sidebar::EDIT_PALETTE_GAP;
         let sw = (w - sx).max(200);
+        let anim_on = st.set.animations && !st.set.lite;
+        let (edit_k, edit_anim) = crate::sidebar::edit_anim_eval(anim_on, st.set.anim_speed);
+        if edit_anim {
+            ui.anim = true;
+        }
 
-        if editing {
+        if edit_k > 0.005 {
             let (py, ph) = crate::sidebar::palette_rect_y_h(h);
             let pr = R::new(0, py, crate::sidebar::EDIT_PALETTE_W, ph);
             let removing = crate::sidebar::edit_is_removing();
+            let slide_x = ((1.0 - edit_k) * sx as f32).round() as i32;
+            let clip_r = R::new(0, 0, sx, h);
+            let (ox0, op0) = (ui.cv.ox, ui.cv.opacity);
+            let z0 = ui.zones.len();
+            ui.cv.push_clip(clip_r);
+            ui.cv.ox = ox0 + slide_x;
+            ui.cv.opacity = op0 * (edit_k * 1.35).clamp(0.0, 1.0);
             ui.cv.rounded_fill(pr, 6, if removing { t.blood.alpha(0.32).lerp(t.glass_bg(), 0.72) } else { t.glass_bg() });
-            ui.cv.blur_rect(pr, 6);
+            let vis_w = (sx - slide_x).clamp(0, pr.w);
+            if edit_k >= 0.12 && vis_w >= 16 {
+                ui.cv.blur_rect(R::new(pr.x, pr.y, vis_w, pr.h), 6);
+            }
             ui.cv.rounded_outline(pr, 6, if removing { 2 } else { 1 }, if removing { t.ember } else { t.red.alpha(0.85) });
             ui.zone(pr, Act::Block, Cur::Default);
             let pbody = R::new(pr.x + 12, pr.y + 10, (pr.w - 24).max(120), (pr.h - 20).max(120));
             crate::sidebar::draw_palette(ui, st, pbody);
+            ui.cv.ox = ox0;
+            ui.cv.opacity = op0;
+            ui.cv.pop_clip();
+            if !editing {
+                ui.zones.truncate(z0);
+            }
         }
 
         let fr = R::new(sx, 0, sw, h);
