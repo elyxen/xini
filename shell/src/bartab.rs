@@ -210,7 +210,11 @@ fn tab_bar_look(ui: &mut Ui, st: &State, b: R) {
     let shape = if crate::bar::strip(s) {
         if crate::bar::vert(s) { "столбец во всю высоту" } else { "полоса во всю ширину" }
     } else if s.bar_float {
-        "плашка с отступом"
+        if crate::bar::vert(s) {
+            "плашка с отступом"
+        } else {
+            "floating islands · Edit Desktop"
+        }
     } else {
         "плашка у края"
     };
@@ -257,6 +261,8 @@ fn tab_bar_look(ui: &mut Ui, st: &State, b: R) {
     let (pl, pr) = if crate::bar::vert(s) { ("край сверху", "край снизу") } else { ("край слева", "край справа") };
     num_btn(ui, cell(&mut y), pl, s.num("bar_pad_l"), "bar_pad_l");
     num_btn(ui, cell(&mut y), pr, s.num("bar_pad_r"), "bar_pad_r");
+    num_btn(ui, cell(&mut y), "island pad", s.num("bar_island_pad"), "bar_island_pad");
+    num_btn(ui, cell(&mut y), "island gap", s.num("bar_island_gap"), "bar_island_gap");
     num_btn(ui, cell(&mut y), "до окон", s.num("bar_mid"), "bar_mid");
     num_btn(ui, cell(&mut y), "зазор окон", s.num("bar_task_gap"), "bar_task_gap");
     num_btn(ui, cell(&mut y), "кнопка окна", s.num("task_width"), "task_width");

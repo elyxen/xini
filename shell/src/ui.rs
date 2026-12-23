@@ -128,6 +128,7 @@ pub enum Act {
     SideVol,
     SideBright,
     SideCaffeine,
+    SideUsageReset,
     SideControlsToggle,
     SideEditToggle,
     SideEditDrag(&'static str),
@@ -252,7 +253,12 @@ pub enum Act {
     WDrag(u32),
     WMenu(u32),
     EditDone,
+    EditWidgets,
+    EditAddWidget(&'static str),
     EditSidebar,
+    BarEditMod(String),
+    BarIslandDrag(u32),
+    BarIslandMod(u32, String),
     DockItem(usize),
     DockLauncher,
     DockTrash,
@@ -273,7 +279,7 @@ pub enum Act {
 
 impl Act {
     pub fn is_drag(&self) -> bool {
-        matches!(self, Act::SSlider(..) | Act::VolSlider | Act::CtlVol | Act::CtlBright | Act::SideVol | Act::SideBright | Act::SideDrag | Act::SideEditDrag(_) | Act::SidePaletteDrag | Act::SideGalleryScroll(_) | Act::MicSlider | Act::AppVol(_) | Act::MediaSeek | Act::TDrag(_) | Act::TSize(_) | Act::MDrag | Act::WDrag(_) | Act::DispDrag(_) | Act::SModDrag(..) | Act::SModNew(_) | Act::LFloat(_) | Act::LFolderApp(_))
+        matches!(self, Act::SSlider(..) | Act::VolSlider | Act::CtlVol | Act::CtlBright | Act::SideVol | Act::SideBright | Act::SideDrag | Act::SideEditDrag(_) | Act::SidePaletteDrag | Act::SideGalleryScroll(_) | Act::MicSlider | Act::AppVol(_) | Act::MediaSeek | Act::TDrag(_) | Act::TSize(_) | Act::MDrag | Act::WDrag(_) | Act::BarIslandDrag(_) | Act::BarIslandMod(..) | Act::DispDrag(_) | Act::SModDrag(..) | Act::SModNew(_) | Act::LFloat(_) | Act::LFolderApp(_))
     }
 }
 

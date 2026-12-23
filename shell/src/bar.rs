@@ -47,6 +47,232 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
     static TASK_BAR_ANIM: std::cell::RefCell<std::collections::HashMap<String, TaskBarAnimState>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    static ISLAND_MERGE_TARGET: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static ISLAND_MERGE_MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ISLAND_WANT_W: std::cell::RefCell<std::collections::HashMap<u32, i32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static ISLAND_EMPTY: std::cell::RefCell<std::collections::HashSet<u32>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+    static MAIN_MOD_X: std::cell::RefCell<std::collections::HashMap<String, (i32, i32)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static ISLAND_ANIMS: std::cell::RefCell<std::collections::HashMap<u32, IslandAnim>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static ISLAND_WANT_POS: std::cell::RefCell<std::collections::HashMap<u32, (i32, i32)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static MAIN_BAR_PULSE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+    static MAIN_BAR_ORIGIN: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
+    static MAIN_BAR_SEGMENTS: std::cell::RefCell<Option<Vec<R>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_main_bar_origin(origin: (i32, i32)) {
+    MAIN_BAR_ORIGIN.with(|c| c.set(origin));
+}
+
+pub fn main_bar_input_rects(s: &Settings) -> Option<Vec<R>> {
+    if !islands_enabled(s) {
+        return None;
+    }
+    if !main_has_modules(s) {
+        return Some(vec![]);
+    }
+    MAIN_BAR_SEGMENTS.with(|c| c.borrow().clone())
+}
+
+fn merge_intervals(mut ivs: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
+    ivs.retain(|&(a, b)| b > a);
+    if ivs.is_empty() {
+        return ivs;
+    }
+    ivs.sort_by_key(|x| x.0);
+    let mut out = vec![ivs[0]];
+    for (a, b) in ivs.into_iter().skip(1) {
+        let last = out.last_mut().unwrap();
+        if a <= last.1 {
+            last.1 = last.1.max(b);
+        } else {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
+fn complement_intervals(total_w: i32, cutouts: &[(i32, i32)], min_w: i32) -> Vec<(i32, i32)> {
+    let mut out = Vec::new();
+    let mut cur = 0;
+    for &(a, b) in cutouts {
+        if a - cur >= min_w {
+            out.push((cur, a));
+        }
+        cur = cur.max(b);
+    }
+    if total_w - cur >= min_w {
+        out.push((cur, total_w));
+    }
+    out
+}
+
+fn skip_cutouts(x: i32, mw: i32, dir: i32, cutouts: &[(i32, i32)], pad: i32) -> (i32, bool) {
+    if cutouts.is_empty() {
+        return (x, false);
+    }
+    let mut cur = x;
+    let mut jumped = false;
+    for _ in 0..=cutouts.len() {
+        let mx = if dir > 0 { cur } else { cur - mw };
+        let mut hit = false;
+        if dir > 0 {
+            for &(c0, c1) in cutouts {
+                if mx < c1 + pad && mx + mw > c0 - pad {
+                    cur = c1 + pad;
+                    jumped = true;
+                    hit = true;
+                    break;
+                }
+            }
+        } else {
+            for &(c0, c1) in cutouts.iter().rev() {
+                if mx < c1 + pad && mx + mw > c0 - pad {
+                    cur = c0 - pad;
+                    jumped = true;
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if !hit {
+            break;
+        }
+    }
+    (cur, jumped)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IslandAnimKind {
+    Slide,
+    Split,
+    Merge,
+}
+
+#[derive(Clone)]
+struct IslandAnim {
+    from: (i32, i32),
+    to: (i32, i32),
+    started: std::time::Instant,
+    dur_ms: f32,
+    kind: IslandAnimKind,
+    /// Newly joined module IDs + inward slide direction (+1 from right, -1 from left)
+    joined_mods: Vec<String>,
+    join_dir: i32,
+}
+
+#[inline]
+fn island_ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(4)
+}
+
+pub fn take_island_pos(iid: u32) -> Option<(i32, i32)> {
+    ISLAND_WANT_POS.with(|m| m.borrow_mut().remove(&iid))
+}
+
+fn has_island_pos_anim(iid: u32) -> bool {
+    ISLAND_ANIMS.with(|m| {
+        m.borrow()
+            .get(&iid)
+            .is_some_and(|a| a.from != a.to)
+    })
+}
+
+fn island_spawn_pos(iid: u32, fallback: (i32, i32)) -> (i32, i32) {
+    ISLAND_ANIMS.with(|m| {
+        m.borrow()
+            .get(&iid)
+            .map(|a| a.from)
+            .unwrap_or(fallback)
+    })
+}
+
+fn island_current_pos(iid: u32, fallback: (i32, i32), anim_speed: f32) -> (i32, i32) {
+    ISLAND_ANIMS.with(|m| {
+        let Some(a) = m.borrow().get(&iid).cloned() else {
+            return fallback;
+        };
+        let dur = (a.dur_ms * anim_speed.clamp(0.4, 2.0)).clamp(70.0, 420.0);
+        let t = (a.started.elapsed().as_secs_f32() * 1000.0 / dur).clamp(0.0, 1.0);
+        let k = island_ease(t);
+        let cx = (a.from.0 as f32 + (a.to.0 - a.from.0) as f32 * k).round() as i32;
+        let cy = (a.from.1 as f32 + (a.to.1 - a.from.1) as f32 * k).round() as i32;
+        (cx, cy)
+    })
+}
+
+fn clear_island_anim(iid: u32) {
+    ISLAND_ANIMS.with(|m| {
+        m.borrow_mut().remove(&iid);
+    });
+    ISLAND_WANT_POS.with(|m| {
+        m.borrow_mut().remove(&iid);
+    });
+}
+
+fn set_island_anim(
+    iid: u32,
+    from: (i32, i32),
+    to: (i32, i32),
+    kind: IslandAnimKind,
+    joined_mods: Vec<String>,
+    join_dir: i32,
+) {
+    let dur_ms = match kind {
+        IslandAnimKind::Split => 210.0,
+        IslandAnimKind::Merge => 235.0,
+        IslandAnimKind::Slide => 195.0,
+    };
+    ISLAND_ANIMS.with(|m| {
+        m.borrow_mut().insert(
+            iid,
+            IslandAnim {
+                from,
+                to,
+                started: std::time::Instant::now(),
+                dur_ms,
+                kind,
+                joined_mods,
+                join_dir,
+            },
+        );
+    });
+}
+
+fn trigger_main_bar_pulse() {
+    MAIN_BAR_PULSE.with(|c| c.set(Some(std::time::Instant::now())));
+}
+
+/// Separate / groupable bar islands are active ONLY when Floating Bar (`bar_float`) is enabled on a horizontal bar.
+pub fn islands_enabled(s: &Settings) -> bool {
+    s.bar_float && !vert(s)
+}
+
+/// True if at least one non-separator module still lives on the Main Bar.
+pub fn main_has_modules(s: &Settings) -> bool {
+    [&s.bar_left, &s.bar_center, &s.bar_right]
+        .iter()
+        .flat_map(|l| l.iter())
+        .any(|m| m != "sep" && !s.module_detached(m))
+}
+
+pub fn is_island_empty(iid: u32) -> bool {
+    ISLAND_EMPTY.with(|s| s.borrow().contains(&iid))
+}
+
+pub fn take_island_resize(iid: u32) -> Option<i32> {
+    ISLAND_WANT_W.with(|m| m.borrow_mut().remove(&iid))
+}
+
+fn set_island_merge_preview(target: Option<u32>, main: bool) {
+    ISLAND_MERGE_TARGET.with(|c| c.set(target));
+    ISLAND_MERGE_MAIN.with(|c| c.set(main));
 }
 
 #[inline]
@@ -160,68 +386,197 @@ pub fn strip(s: &Settings) -> bool {
 
 pub fn draw(ui: &mut Ui, st: &State, out: &str, w: i32, h: i32) {
     if vert(&st.set) {
+        MAIN_BAR_SEGMENTS.with(|c| *c.borrow_mut() = None);
         return draw_v(ui, st, out, h);
     }
     let t = ui.t;
     let set = &st.set;
-    // пустое место бара (модули — поверх): ПКМ — панель управления
-    ui.zone(R::new(0, 0, w, H), Act::BarBg, Cur::Default);
-    let w = if strip(set) {
-        ui.cv.blur_rect(R::new(0, 0, w, H), 0);
-        ui.cv.fill(R::new(0, 0, w, H), t.glass_panel());
-        // линия — со стороны стола: снизу у верхнего бара, сверху у нижнего
-        ui.cv.fill(R::new(0, if low(set) { 0 } else { H - 1 }, w, 1), t.border);
-        w
+    MAIN_MOD_X.with(|m| m.borrow_mut().clear());
+    if islands_enabled(set) && !main_has_modules(set) {
+        MAIN_BAR_SEGMENTS.with(|c| *c.borrow_mut() = Some(vec![]));
+        return;
+    }
+
+    let merge_main = st.editing && ISLAND_MERGE_MAIN.with(|c| c.get());
+    let pulse_glow = if set.animations && !set.lite {
+        MAIN_BAR_PULSE.with(|c| {
+            if let Some(t0) = c.get() {
+                let dur = (220.0 * set.anim_speed.clamp(0.4, 2.0)).clamp(90.0, 400.0);
+                let p = (t0.elapsed().as_secs_f32() * 1000.0 / dur).clamp(0.0, 1.0);
+                if p >= 1.0 {
+                    c.set(None);
+                    0.0
+                } else {
+                    ui.anim = true;
+                    1.0 - island_ease(p)
+                }
+            } else {
+                0.0
+            }
+        })
     } else {
-        // плашка: рамка со всех сторон, фаска на углах, жёсткая тень (место под неё — справа и снизу)
-        let pw = w - SHADE;
-        ui.cv.pxbox(R::new(0, 0, pw, H), &BoxStyle::new(t.glass_panel(), t.border).shadow(SHADE));
-        pw
+        MAIN_BAR_PULSE.with(|c| c.set(None));
+        0.0
     };
+    let bar_border = if merge_main {
+        t.ember
+    } else if pulse_glow > 0.01 {
+        t.border.lerp(t.ember, pulse_glow * 0.85)
+    } else {
+        t.border
+    };
+
+    let pw = if strip(set) { w } else { (w - SHADE).max(1) };
+
+    // Collect top-row floating island cutouts in bar-local X coordinates so the Main Bar parts cleanly around them.
+    let cutouts: Vec<(i32, i32)> = if islands_enabled(set) && !set.bar_islands.is_empty() {
+        let (bx0, by0) = MAIN_BAR_ORIGIN.with(|c| c.get());
+        let cut_gap = set.num("bar_island_gap");
+        let mut raw: Vec<(i32, i32)> = Vec::new();
+        for b in &set.bar_islands {
+            if b.modules.is_empty() {
+                continue;
+            }
+            let (ix, iy) = if set.animations && !set.lite {
+                island_current_pos(b.id, (b.x, b.y), set.anim_speed)
+            } else {
+                (b.x, b.y)
+            };
+            if (iy - by0).abs() > H - 4 {
+                continue;
+            }
+            let (_, iw_surf) = island_layout(ui, st, out, &b.modules, b.pad);
+            if iw_surf <= 0 {
+                continue;
+            }
+            let iw = (iw_surf - SHADE).max(20);
+            let lx = ix - bx0;
+            let c0 = (lx - cut_gap).clamp(0, pw);
+            let c1 = (lx + iw + cut_gap).clamp(0, pw);
+            if c1 > c0 {
+                raw.push((c0, c1));
+            }
+        }
+        merge_intervals(raw)
+    } else {
+        vec![]
+    };
+
+    let segs = if cutouts.is_empty() {
+        vec![(0, pw)]
+    } else {
+        complement_intervals(pw, &cutouts, 22)
+    };
+    let seg_l = segs.first().map(|s| s.0).unwrap_or(0);
+    let seg_r = segs.last().map(|s| s.1).unwrap_or(pw);
+    let cut_total: i32 = cutouts.iter().map(|&(a, b)| b - a).sum();
 
     let mid = set.num("bar_mid");
     let (pad_l, pad_r) = (set.num("bar_pad_l"), set.num("bar_pad_r"));
-    // окна стола (#28) — модуль как все, в любой группе: своя ширина по числу окон, а когда места
-    // не хватает, сжимается он один (кнопки уже, заголовки короче). Достаётся первой группе с ним
-    let has = |l: &[String]| l.iter().any(|m| m == "tasks");
+    let start_l = seg_l + pad_l;
+    let start_r = (seg_r - pad_r).max(start_l);
+
+    let has = |l: &[String]| l.iter().any(|m| m == "tasks" && !set.module_detached(m));
     let at = if has(&set.bar_left) { 0 } else if has(&set.bar_center) { 1 } else if has(&set.bar_right) { 2 } else { 3 };
     let nat = tasks_width(st, out, i32::MAX);
     let tw = |g: usize, full: i32| if g == at { full } else { 0 };
     let mut grow = |full: i32| {
-        let lw = row(ui, st, out, &mut set.bar_left.iter(), 0, 1, false, tw(0, full));
-        let cw = row(ui, st, out, &mut set.bar_center.iter(), 0, 1, false, tw(1, full));
-        let rw = row(ui, st, out, &mut set.bar_right.iter(), 0, 1, false, tw(2, full));
+        let lw = row(ui, st, out, &mut set.bar_left.iter(), 0, 1, false, tw(0, full), &[], None);
+        let cw = row(ui, st, out, &mut set.bar_center.iter(), 0, 1, false, tw(1, full), &[], None);
+        let rw = row(ui, st, out, &mut set.bar_right.iter(), 0, 1, false, tw(2, full), &[], None);
         let mids = mid * ((lw > 0 && (cw > 0 || rw > 0)) as i32 + (cw > 0 && rw > 0) as i32);
         lw + cw + rw + mids
     };
-    let over = if at < 3 && nat > 0 { grow(nat) - (w - pad_l - pad_r) } else { 0 };
-    let tw_now = if over > 0 { tasks_width(st, out, nat - over) } else { nat };
-    let left_end = row(ui, st, out, &mut set.bar_left.iter(), pad_l, 1, true, tw(0, tw_now));
-    let right_start = row(ui, st, out, &mut set.bar_right.iter().rev(), w - pad_r, -1, true, tw(2, tw_now));
+    let avail_w = (pw - pad_l - pad_r - cut_total).max(60);
+    let over = if at < 3 && nat > 0 { grow(nat) - avail_w } else { 0 };
+    let tw_now = if over > 0 { tasks_width(st, out, (nat - over).max(0)) } else { nat };
 
-    // середина: между левыми и правыми модулями
-    let x0 = if left_end > pad_l { left_end + mid } else { left_end };
-    let x1 = if right_start < w - pad_r { right_start - mid } else { right_start };
+    // Dry-run layout to find exact module X spans so we only draw background pills for segments that have modules.
+    let mut mod_spans: Vec<(i32, i32)> = Vec::new();
+    let left_end_m = row(ui, st, out, &mut set.bar_left.iter(), start_l, 1, false, tw(0, tw_now), &cutouts, Some(&mut mod_spans));
+    let right_start_m = row(ui, st, out, &mut set.bar_right.iter().rev(), start_r, -1, false, tw(2, tw_now), &cutouts, Some(&mut mod_spans));
+    let x0 = if left_end_m > start_l { left_end_m + mid } else { left_end_m };
+    let x1 = if right_start_m < start_r { right_start_m - mid } else { right_start_m };
     let ctw = tw(1, tw_now);
-    let gw = row(ui, st, out, &mut set.bar_center.iter(), 0, 1, false, ctw);
-    // по центру бара, как часы в большинстве шеллов; длинная левая группа (трек в «музыке»)
-    // сдвигает середину ровно настолько, чтобы не наехать; after-left — сразу за левыми
-    let cx = if set.bar_center_align == "after-left" { x0 } else { (w / 2 - gw / 2).clamp(x0, (x1 - gw).max(x0)) };
+    let gw = row(ui, st, out, &mut set.bar_center.iter(), 0, 1, false, ctw, &[], None);
+    let mut cx = if set.bar_center_align == "after-left" {
+        x0
+    } else {
+        (pw / 2 - gw / 2).clamp(x0, (x1 - gw).max(x0))
+    };
+    if gw > 0 && !cutouts.is_empty() {
+        let (nx, _) = skip_cutouts(cx, gw, 1, &cutouts, 6);
+        if nx + gw <= x1 {
+            cx = nx;
+        }
+    }
+    let _ = row(ui, st, out, &mut set.bar_center.iter(), cx, 1, false, ctw, &cutouts, Some(&mut mod_spans));
+
+    if cutouts.is_empty() {
+        MAIN_BAR_SEGMENTS.with(|c| *c.borrow_mut() = None);
+        ui.zone(R::new(0, 0, w, H), Act::BarBg, Cur::Default);
+        if strip(set) {
+            ui.cv.blur_rect(R::new(0, 0, w, H), 0);
+            ui.cv.fill(R::new(0, 0, w, H), t.glass_panel());
+            ui.cv.fill(R::new(0, if low(set) { 0 } else { H - 1 }, w, if merge_main { 2 } else { 1 }), bar_border);
+        } else {
+            ui.cv.pxbox(R::new(0, 0, pw, H), &BoxStyle::new(t.glass_panel(), bar_border).shadow(SHADE));
+            if pulse_glow > 0.02 {
+                ui.cv.fill(R::new(1, 1, (pw - 2).max(0), (H - 2).max(0)), t.ember.alpha(0.09 * pulse_glow));
+            }
+        }
+    } else {
+        let mut active_rects: Vec<R> = Vec::new();
+        for &(s0, s1) in &segs {
+            let has_mod = mod_spans.iter().any(|&(a, b)| b > s0 && a < s1);
+            if !has_mod {
+                continue;
+            }
+            let sw = (s1 - s0).max(16);
+            let sr = R::new(s0, 0, sw, H);
+            ui.zone(sr, Act::BarBg, Cur::Default);
+            ui.cv.pxbox(sr, &BoxStyle::new(t.glass_panel(), bar_border).shadow(SHADE));
+            if pulse_glow > 0.02 {
+                ui.cv.fill(R::new(sr.x + 1, 1, (sr.w - 2).max(0), (H - 2).max(0)), t.ember.alpha(0.09 * pulse_glow));
+            }
+            active_rects.push(R::new(s0, 0, sw + SHADE, H + SHADE));
+        }
+        MAIN_BAR_SEGMENTS.with(|c| *c.borrow_mut() = Some(active_rects));
+    }
+
+    let _ = row(ui, st, out, &mut set.bar_left.iter(), start_l, 1, true, tw(0, tw_now), &cutouts, None);
+    let _ = row(ui, st, out, &mut set.bar_right.iter().rev(), start_r, -1, true, tw(2, tw_now), &cutouts, None);
+
     ui.cv.push_clip(R::new(x0, 0, (x1 - x0).max(0), H));
-    row(ui, st, out, &mut set.bar_center.iter(), cx, 1, true, ctw);
+    row(ui, st, out, &mut set.bar_center.iter(), cx, 1, true, ctw, &cutouts, None);
     ui.cv.pop_clip();
 }
 
 /// ряд модулей от x0 в сторону dir (1 — вправо, -1 — влево). Разделитель — только между двумя
 /// видимыми модулями: без пар и висячих по краям. Возвращает внешний край последнего модуля (x0,
 /// если модулей нет); draw = false — только меряет; tw — ширина окон стола в этом ряду (0 — их нет)
-fn row(ui: &mut Ui, st: &State, out: &str, list: &mut dyn Iterator<Item = &String>, x0: i32, dir: i32, draw: bool, tw: i32) -> i32 {
+#[allow(clippy::too_many_arguments)]
+fn row(
+    ui: &mut Ui,
+    st: &State,
+    out: &str,
+    list: &mut dyn Iterator<Item = &String>,
+    x0: i32,
+    dir: i32,
+    draw: bool,
+    tw: i32,
+    cutouts: &[(i32, i32)],
+    mut spans: Option<&mut Vec<(i32, i32)>>,
+) -> i32 {
     let (gap, sw) = (st.set.num("bar_gap"), st.set.num("bar_sep_w"));
     let mut x = x0;
     let (mut pending, mut any) = (false, false);
     for m in list {
         if m == "sep" {
             pending = any;
+            continue;
+        }
+        if st.set.module_detached(m) {
             continue;
         }
         let mw = if m == "tasks" { tw } else { module(ui, st, out, m, 0, true) };
@@ -231,19 +586,40 @@ fn row(ui: &mut Ui, st: &State, out: &str, list: &mut dyn Iterator<Item = &Strin
         if any {
             x += dir * gap;
         }
+        let mut draw_sep_at: Option<i32> = None;
         if pending {
-            if draw {
-                sep(ui, st, if dir > 0 { x } else { x - sw }, sw);
-            }
+            draw_sep_at = Some(if dir > 0 { x } else { x - sw });
             x += dir * (sw + gap);
             pending = false;
         }
+        let (nx, jumped) = skip_cutouts(x, mw, dir, cutouts, 6);
+        if jumped {
+            x = nx;
+            draw_sep_at = None;
+        }
         if draw {
-            let mx = if dir > 0 { x } else { x - mw };
+            if let Some(sx) = draw_sep_at {
+                sep(ui, st, sx, sw);
+            }
+        }
+        let mx = if dir > 0 { x } else { x - mw };
+        if let Some(ref mut sp) = spans {
+            sp.push((mx, mx + mw));
+        }
+        if draw {
             if m == "tasks" {
                 tasks(ui, st, out, R::new(mx, 0, mw, H - 1));
             } else {
                 module(ui, st, out, m, mx, false);
+            }
+            MAIN_MOD_X.with(|map| {
+                map.borrow_mut().insert(m.clone(), (mx, mw));
+            });
+            if st.editing && islands_enabled(&st.set) {
+                let mr = R::new(mx, 1, mw, (H - 3).max(8));
+                let hov = ui.hover(mr);
+                ui.cv.rounded_outline(mr, 3, 1, if hov { ui.t.ember } else { ui.t.red.alpha(0.55) });
+                ui.zone(mr, Act::BarEditMod(m.clone()), Cur::Pointer);
             }
         }
         x += dir * mw;
@@ -251,7 +627,6 @@ fn row(ui: &mut Ui, st: &State, out: &str, list: &mut dyn Iterator<Item = &Strin
     }
     x
 }
-
 /// разделитель шириной w от x: точки, черта, клетки или просто место
 fn sep(ui: &mut Ui, st: &State, x: i32, w: i32) {
     let t = ui.t;
@@ -847,6 +1222,9 @@ fn col(ui: &mut Ui, st: &State, out: &str, list: &mut dyn Iterator<Item = &Strin
     for m in list {
         if m == "sep" {
             pending = any;
+            continue;
+        }
+        if st.set.module_detached(m) {
             continue;
         }
         let mh = if m == "tasks" { th } else { vmodule(ui, st, out, m, 0, true) };
@@ -1940,4 +2318,763 @@ struct BarPlace {
 /// экрана из списка нет (ноутбук без своего монитора) — тоже везде, иначе бара не осталось бы нигде
 pub fn shown_on(list: &[String], present: &[String], out: &str) -> bool {
     list.is_empty() || list.iter().any(|o| o == out) || !present.iter().any(|n| list.contains(n))
+}
+
+/// Effective horizontal content padding for a floating island.
+/// Single icon-button modules (`launcher`, `settings`, `power`, `sidebar`) already include 3px
+/// internal margin around their icon, so their default outer pad is trimmed by 3px to form a
+/// crisp 32x32 square pill at default settings. Users can override any island's pad live via scroll.
+fn island_pad_for(s: &Settings, modules: &[String], custom_pad: Option<i32>) -> i32 {
+    if let Some(p) = custom_pad {
+        return p.clamp(0, 24);
+    }
+    let base = s.num("bar_island_pad");
+    if modules.len() == 1 && matches!(modules[0].as_str(), "launcher" | "settings" | "power" | "sidebar") {
+        (base - 3).max(0)
+    } else {
+        base
+    }
+}
+
+/// Compute exact pixel width and per-module widths for a floating bar island.
+fn island_layout<'a>(
+    ui: &mut Ui,
+    st: &State,
+    out: &str,
+    modules: &'a [String],
+    custom_pad: Option<i32>,
+) -> (Vec<(&'a String, i32)>, i32) {
+    let gap = st.set.num("bar_gap").max(6);
+    let pad = island_pad_for(&st.set, modules, custom_pad);
+    let mut widths: Vec<(&'a String, i32)> = Vec::with_capacity(modules.len());
+    let mut content_w = 0;
+    for m in modules {
+        let mw = if m == "tasks" {
+            let tw = tasks_width(st, out, 220);
+            if tw > 0 { tw } else if st.editing { 48 } else { 0 }
+        } else {
+            let w0 = module(ui, st, out, m, 0, true);
+            if w0 > 0 { w0 } else if st.editing { 34 } else { 0 }
+        };
+        if mw > 0 {
+            if !widths.is_empty() {
+                content_w += gap;
+            }
+            content_w += mw;
+            widths.push((m, mw));
+        }
+    }
+    let min_box = if custom_pad.is_some() { 26 } else { H };
+    let total_w = if widths.is_empty() {
+        0
+    } else {
+        (content_w + pad * 2).max(min_box) + SHADE
+    };
+    (widths, total_w)
+}
+
+/// Measure exact island pixel width before creating or positioning surfaces.
+pub fn measure_island_w(
+    st: &State,
+    fonts: &mut crate::font::Fonts,
+    icons: &mut crate::icons::Icons,
+    out: &str,
+    modules: &[String],
+    custom_pad: Option<i32>,
+) -> i32 {
+    let mut dummy = [0u32; 1];
+    let mut ui = Ui {
+        cv: crate::gfx::Canvas::new(&mut dummy, 1, 1),
+        f: fonts,
+        ic: icons,
+        t: st.t,
+        zones: vec![],
+        ptr: None,
+        down: false,
+        anim: false,
+        blink: st.blink,
+        tr: crate::i18n::tr,
+    };
+    let (_, w) = island_layout(&mut ui, st, out, modules, custom_pad);
+    if w > 0 { w } else { H + SHADE }
+}
+
+/// 1D horizontal non-overlap solver: keeps every island on the EXACT same row (`y`),
+/// close to its original X, with crisp spacing and zero vertical drop to a lower row.
+fn resolve_row_overlaps(items: &mut [(u32, i32, i32)], min_x: i32, max_x: i32, gap: i32) {
+    if items.is_empty() {
+        return;
+    }
+    items.sort_by_key(|a| a.1);
+    for it in items.iter_mut() {
+        it.1 = it.1.clamp(min_x, (max_x - it.2).max(min_x));
+    }
+    for i in 1..items.len() {
+        let min_next = items[i - 1].1 + items[i - 1].2 + gap;
+        if items[i].1 < min_next {
+            items[i].1 = min_next;
+        }
+    }
+    if let Some(last) = items.last_mut() {
+        if last.1 + last.2 > max_x {
+            last.1 = (max_x - last.2).max(min_x);
+        }
+    }
+    for i in (0..items.len().saturating_sub(1)).rev() {
+        let max_prev = items[i + 1].1 - gap - items[i].2;
+        if items[i].1 > max_prev {
+            items[i].1 = max_prev;
+        }
+    }
+    if let Some(first) = items.first_mut() {
+        if first.1 < min_x {
+            first.1 = min_x;
+        }
+    }
+    for i in 1..items.len() {
+        let min_next = items[i - 1].1 + items[i - 1].2 + gap;
+        if items[i].1 < min_next {
+            items[i].1 = min_next.min((max_x - items[i].2).max(min_x));
+        }
+    }
+}
+
+/// Render a floating/grouped bar island with full bar module interactivity.
+pub fn draw_island(ui: &mut Ui, st: &State, out: &str, iid: u32, w: i32, _h: i32) {
+    if !islands_enabled(&st.set) {
+        return;
+    }
+    let Some(island) = st.set.bar_islands.iter().find(|b| b.id == iid) else {
+        return;
+    };
+    let t = ui.t;
+    let gap = st.set.num("bar_gap").max(6);
+    let pad = island_pad_for(&st.set, &island.modules, island.pad);
+
+    let (widths, want_w) = island_layout(ui, st, out, &island.modules, island.pad);
+    if widths.is_empty() {
+        ISLAND_EMPTY.with(|s| {
+            s.borrow_mut().insert(iid);
+        });
+        return;
+    }
+    ISLAND_EMPTY.with(|s| {
+        s.borrow_mut().remove(&iid);
+    });
+
+    if (want_w - w).abs() > 1 {
+        ISLAND_WANT_W.with(|map| {
+            map.borrow_mut().insert(iid, want_w);
+        });
+    }
+
+    // Evaluate active split / merge / glide animation for this island
+    let anim_on = st.set.animations && !st.set.lite;
+    let mut split_alpha = 1.0_f32;
+    let mut glow_k = 0.0_f32;
+    let mut merge_wash = 0.0_f32;
+    let mut join_slide_px = 0_i32;
+    let mut join_alpha = 1.0_f32;
+    let mut joined_mods: Vec<String> = Vec::new();
+
+    if anim_on {
+        let step = ISLAND_ANIMS.with(|m| {
+            let mut map = m.borrow_mut();
+            let Some(a) = map.get(&iid).cloned() else {
+                return None;
+            };
+            let dur = (a.dur_ms * st.set.anim_speed.clamp(0.4, 2.0)).clamp(70.0, 420.0);
+            let p = (a.started.elapsed().as_secs_f32() * 1000.0 / dur).clamp(0.0, 1.0);
+            let k = island_ease(p);
+            let cx = (a.from.0 as f32 + (a.to.0 - a.from.0) as f32 * k).round() as i32;
+            let cy = (a.from.1 as f32 + (a.to.1 - a.from.1) as f32 * k).round() as i32;
+            let done = p >= 1.0;
+            if done {
+                map.remove(&iid);
+            }
+            let pos = if done { a.to } else { (cx, cy) };
+            Some((a, k, pos, done))
+        });
+        if let Some((a, k, pos, done)) = step {
+            if a.from != a.to {
+                ISLAND_WANT_POS.with(|m| {
+                    m.borrow_mut().insert(iid, pos);
+                });
+            }
+            if !done {
+                ui.anim = true;
+            }
+            let rem = (1.0 - k).clamp(0.0, 1.0);
+            match a.kind {
+                IslandAnimKind::Split => {
+                    split_alpha = (0.52 + 0.48 * k).clamp(0.0, 1.0);
+                    glow_k = rem * 0.85;
+                }
+                IslandAnimKind::Merge => {
+                    glow_k = rem;
+                    merge_wash = rem * 0.14;
+                    if !a.joined_mods.is_empty() {
+                        join_slide_px = (rem * 14.0).round() as i32 * a.join_dir;
+                        join_alpha = (0.35 + 0.65 * k).clamp(0.0, 1.0);
+                        joined_mods = a.joined_mods;
+                    }
+                }
+                IslandAnimKind::Slide => {}
+            }
+        }
+    } else {
+        clear_island_anim(iid);
+    }
+
+    let pw = (w - SHADE).max(20);
+    let box_r = R::new(0, 0, pw, H);
+    let merge_lit = st.editing && ISLAND_MERGE_TARGET.with(|c| c.get()) == Some(iid);
+    let base_border = if st.editing { t.red } else { t.border };
+    let border = if merge_lit {
+        t.ember
+    } else if glow_k > 0.01 {
+        base_border.lerp(t.ember, glow_k)
+    } else {
+        base_border
+    };
+    let prev_op = ui.cv.opacity;
+    ui.cv.opacity = prev_op * split_alpha;
+    ui.cv.pxbox(box_r, &BoxStyle::new(t.glass_panel(), border).shadow(SHADE));
+    if merge_wash > 0.005 {
+        ui.cv.fill(R::new(1, 1, (pw - 2).max(0), (H - 2).max(0)), t.ember.alpha(merge_wash));
+    }
+    if merge_lit {
+        ui.cv.outline(box_r, t.ember, 2);
+    }
+    if st.editing {
+        ui.zone(box_r, Act::BarIslandDrag(iid), Cur::Grab);
+    } else {
+        ui.zone(box_r, Act::BarBg, Cur::Default);
+    }
+
+    ui.cv.push_clip(R::new(1, 0, (pw - 2).max(0), H));
+    let content_w: i32 = widths.iter().map(|(_, mw)| *mw).sum::<i32>()
+        + gap * (widths.len().saturating_sub(1) as i32);
+    let mut x = ((pw - content_w) / 2).max(pad);
+    let grouped = widths.len() > 1;
+    let mod_base_op = ui.cv.opacity;
+    for (idx, (m, mw)) in widths.into_iter().enumerate() {
+        if idx > 0 {
+            x += gap;
+        }
+        let is_joined = !joined_mods.is_empty() && joined_mods.iter().any(|jm| jm == m);
+        let dx = if is_joined { join_slide_px } else { 0 };
+        if is_joined {
+            ui.cv.opacity = mod_base_op * join_alpha;
+        }
+        if m == "tasks" {
+            let tw = tasks_width(st, out, mw);
+            if tw > 0 {
+                tasks(ui, st, out, R::new(x + dx, 0, mw, H - 1));
+            } else if st.editing {
+                ui.cv.text_center(ui.f, PX, R::new(x + dx, 0, mw, H), "tasks", t.text_dim);
+            }
+        } else {
+            let drawn_w = module(ui, st, out, m, x + dx, false);
+            if drawn_w == 0 && st.editing {
+                ui.cv.text_center(ui.f, PX, R::new(x + dx, 0, mw, H), m, t.text_dim);
+            }
+        }
+        if is_joined {
+            ui.cv.opacity = mod_base_op;
+        }
+        if st.editing {
+            let mr = R::new(x, 1, mw, (H - 3).max(8));
+            if grouped && ui.hover(mr) {
+                ui.cv.rounded_outline(mr, 3, 1, t.ember);
+            }
+            ui.zone(mr, Act::BarIslandMod(iid, m.clone()), Cur::Grab);
+        }
+        x += mw;
+    }
+    ui.cv.pop_clip();
+    ui.cv.opacity = prev_op;
+}
+
+impl App {
+    fn bar_island_row_y(&self, out: &str) -> i32 {
+        let (_, oh) = self.output_size(out);
+        let m = self.st.set.num("bar_margin").max(4);
+        if low(&self.st.set) {
+            (oh - m - H - SHADE).max(0)
+        } else {
+            m
+        }
+    }
+
+    fn resolve_islands_on_row(&mut self, out: &str, row_y: i32) {
+        let (ow, _) = self.output_size(out);
+        let (_, side, _) = geo(&self.st.set, ow);
+        let edge_pad = side.max(4);
+        let max_x = (ow - edge_pad).max(120);
+        let mut row_items: Vec<(u32, i32, i32)> = Vec::new();
+        let snap_list: Vec<(u32, i32, Vec<String>, Option<i32>)> = self
+            .st
+            .set
+            .bar_islands
+            .iter()
+            .filter(|b| (b.y - row_y).abs() <= H / 2)
+            .map(|b| (b.id, b.x, b.modules.clone(), b.pad))
+            .collect();
+        for (id, x, mods, pad) in snap_list {
+            let w = measure_island_w(&self.st, &mut self.res.fonts, &mut self.res.icons, out, &mods, pad);
+            row_items.push((id, x, w));
+        }
+        let before_pos: std::collections::HashMap<u32, (i32, i32)> = self
+            .st
+            .set
+            .bar_islands
+            .iter()
+            .filter(|b| (b.y - row_y).abs() <= H / 2)
+            .map(|b| (b.id, island_current_pos(b.id, (b.x, b.y), self.st.set.anim_speed)))
+            .collect();
+        resolve_row_overlaps(&mut row_items, edge_pad, max_x, self.st.set.num("bar_island_gap"));
+        let anim_on = self.st.set.animations && !self.st.set.lite;
+        for (id, nx, _) in row_items {
+            if let Some(b) = self.st.set.bar_island_mut(id) {
+                let by = b.y;
+                b.x = nx;
+                if anim_on {
+                    let from = before_pos.get(&id).copied().unwrap_or((nx, by));
+                    ISLAND_ANIMS.with(|m| {
+                        let mut map = m.borrow_mut();
+                        if let Some(existing) = map.get_mut(&id) {
+                            existing.to = (nx, by);
+                        } else if (from.0 - nx).abs() >= 2 {
+                            map.insert(
+                                id,
+                                IslandAnim {
+                                    from,
+                                    to: (nx, by),
+                                    started: std::time::Instant::now(),
+                                    dur_ms: 195.0,
+                                    kind: IslandAnimKind::Slide,
+                                    joined_mods: vec![],
+                                    join_dir: 0,
+                                },
+                            );
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn sync_bar_islands(&mut self) {
+        use smithay_client_toolkit::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer};
+        use smithay_client_toolkit::shell::WaylandSurface;
+        let out = self.focus_out();
+        if out.is_empty() {
+            return;
+        }
+        let want: Vec<crate::config::BarIsland> =
+            if !islands_enabled(&self.st.set) || self.st.bar_hidden || self.st.locked {
+                vec![]
+            } else {
+                self.st
+                    .set
+                    .bar_islands
+                    .iter()
+                    .filter(|b| !b.modules.is_empty())
+                    .cloned()
+                    .collect()
+            };
+        let have: Vec<(u32, u32)> = self
+            .surfs
+            .iter()
+            .filter_map(|(sid, s)| {
+                if let SKind::BarIsland(id) = s.kind {
+                    if !s.closing { Some((*sid, id)) } else { None }
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (sid, id) in &have {
+            if !want.iter().any(|b| b.id == *id) {
+                self.destroy(*sid);
+            }
+        }
+        let (ow, oh) = self.output_size(&out);
+        let ih = H + SHADE;
+        for b in want {
+            let ww = measure_island_w(&self.st, &mut self.res.fonts, &mut self.res.icons, &out, &b.modules, b.pad)
+                .clamp(28, (ow - 8).max(28));
+            let x = b.x.clamp(0, (ow - ww).max(0));
+            let y = b.y.clamp(0, (oh - ih).max(0));
+            let sid = have.iter().find(|(_, id)| *id == b.id).map(|(s, _)| *s);
+            match sid {
+                None => {
+                    let (sx, sy) = if self.st.set.animations && !self.st.set.lite {
+                        let p = island_spawn_pos(b.id, (x, y));
+                        (p.0.clamp(0, (ow - ww).max(0)), p.1.clamp(0, (oh - ih).max(0)))
+                    } else {
+                        (x, y)
+                    };
+                    let s = self.mk(
+                        SKind::BarIsland(b.id),
+                        &out,
+                        Layer::Top,
+                        "yami-bar-island",
+                        Anchor::TOP | Anchor::LEFT,
+                        (ww, ih),
+                        (sy, 0, 0, sx),
+                        -1,
+                        KeyboardInteractivity::None,
+                    );
+                    if let Some(sf) = self.surfs.get_mut(&s) {
+                        sf.margin = (sx, sy);
+                        sf.applied = (sx, sy);
+                    }
+                }
+                Some(sid) => {
+                    let dragged = self.press.as_ref().map(|p| p.sid == sid && p.moved).unwrap_or(false);
+                    let animating = self.st.set.animations && !self.st.set.lite && has_island_pos_anim(b.id);
+                    if !dragged && !animating {
+                        self.move_surface(sid, x, y);
+                    }
+                    if let Some(sf) = self.surfs.get_mut(&sid) {
+                        if (sf.w - ww).abs() > 1 {
+                            sf.layer.set_size(ww as u32, ih as u32);
+                        }
+                        sf.dirty = true;
+                        sf.layer.commit();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Double-click ONE module on the Main Bar: detaches ONLY that single module into its own
+    /// floating island, leaving every other module intact inside the Main Bar.
+    pub fn bar_detach_module(&mut self, mod_name: &str, at_x: i32) {
+        if !islands_enabled(&self.st.set) || mod_name == "sep" || self.st.set.module_detached(mod_name) {
+            return;
+        }
+        let out = self.focus_out();
+        let (ow, _) = self.output_size(&out);
+        let (_, side, _) = geo(&self.st.set, ow);
+        let row_y = self.bar_island_row_y(&out);
+        let mods = vec![mod_name.to_string()];
+        let pad_px = island_pad_for(&self.st.set, &mods, None);
+        let ww = measure_island_w(&self.st, &mut self.res.fonts, &mut self.res.icons, &out, &mods, None);
+
+        let min_x = side.max(4);
+        let max_x = (ow - side.max(4) - ww).max(min_x);
+        let from_x = MAIN_MOD_X
+            .with(|m| m.borrow().get(mod_name).copied())
+            .map(|(mx, _)| side + mx - pad_px)
+            .unwrap_or(at_x - pad_px)
+            .clamp(min_x, max_x);
+
+        let id = self.st.set.next_bar_island_id();
+        self.st.set.bar_islands.push(crate::config::BarIsland {
+            id,
+            modules: mods,
+            x: from_x,
+            y: row_y,
+            pad: None,
+        });
+
+        // Stay RIGHT ON the exact bar row (`row_y`) — Main Bar dynamically parts around this island!
+        if self.st.set.animations && !self.st.set.lite {
+            set_island_anim(id, (from_x, row_y), (from_x, row_y), IslandAnimKind::Split, vec![], 0);
+        }
+
+        self.resolve_islands_on_row(&out, row_y);
+        self.settings_changed();
+        self.sync_bar_islands();
+        self.dirty(&SKind::Bar);
+    }
+
+
+    /// Adjust a single floating island's horizontal content padding live (via mouse wheel in Edit Desktop).
+    pub fn bar_island_step_pad(&mut self, iid: u32, delta: i32) {
+        if !islands_enabled(&self.st.set) {
+            return;
+        }
+        let out = self.focus_out();
+        let (ow, _) = self.output_size(&out);
+        let Some(pos) = self.st.set.bar_islands.iter().position(|b| b.id == iid) else {
+            return;
+        };
+        let mods = self.st.set.bar_islands[pos].modules.clone();
+        let cur = island_pad_for(&self.st.set, &mods, self.st.set.bar_islands[pos].pad);
+        let next = (cur + delta).clamp(0, 24);
+        if next == cur && self.st.set.bar_islands[pos].pad.is_some() {
+            return;
+        }
+        let py = self.st.set.bar_islands[pos].y;
+        self.st.set.bar_islands[pos].pad = Some(next);
+        let new_w = measure_island_w(&self.st, &mut self.res.fonts, &mut self.res.icons, &out, &mods, Some(next));
+        if let Some(b) = self.st.set.bar_island_mut(iid) {
+            b.x = b.x.clamp(0, (ow - new_w).max(0));
+        }
+        self.resolve_islands_on_row(&out, py);
+        self.settings_changed();
+        self.sync_bar_islands();
+        self.dirty(&SKind::Bar);
+    }
+
+    /// Reset a floating island's custom padding back to the default (right-click in Edit Desktop).
+    pub fn bar_island_reset_pad(&mut self, iid: u32) {
+        if !islands_enabled(&self.st.set) {
+            return;
+        }
+        let Some(pos) = self.st.set.bar_islands.iter().position(|b| b.id == iid) else {
+            return;
+        };
+        if self.st.set.bar_islands[pos].pad.is_none() {
+            return;
+        }
+        let py = self.st.set.bar_islands[pos].y;
+        self.st.set.bar_islands[pos].pad = None;
+        let out = self.focus_out();
+        self.resolve_islands_on_row(&out, py);
+        self.settings_changed();
+        self.sync_bar_islands();
+        self.dirty(&SKind::Bar);
+    }
+
+    pub fn bar_island_join_to_main(&mut self, iid: u32) {
+        let before = self.st.set.bar_islands.len();
+        self.st.set.bar_islands.retain(|b| b.id != iid);
+        if self.st.set.bar_islands.len() != before {
+            clear_island_anim(iid);
+            trigger_main_bar_pulse();
+            self.settings_changed();
+            self.sync_bar_islands();
+            self.dirty(&SKind::Bar);
+        }
+    }
+
+    /// Double-click a module inside an island:
+    /// - Single-module island -> smoothly rejoins it back into the Main Bar.
+    /// - Multi-module grouped island -> pops ONLY that ONE clicked module out beside the group on the
+    ///   same row, keeping all other modules in the group intact together.
+    pub fn bar_island_double_click(&mut self, iid: u32, mod_name: &str) {
+        if !islands_enabled(&self.st.set) {
+            return;
+        }
+        let Some(pos) = self.st.set.bar_islands.iter().position(|b| b.id == iid) else {
+            return;
+        };
+        if self.st.set.bar_islands[pos].modules.len() <= 1 {
+            self.bar_island_join_to_main(iid);
+            return;
+        }
+
+        let out = self.focus_out();
+        let (ow, oh) = self.output_size(&out);
+        let (px, py) = (self.st.set.bar_islands[pos].x, self.st.set.bar_islands[pos].y);
+        let old_mods = self.st.set.bar_islands[pos].modules.clone();
+        let Some(mi) = old_mods.iter().position(|m| m == mod_name) else {
+            return;
+        };
+
+        let left_bias = mi == 0;
+        self.st.set.bar_islands[pos].modules.retain(|m| m != mod_name);
+        let rem_pad = self.st.set.bar_islands[pos].pad;
+        let rem_mods = self.st.set.bar_islands[pos].modules.clone();
+        let rem_w = measure_island_w(&self.st, &mut self.res.fonts, &mut self.res.icons, &out, &rem_mods, rem_pad);
+        let picked_mods = vec![mod_name.to_string()];
+        let picked_w = measure_island_w(&self.st, &mut self.res.fonts, &mut self.res.icons, &out, &picked_mods, None);
+        let gap = self.st.set.num("bar_island_gap");
+
+        let (rem_to_x, picked_from_x, picked_to_x, picked_to_y) = if left_bias {
+            // Clicked the leftmost module: pop it on the left, slide remaining group right slightly
+            if px + picked_w + gap + rem_w <= ow - 4 {
+                (px + picked_w + gap, px, px, py)
+            } else if px - gap - picked_w >= 4 {
+                (px, px, px - gap - picked_w, py)
+            } else {
+                let ny = (py + H + SHADE + 8).min((oh - H - SHADE - 4).max(4));
+                (px, px, px.clamp(4, (ow - picked_w - 4).max(4)), ny)
+            }
+        } else {
+            // Pop the clicked module to the right of the remaining group (or left if near right edge)
+            if px + rem_w + gap + picked_w <= ow - 4 {
+                let seam = (px + rem_w - 14).max(px);
+                (px, seam, px + rem_w + gap, py)
+            } else if px - gap - picked_w >= 4 {
+                (px, px, px - gap - picked_w, py)
+            } else {
+                let ny = (py + H + SHADE + 8).min((oh - H - SHADE - 4).max(4));
+                (px, px + rem_w / 2, px.clamp(4, (ow - picked_w - 4).max(4)), ny)
+            }
+        };
+
+        self.st.set.bar_islands[pos].x = rem_to_x;
+        let new_id = self.st.set.next_bar_island_id();
+        self.st.set.bar_islands.push(crate::config::BarIsland {
+            id: new_id,
+            modules: picked_mods,
+            x: picked_to_x,
+            y: picked_to_y,
+            pad: None,
+        });
+
+        if self.st.set.animations && !self.st.set.lite {
+            set_island_anim(iid, (px, py), (rem_to_x, py), IslandAnimKind::Split, vec![], 0);
+            set_island_anim(new_id, (picked_from_x, py), (picked_to_x, picked_to_y), IslandAnimKind::Split, vec![], 0);
+        }
+
+        self.resolve_islands_on_row(&out, py);
+        if picked_to_y != py {
+            self.resolve_islands_on_row(&out, picked_to_y);
+        }
+        self.settings_changed();
+        self.sync_bar_islands();
+        self.dirty(&SKind::Bar);
+    }
+
+    pub fn bar_island_drag_move(&mut self, sid: u32, iid: u32, start: (i32, i32), dx: f64, dy: f64) {
+        clear_island_anim(iid);
+        let Some((out, ww, wh)) = self.surfs.get(&sid).map(|s| (s.output.clone(), s.w, s.h)) else {
+            return;
+        };
+        let (ow, oh) = self.output_size(&out);
+        let raw_x = (start.0 as f64 + dx).round() as i32;
+        let raw_y = (start.1 as f64 + dy).round() as i32;
+        let row_y = self.bar_island_row_y(&out);
+        let (nx, ny, cross) = if self.mods.shift {
+            (raw_x / 2 * 2, raw_y / 2 * 2, (false, false))
+        } else {
+            let (bt, br, bb, bl) = self.bar_reserve(&out);
+            let (bars, bars_x) = ([row_y, bt, oh - bb], [bl, ow - br]);
+            let others: Vec<R> = self
+                .surfs
+                .iter()
+                .filter(|(k, s)| **k != sid && matches!(s.kind, SKind::BarIsland(_)) && !s.closing && s.output == out)
+                .map(|(_, s)| R::new(s.margin.0, s.margin.1, (s.w - SHADE).max(16), H))
+                .collect();
+            crate::widgets::snap(raw_x, raw_y, (ww - SHADE).max(16), H, ow, oh, &bars, &bars_x, &others)
+        };
+        let nx = nx.clamp(0, (ow - ww.min(ow)).max(0));
+        let ny = ny.clamp(0, (oh - wh.min(oh)).max(0));
+
+        if self.st.snap_cross != cross {
+            self.st.snap_cross = cross;
+            self.dirty(&SKind::EditGrid);
+        }
+        if let Some(b) = self.st.set.bar_island_mut(iid) {
+            b.x = nx;
+            b.y = ny;
+        }
+        self.move_surface(sid, nx, ny);
+
+        let cur = R::new(nx, ny, (ww - SHADE).max(16), H);
+        let merge_target = self.surfs.iter().find_map(|(&osid, s)| {
+            if osid == sid || s.closing || s.output != out {
+                return None;
+            }
+            let SKind::BarIsland(oid) = s.kind else { return None };
+            let other = R::new(s.margin.0, s.margin.1, (s.w - SHADE).max(16), H);
+            let inter = cur.inter(&other);
+            (inter.w >= 6 && inter.h >= 6).then_some(oid)
+        });
+        let prev_t = ISLAND_MERGE_TARGET.with(|c| c.get());
+        if prev_t != merge_target {
+            set_island_merge_preview(merge_target, false);
+            self.dirty(&SKind::Bar);
+        } else if (ny - row_y).abs() <= H + 8 || (start.1 - row_y).abs() <= H + 8 {
+            // Live-part the Main Bar around the island while dragging along the top bar row
+            for bsid in self.find(&SKind::Bar) {
+                if let Some(bs) = self.surfs.get_mut(&bsid) {
+                    bs.dirty = true;
+                }
+            }
+        }
+    }
+
+    pub fn bar_island_drag_end(&mut self, sid: u32, iid: u32) {
+        set_island_merge_preview(None, false);
+        if self.st.snap_cross != (false, false) {
+            self.st.snap_cross = (false, false);
+            self.dirty(&SKind::EditGrid);
+        }
+        let Some((out, x, y, ww)) = self.surfs.get(&sid).map(|s| (s.output.clone(), s.margin.0, s.margin.1, s.w)) else {
+            return;
+        };
+        let cur = R::new(x, y, (ww - SHADE).max(16), H);
+
+        let cur_cx = cur.x + cur.w / 2;
+        let target = self.surfs.iter().find_map(|(&osid, s)| {
+            if osid == sid || s.closing || s.output != out {
+                return None;
+            }
+            let SKind::BarIsland(oid) = s.kind else { return None };
+            let other = R::new(s.margin.0, s.margin.1, (s.w - SHADE).max(16), H);
+            let inter = cur.inter(&other);
+            if inter.w >= 6 && inter.h >= 6 {
+                let prepend = cur_cx < other.x + other.w / 2;
+                Some((oid, prepend))
+            } else {
+                None
+            }
+        });
+        if let Some((oid, prepend)) = target {
+            if let Some(src_pos) = self.st.set.bar_islands.iter().position(|b| b.id == iid) {
+                clear_island_anim(iid);
+                let dst_from = self
+                    .st
+                    .set
+                    .bar_islands
+                    .iter()
+                    .find(|b| b.id == oid)
+                    .map(|b| island_current_pos(oid, (b.x, b.y), self.st.set.anim_speed))
+                    .unwrap_or((x, y));
+                let src = self.st.set.bar_islands.remove(src_pos);
+                let joined = src.modules.clone();
+                let (ow, _) = self.output_size(&out);
+                let mut dst_y = y;
+                let merged_mods = if let Some(dst) = self.st.set.bar_island_mut(oid) {
+                    dst_y = dst.y;
+                    if prepend {
+                        let mut merged = src.modules;
+                        for m in dst.modules.drain(..) {
+                            if !merged.contains(&m) {
+                                merged.push(m);
+                            }
+                        }
+                        dst.modules = merged;
+                    } else {
+                        for m in src.modules {
+                            if !dst.modules.contains(&m) {
+                                dst.modules.push(m);
+                            }
+                        }
+                    }
+                    Some(dst.modules.clone())
+                } else {
+                    None
+                };
+                let mut dst_to = dst_from;
+                if let Some(mods_clone) = merged_mods {
+                    let dst_pad = self.st.set.bar_islands.iter().find(|b| b.id == oid).and_then(|b| b.pad);
+                    let new_w = measure_island_w(&self.st, &mut self.res.fonts, &mut self.res.icons, &out, &mods_clone, dst_pad);
+                    if let Some(dst2) = self.st.set.bar_island_mut(oid) {
+                        dst2.x = dst2.x.clamp(0, (ow - new_w).max(0));
+                        dst_to = (dst2.x, dst2.y);
+                    }
+                }
+                if self.st.set.animations && !self.st.set.lite {
+                    set_island_anim(oid, dst_from, dst_to, IslandAnimKind::Merge, joined, if prepend { -1 } else { 1 });
+                }
+                self.resolve_islands_on_row(&out, dst_y);
+                self.settings_changed();
+                self.sync_bar_islands();
+                self.dirty(&SKind::Bar);
+                return;
+            }
+        }
+
+        self.settings_changed();
+        self.dirty(&SKind::Bar);
+    }
 }

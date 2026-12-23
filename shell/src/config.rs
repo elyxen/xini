@@ -44,6 +44,28 @@ pub const ANIM_SPEEDS: [f32; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
+pub struct BarIsland {
+    pub id: u32,
+    pub modules: Vec<String>,
+    pub x: i32,
+    pub y: i32,
+    pub pad: Option<i32>,
+}
+
+impl Default for BarIsland {
+    fn default() -> Self {
+        BarIsland {
+            id: 0,
+            modules: vec![],
+            x: 40,
+            y: 48,
+            pad: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Widget {
     pub id: u32,
     /// clock | graph | net | media | cal | note
@@ -289,6 +311,9 @@ pub struct Settings {
     pub bar_center_align: String,
     /// край экрана с баром: "top" или "bottom"
     pub bar_pos: String,
+    pub bar_islands: Vec<BarIsland>,
+    pub bar_island_pad: i32,
+    pub bar_island_gap: i32,
 
     // экран входа (yami-greet: login.rs выкладывает их в look.json)
     /// "list" — пользователи списком, "name" — имя вводят сами (список не показывается)
@@ -304,6 +329,12 @@ pub struct Settings {
     /// погасить мониторы экрана входа через столько минут простоя (0 — никогда)
     pub greet_off: u32,
     pub greet_numlock: bool,
+    /// Zenith Greet wallpaper mode: "default" (keep existing), "desktop" (sync desktop), "custom" (user file)
+    pub greet_wall_mode: String,
+    /// Custom wallpaper path for Zenith Greet when greet_wall_mode == "custom"
+    pub greet_custom_wall: String,
+    /// KDE-style startup splash screen animation when handing off from greetd to Niri
+    pub splash_enabled: bool,
 
     // система
     pub lock_after: u32,
@@ -603,6 +634,8 @@ pub const NUMS: &[(&str, i32, i32, i32)] = &[
     ("task_width", 60, 400, 10),
     ("bar_width_pc", 30, 100, 5),
     ("bar_margin", 0, 32, 2),
+    ("bar_island_pad", 0, 24, 1),
+    ("bar_island_gap", 0, 24, 2),
     ("win_radius", 0, 24, 2),
     ("win_border", 0, 8, 1),
     ("reveal_grain", 1, 4, 1),
@@ -706,6 +739,9 @@ impl Default for Settings {
             bar_margin: 6,
             bar_center_align: "center".into(),
             bar_pos: "top".into(),
+            bar_islands: vec![],
+            bar_island_pad: 6,
+            bar_island_gap: 6,
             greet_users: "list".into(),
             greet_wall: "desktop".into(),
             greet_dim: 0.55,
@@ -714,6 +750,9 @@ impl Default for Settings {
             greet_power: true,
             greet_off: 2,
             greet_numlock: true,
+            greet_wall_mode: "default".into(),
+            greet_custom_wall: String::new(),
+            splash_enabled: true,
             lock_after: 10,
             lock_sleep: true,
             osd_bright: true,
@@ -1113,6 +1152,8 @@ impl Settings {
             "win_bottom" => self.win_bottom,
             "bar_width_pc" => self.bar_width_pc,
             "bar_margin" => self.bar_margin,
+            "bar_island_pad" => self.bar_island_pad,
+            "bar_island_gap" => self.bar_island_gap,
             "win_radius" => self.win_radius,
             "win_border" => self.win_border,
             "notif_offset" => self.notif_offset,
@@ -1145,6 +1186,8 @@ impl Settings {
             "win_bottom" => self.win_bottom = v,
             "bar_width_pc" => self.bar_width_pc = v,
             "bar_margin" => self.bar_margin = v,
+            "bar_island_pad" => self.bar_island_pad = v,
+            "bar_island_gap" => self.bar_island_gap = v,
             "win_radius" => self.win_radius = v,
             "win_border" => self.win_border = v,
             "notif_offset" => self.notif_offset = v,
@@ -1292,6 +1335,18 @@ impl Settings {
             return h;
         }
         crate::theme::PRESETS.iter().find(|p| p.id == self.palette).unwrap_or(&crate::theme::PRESETS[0]).accent
+    }
+
+    pub fn next_bar_island_id(&self) -> u32 {
+        self.bar_islands.iter().map(|b| b.id).max().unwrap_or(0) + 1
+    }
+
+    pub fn bar_island_mut(&mut self, id: u32) -> Option<&mut BarIsland> {
+        self.bar_islands.iter_mut().find(|b| b.id == id)
+    }
+
+    pub fn module_detached(&self, m: &str) -> bool {
+        self.bar_float && !crate::bar::vert(self) && self.bar_islands.iter().any(|b| b.modules.iter().any(|x| x == m))
     }
 
     pub fn next_widget_id(&self) -> u32 {

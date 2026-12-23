@@ -46,8 +46,251 @@ pub fn greet_bin() -> Option<PathBuf> {
     (!crate::update::enabled() && near.is_file()).then_some(near)
 }
 
+const ZENITH_GREET_BIN: &str = "/usr/local/bin/zenith-greet-gui";
+const ZENITH_CACHE_DIR: &str = "/var/cache/zenith-greet";
+const ZENITH_BACKUP_DIR: &str = "/var/cache/zenith-greet/default-backup";
+
+static PICKED_ZENITH_WALL: Mutex<Option<String>> = Mutex::new(None);
+static ZENITH_STATUS: Mutex<String> = Mutex::new(String::new());
+
+pub fn zenith_installed() -> bool {
+    Path::new(ZENITH_GREET_BIN).exists()
+}
+
+pub fn zenith_writable() -> bool {
+    let Ok(c) = std::ffi::CString::new(ZENITH_CACHE_DIR) else { return false };
+    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+}
+
+fn set_zenith_status(msg: impl Into<String>) {
+    if let Ok(mut s) = ZENITH_STATUS.lock() {
+        *s = msg.into();
+    }
+}
+
+fn get_zenith_status() -> String {
+    ZENITH_STATUS.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+fn is_video_wall(p: &Path) -> bool {
+    matches!(
+        p.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("mp4" | "mkv" | "webm" | "mov" | "gif")
+    )
+}
+
+fn read_zenith_theme() -> serde_json::Map<String, serde_json::Value> {
+    let p = Path::new(ZENITH_CACHE_DIR).join("theme.json");
+    std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn write_zenith_theme(map: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    let p = Path::new(ZENITH_CACHE_DIR).join("theme.json");
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(map.clone()))
+        .map_err(|e| e.to_string())?
+        + "\n";
+    let tmp = Path::new(ZENITH_CACHE_DIR).join(".theme.json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("write theme.json: {e}"))?;
+    readable(&tmp);
+    std::fs::rename(&tmp, &p).map_err(|e| format!("rename theme.json: {e}"))?;
+    readable(&p);
+    Ok(())
+}
+
+/// Snapshot the user's current Zenith Greet theme + wallpaper once so "Keep Default" / Restore is lossless.
+pub fn ensure_zenith_default_backup() {
+    let bdir = Path::new(ZENITH_BACKUP_DIR);
+    if bdir.join("theme.json").exists() || !zenith_writable() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(bdir);
+    let src_theme = Path::new(ZENITH_CACHE_DIR).join("theme.json");
+    if src_theme.is_file() {
+        let _ = std::fs::copy(&src_theme, bdir.join("theme.json"));
+    }
+    let map = read_zenith_theme();
+    if let Some(wp) = map.get("wallpaper").and_then(|v| v.as_str()) {
+        let p = Path::new(wp);
+        if p.is_file() {
+            if let Some(name) = p.file_name() {
+                let _ = std::fs::copy(p, bdir.join(name));
+            }
+        }
+    }
+    let live = Path::new(ZENITH_CACHE_DIR).join("live-wallpaper");
+    if live.is_file() {
+        let _ = std::fs::copy(&live, bdir.join("live-wallpaper"));
+    }
+}
+
+pub fn zenith_current_bg_label() -> String {
+    let map = read_zenith_theme();
+    let mode = map.get("bgMode").and_then(|v| v.as_str()).unwrap_or("wall");
+    if mode == "live" {
+        return "Live video wallpaper".into();
+    }
+    if mode == "matte" {
+        return "Matte dark background".into();
+    }
+    if let Some(wp) = map.get("wallpaper").and_then(|v| v.as_str()) {
+        if let Some(name) = Path::new(wp).file_name().and_then(|n| n.to_str()) {
+            return name.to_string();
+        }
+    }
+    "Default greeter wallpaper".into()
+}
+
+pub fn zenith_restore_default() {
+    if !zenith_writable() {
+        set_zenith_status("Need write access to /var/cache/zenith-greet");
+        return;
+    }
+    let bdir = Path::new(ZENITH_BACKUP_DIR);
+    let btheme = bdir.join("theme.json");
+    if !btheme.is_file() {
+        set_zenith_status("Keeping current default wallpaper");
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(bdir) {
+        for ent in entries.flatten() {
+            let src = ent.path();
+            if src.is_file() {
+                if let Some(name) = src.file_name() {
+                    let dst = Path::new(ZENITH_CACHE_DIR).join(name);
+                    if std::fs::copy(&src, &dst).is_ok() {
+                        readable(&dst);
+                    }
+                }
+            }
+        }
+    }
+    set_zenith_status("Restored default Zenith Greet wallpaper");
+}
+
+pub fn zenith_apply_custom_file(src_path: &str) {
+    if !zenith_writable() {
+        set_zenith_status("Need write access to /var/cache/zenith-greet");
+        return;
+    }
+    let src = Path::new(src_path);
+    if !src.is_file() {
+        set_zenith_status("Selected wallpaper file not found");
+        return;
+    }
+    ensure_zenith_default_backup();
+    let mut map = read_zenith_theme();
+    if is_video_wall(src) {
+        let dst = Path::new(ZENITH_CACHE_DIR).join("live-wallpaper");
+        if let Err(e) = std::fs::copy(src, &dst) {
+            set_zenith_status(format!("Copy failed: {e}"));
+            return;
+        }
+        readable(&dst);
+        map.insert("bgMode".into(), "live".into());
+        map.insert("liveWallpaper".into(), dst.display().to_string().into());
+    } else {
+        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
+        let dst = Path::new(ZENITH_CACHE_DIR).join(format!("custom-wallpaper.{ext}"));
+        if let Err(e) = std::fs::copy(src, &dst) {
+            set_zenith_status(format!("Copy failed: {e}"));
+            return;
+        }
+        readable(&dst);
+        map.insert("bgMode".into(), "wall".into());
+        map.insert("wallpaper".into(), dst.display().to_string().into());
+    }
+    match write_zenith_theme(&map) {
+        Ok(()) => {
+            let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("wallpaper");
+            set_zenith_status(format!("Applied to Zenith Greet: {name}"));
+        }
+        Err(e) => set_zenith_status(e),
+    }
+}
+
+pub fn zenith_sync_desktop(set: Settings) {
+    if !zenith_writable() {
+        set_zenith_status("Need write access to /var/cache/zenith-greet");
+        return;
+    }
+    ensure_zenith_default_backup();
+    std::thread::spawn(move || {
+        let (w, h) = crate::niri::request(&serde_json::json!("Outputs"))
+            .and_then(|v| {
+                let o = v["Ok"]["Outputs"].as_object()?.values().find_map(|o| o["logical"].as_object().cloned())?;
+                Some((o.get("width")?.as_i64()? as i32, o.get("height")?.as_i64()? as i32))
+            })
+            .unwrap_or((1920, 1080));
+        let t = yami_px::theme::Theme::new(set.accent_rgb(), set.tint, set.glass, set.lift, set.inner, set.light).apply();
+        let job = crate::wall::Job::new(&set, &t, w, h, crate::wall::own(&set));
+        let (Some(img), _) = crate::wall::prepare(&job) else {
+            set_zenith_status("Could not read current desktop wallpaper");
+            return;
+        };
+        let rgb: Vec<u8> = img.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+        let Some(buf) = image::RgbImage::from_raw(img.w as u32, img.h as u32, rgb) else {
+            return;
+        };
+        let tmp = Path::new(ZENITH_CACHE_DIR).join(".desktop-wallpaper.png.tmp");
+        let dst = Path::new(ZENITH_CACHE_DIR).join("desktop-wallpaper.png");
+        if buf.save_with_format(&tmp, image::ImageFormat::Png).is_ok()
+            && readable(&tmp)
+            && std::fs::rename(&tmp, &dst).is_ok()
+        {
+            readable(&dst);
+            let mut map = read_zenith_theme();
+            map.insert("bgMode".into(), "wall".into());
+            map.insert("wallpaper".into(), dst.display().to_string().into());
+            match write_zenith_theme(&map) {
+                Ok(()) => set_zenith_status("Synced desktop wallpaper to Zenith Greet"),
+                Err(e) => set_zenith_status(e),
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            set_zenith_status("Failed writing desktop-wallpaper.png");
+        }
+    });
+}
+
+fn spawn_zenith_wall_picker() {
+    std::thread::spawn(|| {
+        let start = yami_px::paths::pictures();
+        let out = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title=Choose Zenith Greet Wallpaper",
+                &format!("--filename={}/", start.display()),
+                "--file-filter=Wallpapers | *.png *.jpg *.jpeg *.webp *.bmp *.mp4 *.mkv *.webm *.gif",
+            ])
+            .output()
+            .or_else(|_| {
+                std::process::Command::new("kdialog")
+                    .args([
+                        "--getopenfilename",
+                        &start.display().to_string(),
+                        "*.png *.jpg *.jpeg *.webp *.bmp *.mp4 *.mkv *.webm *.gif",
+                    ])
+                    .output()
+            });
+        if let Ok(o) = out {
+            if o.status.success() {
+                let picked = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if !picked.is_empty() && Path::new(&picked).is_file() {
+                    if let Ok(mut slot) = PICKED_ZENITH_WALL.lock() {
+                        *slot = Some(picked);
+                    }
+                }
+            }
+        }
+    });
+}
+
 pub fn installed() -> bool {
-    greet_bin().is_some()
+    greet_bin().is_some() || zenith_installed()
 }
 
 pub fn look(set: &Settings) -> String {
@@ -200,6 +443,7 @@ pub fn toggle(s: &mut Settings, k: &str) -> bool {
         "greet_host" => &mut s.greet_host,
         "greet_power" => &mut s.greet_power,
         "greet_numlock" => &mut s.greet_numlock,
+        "splash_enabled" => &mut s.splash_enabled,
         _ => return false,
     };
     *v = !*v;
@@ -215,6 +459,63 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
     let p = &st.login_probe;
     let half = (b.w - 20) / 2;
     let (lx, rx) = (b.x, b.x + half + 20);
+    if zenith_installed() && greet_bin().is_none() {
+        let mut y = title(ui, b.x, b.y, b.w, "login screen: greetd + zenith-greet");
+        let w_ok = zenith_writable();
+        let active_bg = zenith_current_bg_label();
+        let status_line = if w_ok {
+            format!("active greeter wallpaper: {active_bg}")
+        } else {
+            "run: sudo chown -R $USER:$USER /var/cache/zenith-greet".to_string()
+        };
+        ui.text_in(PX, R::new(b.x, y, b.w, 20), &status_line, if w_ok { t.text_dim } else { t.warn });
+        y += 24;
+        let note = get_zenith_status();
+        if !note.is_empty() {
+            ui.text_in(PX, R::new(b.x, y, b.w, 20), &note, t.red);
+            y += 22;
+        }
+        y += 6;
+
+        y = title(ui, b.x, y, b.w, "greeter wallpaper (default kept unless changed)");
+        let mode_lbl = match s.greet_wall_mode.as_str() {
+            "desktop" => "sync desktop",
+            "custom" => "custom file",
+            _ => "keep default",
+        };
+        opt_btn(ui, R::new(lx, y, half, 28), "wallpaper mode", mode_lbl, Act::SCycle("zenith_wall_mode"));
+        ui.button(R::new(rx, y, half, 28), "choose custom wallpaper...", "image", Tone::Primary, false, w_ok, Act::SCycle("zenith_wall_pick"));
+        y += 36;
+        let custom_lbl = if s.greet_custom_wall.is_empty() {
+            "custom file: none selected (keeping current default)".to_string()
+        } else {
+            format!("custom file: {}", yami_px::paths::pretty(Path::new(&s.greet_custom_wall)))
+        };
+        ui.text_in(PX, R::new(b.x, y, b.w, 20), &custom_lbl, t.text_faint);
+        y += 26;
+        ui.button(R::new(lx, y, half, 28), "restore default wallpaper", "restore", Tone::Plain, false, w_ok, Act::SCycle("zenith_wall_reset"));
+        ui.button(R::new(rx, y, half, 28), "sync desktop wallpaper now", "reboot", Tone::Plain, false, w_ok, Act::SCycle("zenith_wall_sync"));
+        y += 42;
+
+        y = title(ui, b.x, y, b.w, "login handover splash (kde style)");
+        ui.toggle(
+            R::new(lx, y, half, 40),
+            "splash animation",
+            "smooth fade handover into desktop",
+            s.splash_enabled,
+            Act::SBool("splash_enabled"),
+        );
+        ui.button(
+            R::new(rx, y + 6, half, 28),
+            "preview splash screen",
+            "eye",
+            Tone::Plain,
+            false,
+            true,
+            Act::SCycle("splash_preview"),
+        );
+        return;
+    }
     let mut y = title(ui, b.x, b.y, b.w, "экран входа: greetd + yami-greet");
     if !p.installed {
         ui.text_in(PX, R::new(b.x, y, b.w, 20), "не установлен: модуль yami-greet ставится из yami setup", t.warn);
@@ -273,6 +574,56 @@ impl App {
     pub fn login_cycle(&mut self, k: &str) -> bool {
         let s = &mut self.st.set;
         match k {
+            "zenith_wall_mode" => {
+                let next = match s.greet_wall_mode.as_str() {
+                    "default" => "desktop",
+                    "desktop" => "custom",
+                    _ => "default",
+                };
+                s.greet_wall_mode = next.into();
+                let mode_now = s.greet_wall_mode.clone();
+                let custom_now = s.greet_custom_wall.clone();
+                let snap = s.clone();
+                self.settings_changed();
+                match mode_now.as_str() {
+                    "default" => zenith_restore_default(),
+                    "desktop" => zenith_sync_desktop(snap),
+                    "custom" => {
+                        if !custom_now.is_empty() {
+                            zenith_apply_custom_file(&custom_now);
+                        } else {
+                            spawn_zenith_wall_picker();
+                        }
+                    }
+                    _ => {}
+                }
+                self.dirty(&crate::app::SKind::Modal);
+                return true;
+            }
+            "zenith_wall_pick" => {
+                spawn_zenith_wall_picker();
+                return true;
+            }
+            "zenith_wall_reset" => {
+                s.greet_wall_mode = "default".into();
+                self.settings_changed();
+                zenith_restore_default();
+                self.dirty(&crate::app::SKind::Modal);
+                return true;
+            }
+            "zenith_wall_sync" => {
+                s.greet_wall_mode = "desktop".into();
+                let snap = s.clone();
+                self.settings_changed();
+                zenith_sync_desktop(snap);
+                self.dirty(&crate::app::SKind::Modal);
+                return true;
+            }
+            "splash_preview" => {
+                self.close_modal();
+                self.start_splash();
+                return true;
+            }
             "greet_wall" => s.greet_wall = crate::settings::cycle(WALLS, wall_mode(s)).into(),
             "greet_users" => s.greet_users = if s.greet_users == "name" { "list" } else { "name" }.into(),
             "login_sync" => {
@@ -300,6 +651,20 @@ impl App {
         }
         self.settings_changed();
         true
+    }
+
+    pub fn poll_zenith_wall_pick(&mut self) {
+        let picked = PICKED_ZENITH_WALL
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(path) = picked {
+            self.st.set.greet_custom_wall = path.clone();
+            self.st.set.greet_wall_mode = "custom".into();
+            zenith_apply_custom_file(&path);
+            self.settings_changed();
+            self.dirty(&crate::app::SKind::Modal);
+        }
     }
 }
 

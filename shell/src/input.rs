@@ -437,6 +437,12 @@ impl App {
                 }
                 return;
             }
+            Act::BarIslandDrag(iid) | Act::BarIslandMod(iid, _) => {
+                if p.moved && self.st.editing {
+                    self.bar_island_drag_move(sid, iid, start, dx, dy);
+                }
+                return;
+            }
             Act::WDrag(id) => {
                 if p.moved && self.st.editing {
                     let (nx, ny) = ((start.0 as f64 + dx).round() as i32, (start.1 as f64 + dy).round() as i32);
@@ -560,6 +566,11 @@ impl App {
         if let Act::SSlider(..) = p.act {
             // ползунок отпустили: теперь пересчитать обои (если это был их ползунок)
             self.sync_wall();
+        }
+        if let Act::BarIslandDrag(iid) | Act::BarIslandMod(iid, _) = &p.act {
+            if p.moved && self.st.editing {
+                self.bar_island_drag_end(p.sid, *iid);
+            }
         }
         if let Act::WDrag(_) = p.act {
             // виджет переставили: обои под ним другие; крест гаснет

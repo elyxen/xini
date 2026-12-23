@@ -66,6 +66,7 @@ impl App {
             self.resize_popup();
         }
         self.sync_bar();
+        self.sync_bar_islands();
         self.dirty_all();
     }
 

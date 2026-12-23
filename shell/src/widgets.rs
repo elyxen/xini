@@ -683,21 +683,78 @@ pub fn days_in_month(y: i32, m: u32) -> u32 {
 
 /// ширина панели расстановки
 pub const EDITBAR_W: i32 = 760;
+pub const EDITBAR_H: i32 = 48;
+pub const EDITBAR_OPEN_H: i32 = 206;
 
-pub fn draw_editbar(ui: &mut Ui, _st: &State, w: i32, _h: i32) {
+static EDIT_WIDGETS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn edit_widgets_open() -> bool {
+    EDIT_WIDGETS_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_edit_widgets_flag(on: bool) {
+    EDIT_WIDGETS_OPEN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn kind_icon(kind: &str) -> &'static str {
+    match kind {
+        "clock" => "grid",
+        "graph" => "chart",
+        "net" => "wifi",
+        "media" => "music",
+        "lyrics" => "play",
+        "cal" => "grid",
+        "weather" => "cloud",
+        "bt" => "bt",
+        "script" => "term",
+        _ => "plus",
+    }
+}
+
+pub fn draw_editbar(ui: &mut Ui, st: &State, w: i32, _h: i32) {
     let t = ui.t;
+    let open = edit_widgets_open();
     let r = R::new(0, 0, w - 4, 40);
     ui.cv.pxbox(r, &BoxStyle::new(t.glass_panel(), t.red).shadow(4));
     ui.zone(r, Act::Block, Cur::Default);
     ui.cv.icon("grid", 12, 13, 2, t.red);
     let mut x = r.right() - 6;
-    for (label, icon, act, tone) in [("готово", "check", Act::EditDone, Tone::Primary), ("виджеты", "gear", Act::SEdit, Tone::Plain), ("sidebar", "grid", Act::EditSidebar, Tone::Plain)] {
+    for (label, icon, act, tone, active) in [
+        ("готово", "check", Act::EditDone, Tone::Primary, false),
+        ("виджеты", if open { "close" } else { "plus" }, Act::EditWidgets, if open { Tone::Primary } else { Tone::Plain }, open),
+        ("sidebar", "grid", Act::EditSidebar, Tone::Plain, false),
+    ] {
         let bw = ui.w(PX, label) + 34;
         x -= bw;
-        ui.button(R::new(x, 8, bw, 24), label, icon, tone, false, true, act);
+        ui.button(R::new(x, 8, bw, 24), label, icon, tone, active, true, act);
         x -= 6;
     }
     ui.text_in(PX, R::new(34, 0, x - 40, 40), "тащи: липнет к сетке и соседям, Shift — свободно", t.text);
+    if open {
+        let panel = R::new(0, 46, w - 4, 152);
+        ui.cv.pxbox(panel, &BoxStyle::new(t.glass_panel(), t.border).shadow(4));
+        ui.zone(panel, Act::Block, Cur::Default);
+        ui.cv.icon("plus", 12, 57, 2, t.red);
+        ui.text_in(PX, R::new(32, 54, panel.w - 44, 22), "добавить:", t.text_dim);
+        let pad = 10;
+        let gap = 8;
+        let cols = 3;
+        let cw = (panel.w - pad * 2 - gap * (cols - 1)) / cols;
+        let ch = 30;
+        for (i, &(k, n)) in KINDS.iter().enumerate() {
+            let col = i as i32 % cols;
+            let row = i as i32 / cols;
+            let cx = panel.x + pad + col * (cw + gap);
+            let cy = panel.y + 36 + row * (ch + gap);
+            let count = st.set.widgets.iter().filter(|x| x.on && x.kind == k).count();
+            let label = if count > 0 {
+                format!("{} ({})", crate::i18n::tr(n), count)
+            } else {
+                crate::i18n::tr(n).to_string()
+            };
+            ui.button(R::new(cx, cy, cw, ch), &label, kind_icon(k), Tone::Plain, count > 0, true, Act::EditAddWidget(k));
+        }
+    }
 }
 
 /// шаг сетки расстановки, px; линии идут от креста посередине монитора (из yami-lite)
@@ -899,17 +956,63 @@ impl App {
                 }
             }
             if self.find(&SKind::EditBar).is_empty() {
+                set_edit_widgets_flag(false);
                 let top = self.bar_bottom(&out) + 12;
                 let rise = crate::render::rise_of(&SKind::EditBar, &self.st.set);
-                self.mk(SKind::EditBar, &out, Layer::Overlay, "yami-menu", Anchor::TOP, (EDITBAR_W, 48 + rise), (top, 0, 0, 0), -1, KeyboardInteractivity::Exclusive);
+                self.mk(SKind::EditBar, &out, Layer::Overlay, "yami-menu", Anchor::TOP, (EDITBAR_W, EDITBAR_H + rise), (top, 0, 0, 0), -1, KeyboardInteractivity::Exclusive);
             }
         } else {
+            set_edit_widgets_flag(false);
             self.close_kind(&SKind::EditBar);
             self.close_kind(&SKind::EditGrid);
             self.st.snap_cross = (false, false);
         }
         self.sync_widgets();
+        self.sync_bar_islands();
+        self.dirty(&SKind::Bar);
         self.dirty_where(|k| matches!(k, SKind::Widget(_)));
+    }
+
+    pub fn set_edit_widgets_open(&mut self, open: bool) {
+        set_edit_widgets_flag(open);
+        let h_base = if open { EDITBAR_OPEN_H } else { EDITBAR_H };
+        let rise = crate::render::rise_of(&SKind::EditBar, &self.st.set);
+        let h = h_base + rise;
+        for sid in self.find(&SKind::EditBar) {
+            if let Some(s) = self.surfs.get_mut(&sid) {
+                s.layer.set_size(EDITBAR_W as u32, h as u32);
+                s.layer.commit();
+                s.dirty = true;
+            }
+        }
+    }
+
+    pub fn add_desktop_widget(&mut self, kind: &'static str) {
+        let out = self.focus_out();
+        let id = self.st.set.next_widget_id();
+        let mut w = Widget::new(id, kind);
+        if kind == "net" {
+            w.style = "line".into();
+        }
+        if kind == "media" {
+            w.style = "bars".into();
+        }
+        if kind == "script" {
+            w.source = crate::plugins::scripts().into_iter().next().unwrap_or_default();
+        }
+        if !out.is_empty() {
+            let (ow, _) = self.output_size(&out);
+            let (ww, wh) = size_of(&w);
+            let (x0, x1, y0, y1) = self.widget_bounds(&out, ww, wh);
+            let step = (self.st.set.widgets.len() as i32 % 5) * 28;
+            let top_clear = self.bar_bottom(&out) + EDITBAR_OPEN_H + 20;
+            w.x = ((ow - ww) / 2 + step - 56).clamp(x0, x1);
+            w.y = (top_clear + step).clamp(y0, y1);
+        }
+        self.st.set.widgets.push(w);
+        self.st.sel_widget = id;
+        self.settings_changed();
+        self.sync_widgets();
     }
 
     pub fn open_widget_menu(&mut self, id: u32) {
@@ -923,7 +1026,11 @@ impl App {
 
     pub fn widget_key(&mut self, e: &KeyEvent) {
         if e.keysym == Keysym::Escape && self.st.editing {
-            self.set_editing(false);
+            if edit_widgets_open() {
+                self.set_edit_widgets_open(false);
+            } else {
+                self.set_editing(false);
+            }
         }
     }
 }

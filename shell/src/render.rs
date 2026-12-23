@@ -23,7 +23,7 @@ impl App {
         let under = |s: &Surf| {
             !s.closing
                 && ((covered.as_deref() == Some(s.output.as_str())
-                    && matches!(s.kind, SKind::Bar | SKind::Widget(_) | SKind::Dock | SKind::Wall | SKind::Title(_) | SKind::Grip(_)))
+                    && matches!(s.kind, SKind::Bar | SKind::BarIsland(_) | SKind::Widget(_) | SKind::Dock | SKind::Wall | SKind::Title(_) | SKind::Grip(_)))
                     || (!self.st.editing && matches!(s.kind, SKind::Widget(_)) && self.st.niri.output_has_windows(&s.output)))
         };
         let mut ids: Vec<u32> = self.surfs.iter().filter(|(_, s)| s.dirty && s.configured && !s.frame_pending && !under(s)).map(|(i, _)| *i).collect();
@@ -352,7 +352,11 @@ impl App {
             match &s.kind {
                 SKind::Wall => crate::wall::draw(&mut ui, st, w, h),
                 SKind::Desktop => crate::sidebar::draw_desktop_marquee(&mut ui, st, w, h),
-                SKind::Bar => crate::bar::draw(&mut ui, st, &s.output, w, h),
+                SKind::Bar => {
+                    crate::bar::set_main_bar_origin(s.margin);
+                    crate::bar::draw(&mut ui, st, &s.output, w, h);
+                }
+                SKind::BarIsland(iid) => crate::bar::draw_island(&mut ui, st, &s.output, *iid, w, h),
                 SKind::Dim => {
                     // затемнение цветом фона темы, а не чёрным: стол остаётся виден
                     let dm = if smooth && s.closing { st.closing_modal } else { st.modal };
@@ -408,6 +412,7 @@ impl App {
                 SKind::DockEdge | SKind::SideEdge => {}
                 SKind::Curtain => crate::curtain::draw(&mut ui, st, &s.output, w, h),
                 SKind::CurtainBadge => crate::curtain::draw_badge(&mut ui, w, h),
+                SKind::Splash => crate::splash::draw(&mut ui, st, w, h),
             }
             if smooth && s.kind == SKind::Popup && !is_sidebar_popup && k < 0.999 && k > 0.02 {
                 let (ox0, oy0) = (ui.cv.ox, ui.cv.oy);
@@ -474,6 +479,14 @@ impl App {
                 } else {
                     Some(crate::sidebar::edit_input_rects(s.w, s.h))
                 };
+            } else if s.kind == SKind::Bar {
+                s.input = crate::bar::main_bar_input_rects(&st.set);
+            } else if let SKind::BarIsland(iid) = s.kind {
+                s.input = if crate::bar::is_island_empty(iid) {
+                    Some(vec![])
+                } else {
+                    None
+                };
             }
         }
         // тот же кадр, что уже у композитора (часы без секунд, датчики не сдвинулись): не отдавать —
@@ -531,6 +544,15 @@ impl App {
             surf.frame(&self.qh, surf.clone());
             s.frame_pending = true;
         }
+        if let SKind::BarIsland(iid) = s.kind {
+            if let Some((ax, ay)) = crate::bar::take_island_pos(iid) {
+                if (ax, ay) != s.margin && !s.closing {
+                    s.layer.set_margin(ay, 0, 0, ax);
+                    s.margin = (ax, ay);
+                    s.applied = (ax, ay);
+                }
+            }
+        }
         let _ = buffer.attach_to(&surf);
         s.layer.commit();
         // обои и шторка рисуются один раз: буфер у композитора, свой не держим
@@ -553,10 +575,31 @@ impl App {
             }
             return;
         }
+        if let SKind::BarIsland(iid) = s.kind {
+            if let Some(nw) = crate::bar::take_island_resize(iid) {
+                if (nw - s.w).abs() > 1 && !s.closing {
+                    let (ow, _) = self.output_size(&s.output);
+                    let clamped_x = s.margin.0.clamp(0, (ow - nw).max(0));
+                    if clamped_x != s.margin.0 {
+                        s.layer.set_margin(s.margin.1, 0, 0, clamped_x);
+                        s.margin.0 = clamped_x;
+                        s.applied.0 = clamped_x;
+                    }
+                    s.layer.set_size(nw as u32, s.h as u32);
+                    s.layer.commit();
+                }
+            }
+        }
         let curtain = (s.kind == SKind::Curtain).then(|| s.output.clone());
+        let is_splash = s.kind == SKind::Splash;
         self.surfs.insert(id, s);
         if let Some(out) = curtain {
             self.curtain_drawn(id, &out);
+        }
+        if is_splash && crate::splash::take_done() {
+            for sid in self.find(&SKind::Splash) {
+                self.destroy(sid);
+            }
         }
     }
 }

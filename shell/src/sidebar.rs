@@ -25,6 +25,7 @@ pub const ALL_MODULES: &[(&str, &str, &str)] = &[
     ("sliders", "Sliders", "Volume & brightness controls"),
     ("profiles", "Power Profiles", "Saver, Balanced & Performance"),
     ("stats", "System & GPU", "CPU, RAM, Intel iGPU & NVIDIA dGPU"),
+    ("usage", "App Usage", "Daily screen time & top used apps"),
     ("gallery", "Gallery", "Custom image showcase on default sidebar"),
     ("media", "Media Player", "Auto-collapsing track & playback"),
     ("notifs", "Notifications", "Scrollable notification history"),
@@ -590,7 +591,7 @@ pub fn gal_menu_toggle() {
 }
 
 pub fn palette_rect_y_h(total_h: i32) -> (i32, i32) {
-    let want = if gal_menu_open() { 640 } else { 460 };
+    let want = if gal_menu_open() { 676 } else { 496 };
     let ph = want.min((total_h - 32).max(360)).max(360);
     let max_y = (total_h - ph - 16).max(16);
     let y = SIDE_EDIT.with(|c| {
@@ -2617,6 +2618,7 @@ fn fixed_mod_height(st: &State, id: &str) -> i32 {
         "sliders" => 96,
         "profiles" => if st.prof.present { 46 } else { 0 },
         "stats" => 68,
+        "usage" => 156,
         "media" => if st.media.title.is_empty() { 0 } else { 72 },
         "footer" => footer_height(st),
         _ => 0,
@@ -3095,6 +3097,72 @@ fn draw_stats(ui: &mut Ui, st: &State, b: R, y: i32) -> i32 {
     );
     ui.zone(gpu_r, Act::Popup("gpuproc"), Cur::Pointer);
     y + 68
+}
+
+
+fn draw_usage(ui: &mut Ui, _st: &State, b: R, y: i32) -> i32 {
+    let t = ui.t;
+    let snap = crate::usage::snapshot(4);
+    let card_h = 144;
+    let card = R::new(b.x, y, b.w, card_h);
+    ui.cv.rounded_fill(card, 4, t.surface);
+    ui.cv.rounded_outline(card, 4, 1, t.border);
+
+    ui.cv.text_in(ui.f, PX, R::new(card.x + 12, card.y + 8, 96, 16), "APP USAGE", t.text_faint);
+    let total_txt = format!("Today {}", crate::usage::fmt_dur(snap.total_secs));
+    ui.cv.text_right(
+        ui.f,
+        PX,
+        R::new(card.x + 110, card.y + 8, (card.w - 150).max(60), 16),
+        &total_txt,
+        t.text_hi,
+    );
+
+    let rst_r = R::new(card.right() - 28, card.y + 6, 22, 20);
+    let rhov = ui.hover(rst_r);
+    ui.cv.rounded_fill(rst_r, 3, if rhov { t.surface_hi } else { t.surface });
+    ui.cv.icon("restore", rst_r.x + 4, rst_r.y + 3, 2, if rhov { t.red } else { t.text_dim });
+    ui.zone(rst_r, Act::SideUsageReset, Cur::Pointer);
+
+    ui.cv.fill(R::new(card.x + 10, card.y + 28, (card.w - 20).max(20), 1), t.border.alpha(0.55));
+
+    if snap.top.is_empty() {
+        ui.cv.text_in(
+            ui.f,
+            PX,
+            R::new(card.x + 12, card.y + 42, (card.w - 24).max(60), 20),
+            "Tracking focused apps...",
+            t.text_faint,
+        );
+        return y + card_h + 12;
+    }
+
+    let max_secs = snap.top.first().map(|x| x.1).unwrap_or(1).max(1);
+    let colors = [t.red, t.ember, t.ok, t.text_dim];
+    let mut ry = card.y + 34;
+    for (idx, (app_id, secs)) in snap.top.iter().enumerate() {
+        let name = crate::usage::pretty_name(app_id);
+        let dur = crate::usage::fmt_dur(*secs);
+        let active = *app_id == snap.active_app;
+        ui.app_icon(app_id, card.x + 12, ry + 1, 14, 1.0);
+        if active {
+            ui.cv.fill(R::new(card.x + 30, ry + 5, 5, 5), t.ok);
+        }
+        let tx = if active { card.x + 39 } else { card.x + 31 };
+        let tw = (card.w - (tx - card.x) - 66).max(40);
+        ui.cv.text_in(ui.f, PX, R::new(tx, ry, tw, 15), &name, if active { t.text_hi } else { t.text });
+        ui.cv.text_right(ui.f, PX, R::new(card.right() - 64, ry, 52, 15), &dur, t.text_dim);
+
+        let frac = (*secs as f32 / max_secs as f32).clamp(0.03, 1.0);
+        draw_mini_bar(
+            ui,
+            R::new(card.x + 12, ry + 17, (card.w - 24).max(30), 4),
+            frac,
+            colors[idx.min(colors.len() - 1)],
+        );
+        ry += 26;
+    }
+    y + card_h + 12
 }
 
 fn draw_media(ui: &mut Ui, st: &State, b: R, y: i32) -> i32 {
@@ -3669,6 +3737,7 @@ fn draw_page_body(ui: &mut Ui, st: &State, b: R, tab: u8, editing: bool, record_
                     gy
                 }
             }
+            "usage" => draw_usage(ui, st, b, y),
             "media" => draw_media(ui, st, b, y),
             "notifs" => draw_notifs(ui, st, b, y, notifs_h),
             _ => y,

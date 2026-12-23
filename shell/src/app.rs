@@ -64,6 +64,8 @@ pub enum SKind {
     Wall,
     Desktop,
     Bar,
+    Splash,
+    BarIsland(u32),
     Dim,
     Catcher,
     Modal,
@@ -932,15 +934,17 @@ impl App {
         self.surfs.iter().find(|(_, s)| &s.kind == k && s.output == out && !s.closing).map(|(i, _)| *i)
     }
     pub fn dirty(&mut self, k: &SKind) {
+        let also_islands = *k == SKind::Bar;
         for s in self.surfs.values_mut() {
-            if &s.kind == k {
+            if &s.kind == k || (also_islands && matches!(s.kind, SKind::BarIsland(_))) {
                 s.dirty = true;
             }
         }
     }
     pub fn dirty_where(&mut self, f: impl Fn(&SKind) -> bool) {
+        let also_islands = f(&SKind::Bar);
         for s in self.surfs.values_mut() {
-            if f(&s.kind) {
+            if f(&s.kind) || (also_islands && matches!(s.kind, SKind::BarIsland(_))) {
                 s.dirty = true;
             }
         }
@@ -1048,6 +1052,7 @@ impl App {
         self.sync_bar_outputs();
         // монитор сменил размер: ширина бара в процентах — от новой
         self.sync_bar();
+        self.sync_bar_islands();
         for n in self.output_names() {
             if self.find_on(&SKind::Desktop, &n).is_none() {
                 self.mk(SKind::Desktop, &n, Layer::Bottom, "yami-desktop", Anchor::all(), (0, 0), (0, 0, 0, 0), -1, KeyboardInteractivity::None);
@@ -1057,12 +1062,21 @@ impl App {
         self.sync_dock();
         self.sync_sidebar_edge();
         self.sync_lock_surfs();
+        self.sync_splash();
     }
 
     pub fn toggle_bar(&mut self) {
         self.st.bar_hidden = !self.st.bar_hidden;
         if self.st.bar_hidden {
             for id in self.find(&SKind::Bar) {
+                self.destroy(id);
+            }
+            let island_ids: Vec<u32> = self
+                .surfs
+                .iter()
+                .filter_map(|(sid, s)| matches!(s.kind, SKind::BarIsland(_)).then_some(*sid))
+                .collect();
+            for id in island_ids {
                 self.destroy(id);
             }
         }

@@ -80,7 +80,7 @@ impl App {
             }
             Act::Task(id) => match button {
                 RMB => {
-                    let (x, y) = if kind == Some(SKind::Bar) { self.bar_menu_at(&out, zone, ax, ay) } else { (ax - 20, ay + 2) };
+                    let (x, y) = if matches!(kind, Some(SKind::Bar | SKind::BarIsland(_))) { self.bar_menu_at(&out, zone, ax, ay) } else { (ax - 20, ay + 2) };
                     self.open_window_menu(id, &out, x, y)
                 }
                 MMB => self.st.niri.close_window(id),
@@ -212,6 +212,10 @@ impl App {
             Act::VolSlider | Act::MicSlider | Act::AppVol(_) | Act::CtlVol | Act::CtlBright | Act::SideVol | Act::SideBright | Act::SideNotifScroll | Act::SidePaletteDrag => {}
             Act::SideCaffeine => {
                 crate::sidebar::toggle_caffeine();
+                self.dirty(&SKind::Popup);
+            }
+            Act::SideUsageReset => {
+                crate::usage::reset();
                 self.dirty(&SKind::Popup);
             }
             Act::SideEditToggle => {
@@ -509,6 +513,27 @@ impl App {
                 }
             }
             Act::EditDone => self.set_editing(false),
+            Act::BarEditMod(m) => {
+                if double && button == LMB && self.st.editing {
+                    self.bar_detach_module(&m, ax - zone.w / 2);
+                }
+            }
+            Act::BarIslandMod(iid, m) => {
+                if button == RMB && self.st.editing {
+                    self.bar_island_reset_pad(iid);
+                } else if double && button == LMB && self.st.editing {
+                    self.bar_island_double_click(iid, &m);
+                }
+            }
+            Act::BarIslandDrag(iid) => {
+                if button == RMB && self.st.editing {
+                    self.bar_island_reset_pad(iid);
+                } else if double && button == LMB && self.st.editing {
+                    self.bar_island_join_to_main(iid);
+                }
+            }
+            Act::EditWidgets => self.set_edit_widgets_open(!crate::widgets::edit_widgets_open()),
+            Act::EditAddWidget(k) => self.add_desktop_widget(k),
             Act::EditSidebar => {
                 self.set_editing(false);
                 let out = self.focus_out();
@@ -624,6 +649,11 @@ impl App {
                 let cur = crate::prefs::settings_get_f32(&self.st.set, key);
                 let step = (to - from) / seg as f32;
                 self.slider_set(key, (cur + if up { step } else { -step }).clamp(from, to));
+            }
+            Act::BarIslandDrag(iid) | Act::BarIslandMod(iid, _) => {
+                if self.st.editing {
+                    self.bar_island_step_pad(iid, if up { 1 } else { -1 });
+                }
             }
             Act::SNum(k, _) => {
                 self.st.set.step_num(k, if up { 1 } else { -1 });

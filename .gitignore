@@ -3,3 +3,6 @@ shots/
 dist/
 *.bak
 target/
+
+*.bak-*
+*.bak

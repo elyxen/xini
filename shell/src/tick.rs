@@ -88,6 +88,18 @@ impl App {
             let hidden = self.st.game.fullscreen && self.output_names().iter().all(|n| *n == fo || !self.bar_on(n));
             self.st.sys.want_gpu = self.st.sys.has_gpu && self.uses("gpu") && !hidden;
             self.st.sys.sample();
+            let active_app = if self.st.locked {
+                None
+            } else {
+                self.st.niri.wins.iter().find(|w| w.focused).map(|w| {
+                    if !w.app_id.is_empty() {
+                        w.app_id.as_str()
+                    } else {
+                        w.title.as_str()
+                    }
+                })
+            };
+            crate::usage::tick(active_app);
             self.weather_tick();
             self.wall_park();
             self.bat_check();
@@ -158,6 +170,7 @@ impl App {
         }
         self.sidebar_tick();
         self.sync_sidebar_edge();
+        self.poll_zenith_wall_pick();
         self.disp_tick();
         if let Some((_, t)) = self.st.osd {
             if t.elapsed() > Duration::from_millis(1500) {

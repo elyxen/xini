@@ -15,7 +15,7 @@ pub enum MAct {
     Widget(u32, &'static str, String),
     WidgetDel(u32),
     Dock(&'static str, &'static str),
-    Desktop(&'static str, i32, i32),
+    Desktop(&'static str),
     SideCtx(&'static str),
 }
 
@@ -221,7 +221,7 @@ impl App {
                 self.st.set.widgets.retain(|w| w.id != id);
                 self.settings_changed();
             }
-            MAct::Desktop(op, mx, my) => {
+            MAct::Desktop(op) => {
                 match op {
                     "edit_desktop" => self.set_editing(!self.st.editing),
                     "term" => {
@@ -239,26 +239,6 @@ impl App {
                         self.dirty_where(|k| *k != SKind::Wall);
                     }
                     "settings" => self.toggle_modal(crate::app::Modal::Settings, false),
-                    k if k.starts_with("add:") => {
-                        let kind = &k[4..];
-                        let id = self.st.set.next_widget_id();
-                        let mut w = crate::config::Widget::new(id, kind);
-                        if kind == "net" {
-                            w.style = "line".into();
-                        }
-                        if kind == "media" {
-                            w.style = "bars".into();
-                        }
-                        if kind == "script" {
-                            w.source = crate::plugins::scripts().into_iter().next().unwrap_or_default();
-                        }
-                        w.x = mx.max(0);
-                        w.y = my.max(0);
-                        self.st.set.widgets.push(w);
-                        self.st.sel_widget = id;
-                        self.settings_changed();
-                        self.sync_widgets();
-                    }
                     _ => {}
                 }
             }
@@ -398,29 +378,17 @@ impl App {
 
     /// Windows-style right-click context menu on the empty desktop.
     pub fn open_desktop_menu(&mut self, out: &str, x: i32, y: i32) {
-        let add_subs = vec![
-            MItem::new("Clock", "grid", MAct::Desktop("add:clock", x, y)),
-            MItem::new("System Graph", "grid", MAct::Desktop("add:graph", x, y)),
-            MItem::new("Network", "wifi", MAct::Desktop("add:net", x, y)),
-            MItem::new("Music", "play", MAct::Desktop("add:media", x, y)),
-            MItem::new("Lyrics / Chibi", "play", MAct::Desktop("add:lyrics", x, y)),
-            MItem::new("Calendar", "grid", MAct::Desktop("add:cal", x, y)),
-            MItem::new("Weather", "cloud", MAct::Desktop("add:weather", x, y)),
-            MItem::new("Bluetooth", "bt", MAct::Desktop("add:bt", x, y)),
-            MItem::new("Script", "term", MAct::Desktop("add:script", x, y)),
-        ];
         let items = vec![
             MItem::new(
                 if self.st.editing { "Done Editing Desktop" } else { "Edit Desktop" },
                 "grid",
-                MAct::Desktop("edit_desktop", x, y),
+                MAct::Desktop("edit_desktop"),
             ),
-            MItem::sub("Add Widget", "plus", add_subs),
             MItem::sep(),
-            MItem::new("Open Terminal", "term", MAct::Desktop("term", x, y)),
-            MItem::new("Refresh", "restore", MAct::Desktop("refresh", x, y)),
+            MItem::new("Open Terminal", "term", MAct::Desktop("term")),
+            MItem::new("Refresh", "restore", MAct::Desktop("refresh")),
             MItem::sep(),
-            MItem::new("Personalize", "gear", MAct::Desktop("settings", x, y)),
+            MItem::new("Personalize", "gear", MAct::Desktop("settings")),
         ];
         self.open_menu(MenuState::new(out, x, y, "Desktop", items));
     }
