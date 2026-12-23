@@ -62,6 +62,7 @@ pub enum Modal {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SKind {
     Wall,
+    Desktop,
     Bar,
     Dim,
     Catcher,
@@ -207,6 +208,7 @@ pub enum Msg {
     WallsAsked(bool, Option<String>, bool),
     /// папка обоев из окна выбора, открытого из настроек (None — отменили)
     WallDir(Option<String>),
+    SideGalleryPicked(usize, Vec<String>),
     /// мониторы, где обои рисует skwd-paper (skwd.rs, слои niri)
     SkwdLayers(Vec<String>),
     /// проверка обновлений (update.rs)
@@ -1046,6 +1048,11 @@ impl App {
         self.sync_bar_outputs();
         // монитор сменил размер: ширина бара в процентах — от новой
         self.sync_bar();
+        for n in self.output_names() {
+            if self.find_on(&SKind::Desktop, &n).is_none() {
+                self.mk(SKind::Desktop, &n, Layer::Bottom, "yami-desktop", Anchor::all(), (0, 0), (0, 0, 0, 0), -1, KeyboardInteractivity::None);
+            }
+        }
         self.sync_widgets();
         self.sync_dock();
         self.sync_sidebar_edge();

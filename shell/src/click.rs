@@ -209,15 +209,79 @@ impl App {
             Act::CalMonth(d) => {
                 self.st.cal_month = if d == 0 { 0 } else { self.st.cal_month + d };
             }
-            Act::VolSlider | Act::MicSlider | Act::AppVol(_) | Act::CtlVol | Act::CtlBright | Act::SideVol | Act::SideBright | Act::SideNotifScroll | Act::SideDrag => {}
+            Act::VolSlider | Act::MicSlider | Act::AppVol(_) | Act::CtlVol | Act::CtlBright | Act::SideVol | Act::SideBright | Act::SideNotifScroll | Act::SidePaletteDrag => {}
             Act::SideCaffeine => {
                 crate::sidebar::toggle_caffeine();
                 self.dirty(&SKind::Popup);
+            }
+            Act::SideEditToggle => {
+                crate::sidebar::edit_toggle();
+                self.resize_popup();
+                self.dirty(&SKind::Popup);
+            }
+            Act::SideGalMenuToggle => {
+                crate::sidebar::gal_menu_toggle();
+                self.dirty(&SKind::Popup);
+            }
+            Act::SideGalAddPage(page) => {
+                self.side_gallery_add_to_page(page);
+            }
+            Act::SideGalDel(slot) => {
+                self.side_gallery_remove_slot(slot);
+            }
+            Act::SideBg | Act::SideDrag => {
+                if button == RMB {
+                    let (mx, my) = match self.ptr {
+                        Some((p, px, py)) if p == sid => {
+                            let (sx, sy) = self.surfs.get(&sid).map(|s| s.applied).unwrap_or((0, 0));
+                            (sx + px.round() as i32, sy + py.round() as i32)
+                        }
+                        _ => (ax, ay),
+                    };
+                    self.open_sidebar_menu(&out, mx, my);
+                }
+            }
+            Act::SideEditDrag(id) => {
+                if button == RMB {
+                    let (mx, my) = match self.ptr {
+                        Some((p, px, py)) if p == sid => {
+                            let (sx, sy) = self.surfs.get(&sid).map(|s| s.applied).unwrap_or((0, 0));
+                            (sx + px.round() as i32, sy + py.round() as i32)
+                        }
+                        _ => (ax, ay),
+                    };
+                    self.open_sidebar_menu(&out, mx, my);
+                } else {
+                    self.side_mod_toggle(id);
+                }
+            }
+            Act::SideGalleryPreset(slot, preset) => {
+                self.side_gallery_apply_preset(slot, preset);
             }
             Act::SideControlsToggle => {
                 crate::sidebar::toggle_controls();
                 self.dirty(&SKind::Popup);
             }
+            Act::SideTab(tab) => {
+                crate::sidebar::set_tab(tab);
+                self.dirty(&SKind::Popup);
+            }
+            Act::SideGalleryAdd(slot) => self.side_gallery_pick(slot, false),
+            Act::SideGalleryAddDir(slot) => self.side_gallery_pick(slot, true),
+            Act::SideGalleryStep(slot, step) => self.side_gallery_step(slot, step),
+            Act::SideGalleryDel(slot) => self.side_gallery_del(slot),
+            Act::SideGalleryFit(slot) => {
+                if let Some(f) = crate::sidebar::gallery_fit_mut(&mut self.st.set, slot) {
+                    *f = !*f;
+                    self.settings_changed();
+                    self.dirty(&SKind::Popup);
+                }
+            }
+            Act::SidePageScroll => {}
+            Act::SideGalleryAdjust(slot) => self.side_gallery_adjust_toggle(slot),
+            Act::SideGalleryResetFocus(slot) => self.side_gallery_reset_focus(slot),
+            Act::SideGalleryEnablePage(page) => self.side_gallery_enable_on_page(page),
+            Act::SideGalleryScroll(_) => {}
             Act::SideShot => self.ipc("screenshot area"),
             Act::GameModeToggle => self.toggle_game_mode(),
             Act::DnsSet(id) => {
@@ -445,6 +509,16 @@ impl App {
                 }
             }
             Act::EditDone => self.set_editing(false),
+            Act::EditSidebar => {
+                self.set_editing(false);
+                let out = self.focus_out();
+                if !self.st.popup_is("sidebar") {
+                    self.open_popup("sidebar", &out, (0, 0));
+                }
+                crate::sidebar::set_edit_mode(true);
+                self.resize_popup();
+                self.dirty(&SKind::Popup);
+            }
             Act::LockField => {}
             Act::Prof(p) => self.prof_set(p),
             Act::Disp(_) | Act::DispSel(_) | Act::DispDrag(_) => self.disp_click(&a),
@@ -492,6 +566,25 @@ impl App {
             Act::SideNotifScroll | Act::NotifClick(_) | Act::NotifDel(_) => {
                 crate::sidebar::notif_wheel(d, self.st.notifs.history.len());
                 self.dirty(&SKind::Popup);
+            }
+            Act::SidePageScroll | Act::SideGalleryEnablePage(_) => {
+                crate::sidebar::page_wheel(d);
+                self.dirty(&SKind::Popup);
+            }
+            Act::SideGalleryScroll(slot)
+            | Act::SideGalleryStep(slot, _)
+            | Act::SideGalleryFit(slot)
+            | Act::SideGalleryAdjust(slot)
+            | Act::SideGalleryResetFocus(slot)
+            | Act::SideGalleryAdd(slot)
+            | Act::SideGalleryAddDir(slot)
+            | Act::SideGalleryDel(slot) => {
+                if crate::sidebar::page_is_scrollable() && !crate::sidebar::gallery_is_adjusting(slot) {
+                    crate::sidebar::page_wheel(d);
+                    self.dirty(&SKind::Popup);
+                } else if !crate::sidebar::gallery_is_adjusting(slot) {
+                    self.side_gallery_step(slot, if up { -1 } else { 1 });
+                }
             }
             Act::CalMonth(_) | Act::Popup("cal") => {
                 self.st.cal_month += if up { -1 } else { 1 };

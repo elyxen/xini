@@ -15,6 +15,8 @@ pub enum MAct {
     Widget(u32, &'static str, String),
     WidgetDel(u32),
     Dock(&'static str, &'static str),
+    Desktop(&'static str, i32, i32),
+    SideCtx(&'static str),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -87,7 +89,7 @@ pub fn size(m: &MenuState, f: &mut Fonts) -> (i32, i32) {
     for r in &rows {
         h += if r.sep { 7 } else { 22 };
     }
-    (w.min(420) + 4, h + 4)
+    (w.min(420) + 4, h + 12)
 }
 
 pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
@@ -183,9 +185,10 @@ impl App {
     fn resize_menu(&mut self) {
         let Some(m) = &self.st.menu else { return };
         let (w, h) = size(m, &mut self.res.fonts);
+        let rise = crate::render::rise_of(&SKind::Menu, &self.st.set);
         for s in self.surfs.values_mut() {
             if s.kind == SKind::Menu && !s.closing {
-                s.layer.set_size(w as u32, (h + 4) as u32);
+                s.layer.set_size(w as u32, (h + rise) as u32);
                 s.layer.commit();
                 s.dirty = true;
             }
@@ -217,6 +220,67 @@ impl App {
             MAct::WidgetDel(id) => {
                 self.st.set.widgets.retain(|w| w.id != id);
                 self.settings_changed();
+            }
+            MAct::Desktop(op, mx, my) => {
+                match op {
+                    "edit_desktop" => self.set_editing(!self.st.editing),
+                    "term" => {
+                        for term in ["ghostty", "kitty", "alacritty", "foot", "wezterm"] {
+                            if crate::proc::have(term) {
+                                App::spawn(&[term.into()]);
+                                break;
+                            }
+                        }
+                    }
+                    "refresh" => {
+                        self.sync_wall();
+                        self.sync_widgets();
+                        self.sync_bar();
+                        self.dirty_where(|k| *k != SKind::Wall);
+                    }
+                    "settings" => self.toggle_modal(crate::app::Modal::Settings, false),
+                    k if k.starts_with("add:") => {
+                        let kind = &k[4..];
+                        let id = self.st.set.next_widget_id();
+                        let mut w = crate::config::Widget::new(id, kind);
+                        if kind == "net" {
+                            w.style = "line".into();
+                        }
+                        if kind == "media" {
+                            w.style = "bars".into();
+                        }
+                        if kind == "script" {
+                            w.source = crate::plugins::scripts().into_iter().next().unwrap_or_default();
+                        }
+                        w.x = mx.max(0);
+                        w.y = my.max(0);
+                        self.st.set.widgets.push(w);
+                        self.st.sel_widget = id;
+                        self.settings_changed();
+                        self.sync_widgets();
+                    }
+                    _ => {}
+                }
+            }
+            MAct::SideCtx(op) => {
+                match op {
+                    "edit" => {
+                        crate::sidebar::edit_toggle();
+                        self.resize_popup();
+                        self.dirty(&SKind::Popup);
+                    }
+                    "add_gallery" => {
+                        self.side_gallery_enable_on_page(crate::sidebar::active_tab());
+                    }
+                    "edit_desktop" => {
+                        self.close_popup();
+                        self.set_editing(!self.st.editing);
+                    }
+                    "settings" => {
+                        self.toggle_modal(crate::app::Modal::Settings, false);
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -330,5 +394,51 @@ impl App {
         });
         let title = self.st.tray.iter().find(|t| t.service == svc).map(|t| t.title.clone()).unwrap_or_default();
         self.open_menu(MenuState::new(&out, x, y, &title, items));
+    }
+
+    /// Windows-style right-click context menu on the empty desktop.
+    pub fn open_desktop_menu(&mut self, out: &str, x: i32, y: i32) {
+        let add_subs = vec![
+            MItem::new("Clock", "grid", MAct::Desktop("add:clock", x, y)),
+            MItem::new("System Graph", "grid", MAct::Desktop("add:graph", x, y)),
+            MItem::new("Network", "wifi", MAct::Desktop("add:net", x, y)),
+            MItem::new("Music", "play", MAct::Desktop("add:media", x, y)),
+            MItem::new("Lyrics / Chibi", "play", MAct::Desktop("add:lyrics", x, y)),
+            MItem::new("Calendar", "grid", MAct::Desktop("add:cal", x, y)),
+            MItem::new("Weather", "cloud", MAct::Desktop("add:weather", x, y)),
+            MItem::new("Bluetooth", "bt", MAct::Desktop("add:bt", x, y)),
+            MItem::new("Script", "term", MAct::Desktop("add:script", x, y)),
+        ];
+        let items = vec![
+            MItem::new(
+                if self.st.editing { "Done Editing Desktop" } else { "Edit Desktop" },
+                "grid",
+                MAct::Desktop("edit_desktop", x, y),
+            ),
+            MItem::sub("Add Widget", "plus", add_subs),
+            MItem::sep(),
+            MItem::new("Open Terminal", "term", MAct::Desktop("term", x, y)),
+            MItem::new("Refresh", "restore", MAct::Desktop("refresh", x, y)),
+            MItem::sep(),
+            MItem::new("Personalize", "gear", MAct::Desktop("settings", x, y)),
+        ];
+        self.open_menu(MenuState::new(out, x, y, "Desktop", items));
+    }
+
+    /// Right-click context menu inside the sidebar (no header pen icon needed).
+    pub fn open_sidebar_menu(&mut self, out: &str, x: i32, y: i32) {
+        let editing = crate::sidebar::edit_mode();
+        let tab = crate::sidebar::active_tab() + 1;
+        let items = vec![
+            MItem::new(
+                if editing { "Done Editing Sidebar" } else { "Edit Sidebar" },
+                if editing { "check" } else { "grid" },
+                MAct::SideCtx("edit"),
+            ),
+            MItem::sep(),
+            MItem::new("Edit Desktop", "grid", MAct::SideCtx("edit_desktop")),
+            MItem::new("Settings", "gear", MAct::SideCtx("settings")),
+        ];
+        self.open_menu(MenuState::new(out, x, y, &format!("Sidebar · P{tab}"), items));
     }
 }

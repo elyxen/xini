@@ -124,7 +124,16 @@ impl App {
                 // сигналы BlueZ не знают, что идёт сопряжение: его состояние держим до ответа
                 if !b.op {
                     b.msg = std::mem::take(&mut self.st.bt.msg);
-                    b.busy = std::mem::take(&mut self.st.bt.busy);
+                    let busy_path = std::mem::take(&mut self.st.bt.busy);
+                    if !busy_path.is_empty() {
+                        let was_conn = self.st.bt.devices.iter().find(|d| d.path == busy_path).map(|d| d.connected);
+                        let now_conn = b.devices.iter().find(|d| d.path == busy_path).map(|d| d.connected);
+                        if was_conn == now_conn {
+                            b.busy = busy_path;
+                        } else {
+                            crate::net::bt_clear_op();
+                        }
+                    }
                 }
                 self.bt_turned_on(&b);
                 self.st.bt = b;
@@ -222,6 +231,7 @@ impl App {
             Msg::WallThumb(gen, i, img) => self.walls_thumb(gen, i, img),
             Msg::WallsAsked(folder, got, back) => self.walls_asked(folder, got, back),
             Msg::WallDir(got) => self.wall_dir_picked(got),
+            Msg::SideGalleryPicked(slot, paths) => self.side_gallery_picked(slot, paths),
             Msg::SkwdLayers(drawn) => self.skwd_layers(drawn),
             Msg::Curtain(n, imgs) => self.curtain_ready(n, imgs),
             Msg::Theme => {

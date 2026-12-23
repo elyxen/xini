@@ -954,6 +954,11 @@ impl App {
             Act::SSideModReset => {
                 s.sidebar_modules = crate::sidebar::default_module_ids();
                 s.sidebar_hidden.clear();
+                s.sidebar_page_modules = [
+                    crate::sidebar::default_page_modules(0),
+                    crate::sidebar::default_page_modules(1),
+                    crate::sidebar::default_page_modules(2),
+                ];
                 self.settings_changed();
             }
             Act::SSideGalAdd(page) => {

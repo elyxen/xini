@@ -386,6 +386,7 @@ pub struct Settings {
     pub sidebar_gallery3_idx: usize,
     pub sidebar_gallery3_fit: bool,
     pub sidebar_galleries: Vec<SidebarGallery>,
+    pub sidebar_page_modules: [Vec<String>; 3],
     pub dock_pins: Vec<String>,
 
     // курсор: yami (пиксельный в палитре) | system
@@ -769,6 +770,11 @@ impl Default for Settings {
             sidebar_gallery3_idx: 0,
             sidebar_gallery3_fit: false,
             sidebar_galleries: vec![SidebarGallery::default()],
+            sidebar_page_modules: [
+                crate::sidebar::default_page_modules(0),
+                crate::sidebar::default_page_modules(1),
+                crate::sidebar::default_page_modules(2),
+            ],
             cursor: "yami".into(),
             cursor_size: 24,
             font_size: 0,
@@ -879,6 +885,18 @@ impl Settings {
                         });
                     }
                     s.sidebar_galleries = v;
+                }
+                if !t.contains("\"sidebarPageModules\"") {
+                    let p0: Vec<String> = crate::sidebar::ordered_modules(&s)
+                        .into_iter()
+                        .filter(|id| !s.sidebar_hidden.iter().any(|h| h == id))
+                        .map(|id| id.to_string())
+                        .collect();
+                    s.sidebar_page_modules = [
+                        if p0.is_empty() { crate::sidebar::default_page_modules(0) } else { p0 },
+                        crate::sidebar::default_page_modules(1),
+                        crate::sidebar::default_page_modules(2),
+                    ];
                 }
                 s.sanitize();
                 s

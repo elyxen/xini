@@ -4044,10 +4044,14 @@ pub fn draw_desktop_lyrics(ui: &mut Ui, st: &State, outer_r: R, accent: C, frame
     }
 
     if framed {
-        ui.cv.pxbox(
-            outer_r,
-            &BoxStyle::new(ui.t.surface.alpha(0.76 * vis), ui.t.border.alpha(0.78 * vis)),
-        );
+        let old_shade = ui.cv.shade;
+        ui.cv.shade = old_shade.fade(vis);
+        let mut bs = BoxStyle::new(ui.t.glass_bg().fade(vis), ui.t.border.fade(vis));
+        if vis >= 0.20 {
+            bs = bs.shadow(4);
+        }
+        ui.cv.pxbox(outer_r, &bs);
+        ui.cv.shade = old_shade;
     }
     let r = outer_r.inset(if framed { 16 } else { 8 });
 

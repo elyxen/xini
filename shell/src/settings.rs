@@ -1905,7 +1905,7 @@ fn draw_modern(ui: &mut Ui, st: &State, w: i32, h: i32) {
     } else {
         (tb.draw)(ui, st, R::new(body.x, body.y - off, body.w, body.h));
     }
-    let bot_pad = if is_home { 0 } else { 18 };
+    let bot_pad = if is_home { 0 } else { 26 };
     let full = if !is_home && tb.own_scroll { body.h } else { ui.cv.reach.saturating_add(off + bot_pad - body.y).max(body.h) };
     ui.cv.ox = prev_ox;
     ui.cv.opacity = prev_op;
@@ -2724,11 +2724,12 @@ fn draw_modern(ui: &mut Ui, st: &State, w: i32, h: i32) {
 impl App {
     /// колесо над вкладкой: листать, если есть куда (true — пролистали)
     pub fn settings_scroll(&mut self, d: i32) -> bool {
+        let rise = crate::render::rise_of(&SKind::Modal, &self.st.set);
         let (w, h) = self
             .surfs
             .values()
-            .find(|s| s.kind == SKind::Modal && !s.closing && s.w > 0 && s.h > 12)
-            .map(|s| (s.w, s.h - 12))
+            .find(|s| s.kind == SKind::Modal && !s.closing && s.w > 0 && s.h > rise)
+            .map(|s| (s.w, s.h - rise))
             .unwrap_or_else(|| size_for(&self.st.set));
         let show_subtabs = self.st.set.settings_tabs_mode == "inline" && self.st.stab != "home";
         let (view, own) = match &self.st.welcome {
@@ -2955,7 +2956,8 @@ impl App {
     /// Collect all focusable cards/controls currently rendered on the Settings modal surface.
     fn settings_kbd_zones(&self) -> (Vec<(R, Act)>, i32, i32) {
         if let Some(s) = self.surfs.values().find(|s| s.kind == SKind::Modal && !s.closing) {
-            (focusable_zones(&s.zones), s.w, (s.h - 12).max(320))
+            let rise = crate::render::rise_of(&SKind::Modal, &self.st.set);
+            (focusable_zones(&s.zones), s.w, (s.h - rise).max(320))
         } else {
             let (w, h) = size_for(&self.st.set);
             (vec![], w, h)
@@ -3392,11 +3394,12 @@ impl App {
         self.settings_click(&Act::STab(target_tab));
 
         if is_control {
+            let rise = crate::render::rise_of(&SKind::Modal, &self.st.set);
             let (w, h) = self
                 .surfs
                 .values()
-                .find(|s| s.kind == SKind::Modal && !s.closing && s.w > 0 && s.h > 12)
-                .map(|s| (s.w, s.h - 12))
+                .find(|s| s.kind == SKind::Modal && !s.closing && s.w > 0 && s.h > rise)
+                .map(|s| (s.w, s.h - rise))
                 .unwrap_or_else(|| size_for(&self.st.set));
             let show_subtabs = self.st.set.settings_tabs_mode == "inline" && target_tab != "home";
             let view_h = body_rect_for(&self.st.set, w, h, SIDE_W, show_subtabs, 0).h;

@@ -129,6 +129,29 @@ pub enum Act {
     SideBright,
     SideCaffeine,
     SideControlsToggle,
+    SideEditToggle,
+    SideEditDrag(&'static str),
+    SidePaletteDrag,
+    SideBg,
+    SideGalMenuToggle,
+    SideGalAddPage(u8),
+    SideGalDel(usize),
+    SideGalleryPreset(usize, u8),
+    SideTab(u8),
+    SideGalleryAdd(usize),
+    SideGalleryAddDir(usize),
+    SideGalleryStep(usize, i32),
+    SideGalleryDel(usize),
+    SideGalleryFit(usize),
+    SideGalleryAdjust(usize),
+    SideGalleryResetFocus(usize),
+    SideGalleryScroll(usize),
+    SideGalleryEnablePage(u8),
+    SSideGalPage(usize, u8),
+    SSideGalClear(usize),
+    SSideGalAdd(u8),
+    SSideGalDel(usize),
+    SidePageScroll,
     GameModeToggle,
     DnsSet(&'static str),
     GpuModeSet(&'static str),
@@ -229,6 +252,7 @@ pub enum Act {
     WDrag(u32),
     WMenu(u32),
     EditDone,
+    EditSidebar,
     DockItem(usize),
     DockLauncher,
     DockTrash,
@@ -249,7 +273,7 @@ pub enum Act {
 
 impl Act {
     pub fn is_drag(&self) -> bool {
-        matches!(self, Act::SSlider(..) | Act::VolSlider | Act::CtlVol | Act::CtlBright | Act::SideVol | Act::SideBright | Act::SideDrag | Act::MicSlider | Act::AppVol(_) | Act::MediaSeek | Act::TDrag(_) | Act::TSize(_) | Act::MDrag | Act::WDrag(_) | Act::DispDrag(_) | Act::SModDrag(..) | Act::SModNew(_) | Act::LFloat(_) | Act::LFolderApp(_))
+        matches!(self, Act::SSlider(..) | Act::VolSlider | Act::CtlVol | Act::CtlBright | Act::SideVol | Act::SideBright | Act::SideDrag | Act::SideEditDrag(_) | Act::SidePaletteDrag | Act::SideGalleryScroll(_) | Act::MicSlider | Act::AppVol(_) | Act::MediaSeek | Act::TDrag(_) | Act::TSize(_) | Act::MDrag | Act::WDrag(_) | Act::DispDrag(_) | Act::SModDrag(..) | Act::SModNew(_) | Act::LFloat(_) | Act::LFolderApp(_))
     }
 }
 

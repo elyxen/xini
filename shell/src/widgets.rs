@@ -438,7 +438,6 @@ fn draw_widget(ui: &mut Ui, st: &State, w: &Widget, sw: i32, sh: i32) {
     let phase = st.sys_phase();
     match w.kind.as_str() {
         "lyrics" => {
-            ui.zone(r, Act::WDrag(id), Cur::Default);
             crate::xini_sound::draw_desktop_lyrics(ui, st, r, c, w.frame, w.label);
         }
         "clock" => {
@@ -683,7 +682,7 @@ pub fn days_in_month(y: i32, m: u32) -> u32 {
 }
 
 /// ширина панели расстановки
-pub const EDITBAR_W: i32 = 640;
+pub const EDITBAR_W: i32 = 760;
 
 pub fn draw_editbar(ui: &mut Ui, _st: &State, w: i32, _h: i32) {
     let t = ui.t;
@@ -692,7 +691,7 @@ pub fn draw_editbar(ui: &mut Ui, _st: &State, w: i32, _h: i32) {
     ui.zone(r, Act::Block, Cur::Default);
     ui.cv.icon("grid", 12, 13, 2, t.red);
     let mut x = r.right() - 6;
-    for (label, icon, act, tone) in [("готово", "check", Act::EditDone, Tone::Primary), ("виджеты", "gear", Act::SEdit, Tone::Plain)] {
+    for (label, icon, act, tone) in [("готово", "check", Act::EditDone, Tone::Primary), ("виджеты", "gear", Act::SEdit, Tone::Plain), ("sidebar", "grid", Act::EditSidebar, Tone::Plain)] {
         let bw = ui.w(PX, label) + 34;
         x -= bw;
         ui.button(R::new(x, 8, bw, 24), label, icon, tone, false, true, act);
@@ -901,7 +900,8 @@ impl App {
             }
             if self.find(&SKind::EditBar).is_empty() {
                 let top = self.bar_bottom(&out) + 12;
-                self.mk(SKind::EditBar, &out, Layer::Overlay, "yami-menu", Anchor::TOP, (EDITBAR_W, 52), (top, 0, 0, 0), -1, KeyboardInteractivity::Exclusive);
+                let rise = crate::render::rise_of(&SKind::EditBar, &self.st.set);
+                self.mk(SKind::EditBar, &out, Layer::Overlay, "yami-menu", Anchor::TOP, (EDITBAR_W, 48 + rise), (top, 0, 0, 0), -1, KeyboardInteractivity::Exclusive);
             }
         } else {
             self.close_kind(&SKind::EditBar);

@@ -620,7 +620,7 @@ fn sysfs_bt_batteries() -> HashMap<String, u8> {
     by_mac
 }
 
-// ── Native Rust Sony MDR v1/v2 RFCOMM battery reader (L2CAP SDP + Init Handshake, zero new crates) ──
+// ── Native Rust Sony MDR v1/v2 RFCOMM battery reader (async, full SDP + retry, zero blocking) ──
 const AF_BLUETOOTH: libc::c_int = 31;
 const BTPROTO_L2CAP: libc::c_int = 0;
 const BTPROTO_RFCOMM: libc::c_int = 3;
@@ -632,6 +632,7 @@ const SONY_MDR_V1_UUIDS: [&str; 2] = [
     "96cc203e-5068-46ad-b32d-e316f5e069ba",
     "96cc203e-50f8-4944-9c22-edcb48f6216f",
 ];
+const GATT_BAT_LEVEL_UUID: &str = "00002a19-0000-1000-8000-00805f9b34fb";
 
 #[repr(C)]
 struct SockAddrRc {
@@ -661,11 +662,49 @@ impl Drop for BtFd {
     }
 }
 
-static SONY_BAT_CACHE: OnceLock<std::sync::Mutex<HashMap<String, (Option<u8>, u8, std::time::Instant)>>> =
-    OnceLock::new();
+struct SonyBatEntry {
+    pct: Option<u8>,
+    ch: u8,
+    at: std::time::Instant,
+    in_flight: bool,
+}
 
-fn sony_bat_cache() -> &'static std::sync::Mutex<HashMap<String, (Option<u8>, u8, std::time::Instant)>> {
+static SONY_BAT_CACHE: OnceLock<std::sync::Mutex<HashMap<String, SonyBatEntry>>> = OnceLock::new();
+static BT_TX: OnceLock<Sender<Msg>> = OnceLock::new();
+static BT_OP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn bt_clear_op() {
+    BT_OP_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn sony_bat_cache() -> &'static std::sync::Mutex<HashMap<String, SonyBatEntry>> {
     SONY_BAT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn bt_is_probing(path: &str) -> bool {
+    let Some(mac) = bt_norm_mac(path) else { return false };
+    sony_bat_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&mac).map(|e| e.in_flight && e.pct.is_none()))
+        .unwrap_or(false)
+}
+
+fn strip_le_prefix(name: &str) -> Option<&str> {
+    let t = name.trim();
+    if t.len() > 3 {
+        let b = t.as_bytes();
+        if (b[0] == b'L' || b[0] == b'l')
+            && (b[1] == b'E' || b[1] == b'e')
+            && matches!(b[2], b'_' | b'-' | b' ')
+        {
+            let rest = t[3..].trim();
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
+    }
+    None
 }
 
 fn bt_mac_to_bdaddr(norm_mac: &str) -> Option<[u8; 6]> {
@@ -675,7 +714,6 @@ fn bt_mac_to_bdaddr(norm_mac: &str) -> Option<[u8; 6]> {
     let mut out = [0u8; 6];
     for i in 0..6 {
         let byte = u8::from_str_radix(&norm_mac[i * 2..i * 2 + 2], 16).ok()?;
-        // Linux BlueZ `bdaddr_t` is LSB-first (reversed MAC byte order)
         out[5 - i] = byte;
     }
     Some(out)
@@ -693,8 +731,6 @@ fn uuid_str_to_bytes(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// Resolve the exact RFCOMM channel for a 128-bit UUID via pure-Rust L2CAP SDP (PSM 1).
-/// Needs zero root and zero `sdptool`.
 fn sdp_resolve_rfcomm_channel(bdaddr: [u8; 6], uuid: [u8; 16]) -> Option<u8> {
     let fd = unsafe {
         libc::socket(
@@ -750,7 +786,6 @@ fn sdp_resolve_rfcomm_channel(bdaddr: [u8; 6], uuid: [u8; 16]) -> Option<u8> {
         }
     }
 
-    // SDP ServiceSearchAttributeRequest (PDU 0x06) for 128-bit UUID, Attribute 0x0004 (ProtocolDescriptorList)
     let mut pdu = Vec::with_capacity(32);
     pdu.extend_from_slice(&[0x06, 0x00, 0x01, 0x00, 0x1B, 0x35, 0x11, 0x1C]);
     pdu.extend_from_slice(&uuid);
@@ -776,7 +811,6 @@ fn sdp_resolve_rfcomm_channel(bdaddr: [u8; 6], uuid: [u8; 16]) -> Option<u8> {
     if slice[0] != 0x07 {
         return None;
     }
-    // Find UUID16 RFCOMM (0x19, 0x00, 0x03) followed by uint8 channel (0x08, ch)
     for i in 7..slice.len().saturating_sub(4) {
         if slice[i] == 0x19 && slice[i + 1] == 0x00 && slice[i + 2] == 0x03 && slice[i + 3] == 0x08 {
             let ch = slice[i + 4];
@@ -940,12 +974,8 @@ fn mdr_parse_battery(payload: &[u8]) -> Option<u8> {
         return None;
     }
     match payload[0] {
-        // V2: POWER_RET_STATUS (0x23) / POWER_NTFY_STATUS (0x25)
-        // V1: COMMON_RET_BATTERY_LEVEL (0x11) / COMMON_NTFY_BATTERY_LEVEL (0x13)
         0x23 | 0x25 | 0x11 | 0x13 => match payload[1] {
-            // Single battery (WH-CH720N, WH-1000XM5/XM6, ULT WEAR, WH-XB910N, etc.)
             0x00 | 0x01 | 0x08 | 0x0A => (payload[2] <= 100).then_some(payload[2]),
-            // Dual earbuds (left at [2], right at [4]): report minimum active earbud %
             0x02 | 0x0B if payload.len() >= 5 => {
                 let l = (payload[2] > 0 && payload[2] <= 100).then_some(payload[2]);
                 let r = (payload[4] > 0 && payload[4] <= 100).then_some(payload[4]);
@@ -961,8 +991,6 @@ fn mdr_parse_battery(payload: &[u8]) -> Option<u8> {
     }
 }
 
-/// Send one MDR command using Stop-and-Wait ARQ (`tx_seq` tracked from headset ACK `0x01`),
-/// ACKing every incoming DATA_MDR frame immediately. Returns `Some(pct)` if a battery reply arrives.
 fn mdr_exchange(
     fd: libc::c_int,
     rx: &mut Vec<u8>,
@@ -1028,13 +1056,11 @@ fn sony_query_on_channel(bdaddr: [u8; 6], channel: u8, proto: u8) -> Option<u8> 
     let mut rx = Vec::with_capacity(512);
     let mut tx_seq = 0u8;
 
-    // 1. Required Sony MDR Init handshake: CONNECT_GET_PROTOCOL_INFO [0x00, 0x00] -> [0x01, ...]
     let (early_bat, _) = mdr_exchange(sock.0, &mut rx, &mut tx_seq, 0x0C, &[0x00, 0x00], Some(0x01), 900);
     if early_bat.is_some() {
         return early_bat;
     }
 
-    // 2. Battery inquiry (NEVER send 0x22 to V1 devices — 0x22 is POWER_OFF on V1!)
     let queries: &[(u8, &[u8])] = if proto == 2 {
         &[
             (0x0C, &[0x22, 0x00]),
@@ -1052,35 +1078,18 @@ fn sony_query_on_channel(bdaddr: [u8; 6], channel: u8, proto: u8) -> Option<u8> 
             return bat;
         }
         if !alive {
-            // Connection dropped or unresponsive on this channel
             break;
         }
     }
     None
 }
 
-/// Query Sony MDR v1/v2 battery directly over Linux Bluetooth RFCOMM (L2CAP SDP channel lookup
-/// + Init handshake + Stop-and-Wait ARQ; 0% idle CPU, 45s cache on success / 6s retry on miss).
-fn sony_mdr_battery(norm_mac: &str, proto: u8, uuid_str: &str) -> Option<u8> {
-    if proto == 0 {
-        return None;
-    }
-    let mut cached_ch = 0u8;
-    if let Ok(g) = sony_bat_cache().lock() {
-        if let Some(&(pct, ch, at)) = g.get(norm_mac) {
-            let ttl = if pct.is_some() { 45 } else { 6 };
-            if at.elapsed().as_secs() < ttl {
-                return pct;
-            }
-            cached_ch = ch;
-        }
-    }
-    let bdaddr = bt_mac_to_bdaddr(norm_mac)?;
+fn sony_probe_once(bdaddr: [u8; 6], cached_ch: u8, uuid_s: &str, proto: u8) -> (Option<u8>, u8) {
     let mut channels = Vec::with_capacity(8);
     if cached_ch > 0 {
         channels.push(cached_ch);
-    } else if let Some(uuid_bytes) = uuid_str_to_bytes(uuid_str) {
-        if let Some(sdp_ch) = sdp_resolve_rfcomm_channel(bdaddr, uuid_bytes) {
+    } else if let Some(ub) = uuid_str_to_bytes(uuid_s) {
+        if let Some(sdp_ch) = sdp_resolve_rfcomm_channel(bdaddr, ub) {
             channels.push(sdp_ch);
         }
     }
@@ -1089,22 +1098,82 @@ fn sony_mdr_battery(norm_mac: &str, proto: u8, uuid_str: &str) -> Option<u8> {
             channels.push(c);
         }
     }
-    let mut found = None;
-    let mut used_ch = cached_ch;
     for ch in channels {
         if let Some(pct) = sony_query_on_channel(bdaddr, ch, proto) {
-            found = Some(pct);
-            used_ch = ch;
-            break;
+            return (Some(pct), ch);
         }
     }
-    if found.is_none() {
-        eprintln!("yami-shell bt: sony_mdr_battery mac={norm_mac} proto={proto} uuid={uuid_str} ch={used_ch} -> None");
+    (None, cached_ch)
+}
+
+/// Instant non-blocking cache lookup for Sony MDR v1/v2 battery.
+/// Runs full SDP + RFCOMM handshake (with 1 automatic post-connect retry) on a background thread.
+fn sony_mdr_battery(norm_mac: &str, proto: u8, uuid_str: &str) -> Option<u8> {
+    if proto == 0 {
+        return None;
     }
-    if let Ok(mut g) = sony_bat_cache().lock() {
-        g.insert(norm_mac.to_string(), (found, used_ch, std::time::Instant::now()));
+    let (prev_pct, cached_ch, should_spawn) = match sony_bat_cache().lock() {
+        Ok(mut g) => {
+            if let Some(e) = g.get_mut(norm_mac) {
+                let ttl = if e.pct.is_some() { 45 } else { 5 };
+                if e.in_flight || e.at.elapsed().as_secs() < ttl {
+                    (e.pct, e.ch, false)
+                } else {
+                    e.in_flight = true;
+                    (e.pct, e.ch, true)
+                }
+            } else {
+                g.insert(
+                    norm_mac.to_string(),
+                    SonyBatEntry {
+                        pct: None,
+                        ch: 0,
+                        at: std::time::Instant::now(),
+                        in_flight: true,
+                    },
+                );
+                (None, 0, true)
+            }
+        }
+        Err(_) => return None,
+    };
+
+    if should_spawn {
+        let mac_s = norm_mac.to_string();
+        let uuid_s = uuid_str.to_string();
+        let _ = std::thread::Builder::new()
+            .name("sony-mdr".into())
+            .spawn(move || {
+                let mut found = None;
+                let mut used_ch = cached_ch;
+                if let Some(bdaddr) = bt_mac_to_bdaddr(&mac_s) {
+                    let (p1, c1) = sony_probe_once(bdaddr, cached_ch, &uuid_s, proto);
+                    found = p1;
+                    used_ch = c1;
+                    // Headphones often need ~1s right after Connect before RFCOMM MDR accepts
+                    if found.is_none() {
+                        std::thread::sleep(std::time::Duration::from_millis(1100));
+                        let (p2, c2) = sony_probe_once(bdaddr, used_ch, &uuid_s, proto);
+                        found = p2;
+                        used_ch = c2;
+                    }
+                }
+                if let Ok(mut g) = sony_bat_cache().lock() {
+                    if let Some(e) = g.get_mut(&mac_s) {
+                        e.pct = found.or(e.pct);
+                        if used_ch > 0 {
+                            e.ch = used_ch;
+                        }
+                        e.at = std::time::Instant::now();
+                        e.in_flight = false;
+                    }
+                }
+                if let Some(tx) = BT_TX.get() {
+                    let _ = tx.send(Msg::Bt(query_bt()));
+                }
+            });
     }
-    found
+    prev_pct
 }
 
 fn query_bt() -> BtState {
@@ -1120,6 +1189,52 @@ fn query_bt() -> BtState {
     };
     let (up_mac, up_name) = upower_bt_batteries(&c);
     let sys_mac = sysfs_bt_batteries();
+
+    // Collect BLE GATT Battery Level (0x2A19) values already present in GetManagedObjects (0 extra D-Bus calls)
+    let mut gatt_bat: HashMap<String, u8> = HashMap::new();
+    for (path, ifs) in &objs {
+        if let Some(ch) = ifs.get("org.bluez.GattCharacteristic1") {
+            if st(ch, "UUID").eq_ignore_ascii_case(GATT_BAT_LEVEL_UUID) {
+                if let Some(Value::Array(arr)) = ch.get("Value").map(|v| &**v) {
+                    if let Some(Value::U8(pct)) = arr.inner().first() {
+                        if *pct <= 100 {
+                            if let Some(mac) = bt_norm_mac(path.as_str()) {
+                                gatt_bat.insert(mac, *pct);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Track classic (non-LE) device names and any battery reported on LE companion entries
+    let mut classic_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut le_bat_by_base: HashMap<String, u8> = HashMap::new();
+    for (path, ifs) in &objs {
+        if let Some(d) = ifs.get("org.bluez.Device1") {
+            let raw_name = { let n = st(d, "Alias"); if n.is_empty() { st(d, "Name") } else { n } };
+            if raw_name.is_empty() {
+                continue;
+            }
+            if let Some(base) = strip_le_prefix(&raw_name) {
+                let mac = bt_norm_mac(&st(d, "Address")).or_else(|| bt_norm_mac(path.as_str()));
+                let bat = ifs
+                    .get("org.bluez.Battery1")
+                    .and_then(|bt| match bt.get("Percentage").map(|v| &**v) {
+                        Some(Value::U8(x)) => Some(*x),
+                        _ => None,
+                    })
+                    .or_else(|| mac.as_ref().and_then(|m| gatt_bat.get(m).copied()));
+                if let Some(pct) = bat {
+                    le_bat_by_base.insert(base.to_ascii_lowercase(), pct);
+                }
+            } else {
+                classic_names.insert(raw_name.trim().to_ascii_lowercase());
+            }
+        }
+    }
+
     for (path, ifs) in &objs {
         if let Some(a) = ifs.get("org.bluez.Adapter1") {
             if s.adapter.is_empty() {
@@ -1130,11 +1245,24 @@ fn query_bt() -> BtState {
             }
         }
         if let Some(d) = ifs.get("org.bluez.Device1") {
-            let name = { let n = st(d, "Alias"); if n.is_empty() { st(d, "Name") } else { n } };
-            if name.is_empty() {
+            let raw_name = { let n = st(d, "Alias"); if n.is_empty() { st(d, "Name") } else { n } };
+            if raw_name.is_empty() {
                 continue;
             }
             let connected = b(d, "Connected");
+            let paired = b(d, "Paired");
+
+            // Hide duplicate `LE_*` / `LE-*` BLE companion entries (e.g. `LE_WH-CH720N`) and unpaired LE beacons
+            let name = if let Some(base) = strip_le_prefix(&raw_name) {
+                let base_low = base.to_ascii_lowercase();
+                if classic_names.contains(&base_low) || (!paired && !connected) {
+                    continue;
+                }
+                base.to_string()
+            } else {
+                raw_name
+            };
+
             let mac = bt_norm_mac(&st(d, "Address")).or_else(|| bt_norm_mac(path.as_str()));
             if !connected {
                 if let (Some(m), Ok(mut g)) = (mac.as_deref(), sony_bat_cache().lock()) {
@@ -1169,12 +1297,14 @@ fn query_bt() -> BtState {
                 Some(Value::U8(x)) => Some(*x),
                 _ => None,
             });
+            let name_low = name.trim().to_ascii_lowercase();
             let battery = bluez_bat
+                .or_else(|| mac.as_ref().and_then(|m| gatt_bat.get(m).copied()))
                 .or_else(|| mac.as_ref().and_then(|m| up_mac.get(m).copied()))
                 .or_else(|| mac.as_ref().and_then(|m| sys_mac.get(m).copied()))
                 .or_else(|| {
                     if connected {
-                        up_name.get(&name.trim().to_ascii_lowercase()).copied()
+                        le_bat_by_base.get(&name_low).copied().or_else(|| up_name.get(&name_low).copied())
                     } else {
                         None
                     }
@@ -1186,7 +1316,7 @@ fn query_bt() -> BtState {
                         None
                     }
                 });
-            s.devices.push(BtDev { path: path.to_string(), name, icon: st(d, "Icon"), connected, paired: b(d, "Paired"), trusted: b(d, "Trusted"), battery });
+            s.devices.push(BtDev { path: path.to_string(), name, icon: st(d, "Icon"), connected, paired, trusted: b(d, "Trusted"), battery });
         }
     }
     s.devices.sort_by(|a, b| b.connected.cmp(&a.connected).then(b.paired.cmp(&a.paired)).then(a.name.cmp(&b.name)));
@@ -1194,6 +1324,7 @@ fn query_bt() -> BtState {
 }
 
 pub fn refresh_bt(tx: Sender<Msg>) {
+    let _ = BT_TX.set(tx.clone());
     std::thread::spawn(move || {
         let _ = tx.send(Msg::Bt(query_bt()));
     });
@@ -1203,6 +1334,7 @@ pub fn spawn_bt(tx: Sender<Msg>) {
     std::thread::Builder::new()
         .name("bluez".into())
         .spawn(move || {
+            let _ = BT_TX.set(tx.clone());
             let Some(c) = system() else { return };
             let _ = tx.send(Msg::Bt(query_bt()));
             let Ok(rule) = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).sender("org.bluez").map(|r| r.build()) else { return };
@@ -1247,21 +1379,45 @@ fn bt_err(e: &zbus::Error) -> String {
 /// подключить или отключить. Новое устройство сначала сопрягается (Pair) и становится доверенным
 /// (Trusted: потом подключается само, без вопросов), иначе Connect у новых наушников не выходит
 pub fn bt_toggle_dev(d: BtDev, tx: Sender<Msg>, mut cur: BtState) {
+    let _ = BT_TX.set(tx.clone());
+    if cur.busy == d.path {
+        return;
+    }
+    let gen = BT_OP_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     cur.busy = d.path.clone();
     cur.msg.clear();
     cur.op = true;
     let _ = tx.send(Msg::Bt(cur));
+
+    // Hard 12-second watchdog so "wait..." can never get stuck for minutes
+    let tx_wd = tx.clone();
     std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(12));
+        if BT_OP_GEN.load(std::sync::atomic::Ordering::Relaxed) == gen {
+            BT_OP_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut s = query_bt();
+            s.msg = "Timed out".into();
+            s.op = true;
+            let _ = tx_wd.send(Msg::Bt(s));
+        }
+    });
+
+    std::thread::spawn(move || {
+        if d.connected {
+            if let (Some(m), Ok(mut g)) = (bt_norm_mac(&d.path), sony_bat_cache().lock()) {
+                g.remove(&m);
+            }
+        }
         let mut msg = String::new();
-        if let Some(c) = SYS.get() {
+        if let Some(c) = system() {
             let run = || -> Result<(), zbus::Error> {
-                let dev = Proxy::new(c, "org.bluez", d.path.as_str(), "org.bluez.Device1")?;
+                let dev = Proxy::new(&c, "org.bluez", d.path.as_str(), "org.bluez.Device1")?;
                 if d.connected {
                     return dev.call_method("Disconnect", &()).map(|_| ());
                 }
                 if !d.paired {
                     dev.call_method("Pair", &())?;
-                    let props = Proxy::new(c, "org.bluez", d.path.as_str(), "org.freedesktop.DBus.Properties")?;
+                    let props = Proxy::new(&c, "org.bluez", d.path.as_str(), "org.freedesktop.DBus.Properties")?;
                     let _ = props.call_method("Set", &("org.bluez.Device1", "Trusted", Value::from(true)));
                 }
                 dev.call_method("Connect", &()).map(|_| ())
@@ -1270,6 +1426,7 @@ pub fn bt_toggle_dev(d: BtDev, tx: Sender<Msg>, mut cur: BtState) {
                 msg = bt_err(&e);
             }
         }
+        BT_OP_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut s = query_bt();
         s.msg = msg;
         s.op = true;

@@ -53,7 +53,7 @@ impl App {
             s.born = Instant::now();
         }
         // обои: пиксели нужны один раз
-        let scaled = matches!(s.kind, SKind::Dim | SKind::Catcher);
+        let scaled = matches!(s.kind, SKind::Dim | SKind::Catcher) || (s.kind == SKind::Desktop && !crate::sidebar::desktop_marquee_active());
         let (bw, bh) = if scaled { (1, 1) } else { (s.w, s.h) };
         if bw <= 0 || bh <= 0 {
             self.surfs.insert(id, s);
@@ -350,6 +350,7 @@ impl App {
             let (w, h) = (s.w, s.h - rise);
             match &s.kind {
                 SKind::Wall => crate::wall::draw(&mut ui, st, w, h),
+                SKind::Desktop => crate::sidebar::draw_desktop_marquee(&mut ui, st, w, h),
                 SKind::Bar => crate::bar::draw(&mut ui, st, &s.output, w, h),
                 SKind::Dim => {
                     // затемнение цветом фона темы, а не чёрным: стол остаётся виден
@@ -422,11 +423,11 @@ impl App {
                 ui.cv.oy = oy0;
             }
             // развёртка — только панели: не обои, не оверлей скриншота, не шторка
-            if st.set.scanlines && !matches!(s.kind, SKind::Dim | SKind::Catcher | SKind::Wall | SKind::EditGrid | SKind::Curtain | SKind::CurtainBadge | SKind::DockEdge | SKind::SideEdge | SKind::Title(_) | SKind::Grip(_)) {
+            if st.set.scanlines && !matches!(s.kind, SKind::Dim | SKind::Catcher | SKind::Wall | SKind::Desktop | SKind::EditGrid | SKind::Curtain | SKind::CurtainBadge | SKind::DockEdge | SKind::SideEdge | SKind::Title(_) | SKind::Grip(_)) {
                 ui.cv.scanlines(if st.t.light { 0.06 } else { 0.22 });
             }
             // Узоры проявления (dither/scan/noise/wipe/blocks) — строго только в Legacy-режиме
-            if !smooth && !is_quick_modal && !is_sidebar_popup && k < 1.0 && !matches!(s.kind, SKind::Dim | SKind::Catcher) {
+            if !smooth && !is_quick_modal && !is_sidebar_popup && k < 1.0 && !matches!(s.kind, SKind::Dim | SKind::Catcher | SKind::Desktop) {
                 ui.cv.dissolve_as(k, 2, style, st.set.reveal_grain);
             }
             // В новом плавном режиме размытие движется вместе с панелью от 1-го кадра открытия
@@ -516,7 +517,8 @@ impl App {
             }
             s.blur_set = blur;
         }
-        let wants_frame = s.anim || s.kind == SKind::Wall;
+        let desktop_drop_pool = s.kind == SKind::Desktop && !crate::sidebar::desktop_marquee_active() && s.pool.as_ref().map(|p| p.len() > 64).unwrap_or(false);
+        let wants_frame = s.anim || s.kind == SKind::Wall || desktop_drop_pool;
         if wants_frame {
             surf.frame(&self.qh, surf.clone());
             s.frame_pending = true;
@@ -524,7 +526,7 @@ impl App {
         let _ = buffer.attach_to(&surf);
         s.layer.commit();
         // обои и шторка рисуются один раз: буфер у композитора, свой не держим
-        if matches!(s.kind, SKind::Wall | SKind::Curtain) {
+        if matches!(s.kind, SKind::Wall | SKind::Curtain) || desktop_drop_pool {
             s.release_pool = true;
         }
         if done_closing {

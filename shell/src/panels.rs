@@ -284,6 +284,7 @@ impl App {
                 crate::sidebar::drag_reset();
                 crate::sidebar::reset_leave();
                 crate::sidebar::reset_controls();
+                crate::sidebar::set_edit_mode(false);
                 crate::dns::refresh_async();
                 net::refresh_wifi(self.tx.clone());
                 net::refresh_bt(self.tx.clone());
@@ -403,6 +404,7 @@ impl App {
         if let Some(p) = self.st.popup.take() {
             if p.kind == "sidebar" {
                 crate::sidebar::mark_closed();
+                crate::sidebar::set_edit_mode(false);
                 crate::sidebar::reset_leave();
             }
             self.st.closing_popup = self.st.set.smooth_anim().then_some(p);

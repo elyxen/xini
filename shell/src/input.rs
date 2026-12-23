@@ -103,6 +103,9 @@ impl App {
                 if matches!(self.surf_kind(sid), Some(SKind::Dock | SKind::DockEdge)) {
                     self.dock_hover(false);
                 }
+                if self.surf_kind(sid) == Some(SKind::Desktop) && crate::sidebar::desktop_marquee_end(sid) {
+                    self.mark(sid);
+                }
                 if self.ptr.map(|p| p.0) == Some(sid) {
                     self.ptr = None;
                 }
@@ -122,6 +125,10 @@ impl App {
                     self.mark(sid);
                     return;
                 }
+                if crate::sidebar::desktop_marquee_motion(sid, x.round() as i32, y.round() as i32) {
+                    self.mark(sid);
+                    return;
+                }
                 if self.press.is_some() {
                     self.on_drag(x, y);
                     return;
@@ -138,6 +145,27 @@ impl App {
             }
             PointerEventKind::Press { button, .. } => {
                 self.ptr = Some((sid, x, y));
+                if self.surf_kind(sid) == Some(SKind::Desktop) {
+                    self.close_popup();
+                    self.close_menu();
+                    if button == 0x111 {
+                        let out = self.surfs.get(&sid).map(|s| s.output.clone()).unwrap_or_else(|| self.focus_out());
+                        self.open_desktop_menu(&out, x.round() as i32, y.round() as i32);
+                    } else if button == 0x110 {
+                        crate::sidebar::desktop_marquee_start(sid, x.round() as i32, y.round() as i32);
+                        self.mark(sid);
+                    }
+                    return;
+                }
+                if button == 0x111 && self.surf_kind(sid) == Some(SKind::Popup) && self.st.popup_is("sidebar") {
+                    let z = self.zone_at(sid, x, y);
+                    if !matches!(z.as_ref().map(|z| &z.act), Some(Act::NotifClick(_))) {
+                        let (sx, sy) = self.surfs.get(&sid).map(|s| s.applied).unwrap_or((0, 0));
+                        let out = self.surfs.get(&sid).map(|s| s.output.clone()).unwrap_or_else(|| self.focus_out());
+                        self.open_sidebar_menu(&out, sx + x.round() as i32, sy + y.round() as i32);
+                        return;
+                    }
+                }
                 if button == 0x110 && matches!(self.surf_kind(sid), Some(SKind::Modal)) {
                     if crate::launcher::carousel_drag_press(&self.st, x as f32, y as f32)
                         || crate::launcher::float_drag_press(&self.st, x as f32, y as f32)
@@ -195,6 +223,10 @@ impl App {
                 self.mark(sid);
             }
             PointerEventKind::Release { button, .. } => {
+                if button == 0x110 && crate::sidebar::desktop_marquee_end(sid) {
+                    self.mark(sid);
+                    return;
+                }
                 if button == 0x110
                     && (crate::launcher::carousel_drag_release(&self.st)
                         || crate::launcher::float_drag_release(&mut self.st))
@@ -308,11 +340,46 @@ impl App {
             }
             Act::SideVol => self.control_drag(&Act::CtlVol, frac),
             Act::SideBright => self.control_drag(&Act::CtlBright, frac),
+            Act::SidePaletteDrag => {
+                if p.moved && p.button == 0x110 {
+                    crate::sidebar::palette_drag_update(dy.round() as i32);
+                    self.mark(sid);
+                }
+                return;
+            }
+            Act::SideEditDrag(id) => {
+                if p.moved && p.button == 0x110 {
+                    crate::sidebar::edit_drag_update(id, p.x.round() as i32, x.round() as i32, y.round() as i32);
+                    self.mark(sid);
+                }
+                return;
+            }
             Act::SideDrag => {
-                if p.moved && self.st.set.sidebar_drag_close {
+                if p.moved && p.button == 0x110 && self.st.set.sidebar_drag_close {
                     let w = self.surfs.get(&sid).map(|s| s.w).unwrap_or(430);
                     crate::sidebar::drag_update(dx, w);
                     self.mark(sid);
+                }
+                return;
+            }
+            Act::SideGalleryScroll(slot) => {
+                if p.moved {
+                    if crate::sidebar::gallery_is_adjusting(slot) {
+                        if let Some(path) = self.side_gallery_current_path(slot) {
+                            let saved = self
+                                .st
+                                .set
+                                .sidebar_gallery_focus
+                                .get(&path)
+                                .map(|&[fx, fy]| (fx, fy))
+                                .unwrap_or((0.50, 0.28));
+                            crate::sidebar::gallery_pan_update(slot, &path, dx, dy, zone.w - 2, zone.h - 2, saved);
+                            self.mark(sid);
+                        }
+                    } else if crate::sidebar::gallery_list(&self.st.set, slot).len() > 1 {
+                        crate::sidebar::gallery_drag_update(slot, dx, zone.w);
+                        self.mark(sid);
+                    }
                 }
                 return;
             }
@@ -371,7 +438,7 @@ impl App {
                 return;
             }
             Act::WDrag(id) => {
-                if p.moved {
+                if p.moved && self.st.editing {
                     let (nx, ny) = ((start.0 as f64 + dx).round() as i32, (start.1 as f64 + dy).round() as i32);
                     let Some((out, ww, wh)) = self.surfs.get(&sid).map(|s| (s.output.clone(), s.w, s.h)) else { return };
                     let (ow, oh) = self.output_size(&out);
@@ -427,11 +494,39 @@ impl App {
         if let Act::MDrag = p.act {
             self.mdrag = None;
         }
+        if let Act::SidePaletteDrag = p.act {
+            crate::sidebar::palette_drag_end();
+            self.dirty(&SKind::Popup);
+        }
+        if let Act::SideEditDrag(_) = p.act {
+            match crate::sidebar::edit_drag_finish() {
+                crate::sidebar::EditDrop::Place(id, drop_idx, from_sidebar) => self.side_edit_drop(id, drop_idx, from_sidebar),
+                crate::sidebar::EditDrop::Remove(id) => self.side_edit_remove(id),
+                crate::sidebar::EditDrop::Cancel => self.dirty(&SKind::Popup),
+            }
+        }
         if let Act::SideDrag = p.act {
             if p.moved && self.st.set.sidebar_drag_close {
                 let w = self.surfs.get(&p.sid).map(|s| s.w).unwrap_or(430);
                 if crate::sidebar::drag_finish(w) {
                     self.close_popup();
+                } else {
+                    self.dirty(&SKind::Popup);
+                }
+            }
+        }
+        if let Act::SideGalleryScroll(slot) = p.act {
+            if crate::sidebar::gallery_is_adjusting(slot) {
+                if let Some((path, focus)) = crate::sidebar::gallery_pan_finish(slot) {
+                    self.st.set.sidebar_gallery_focus.insert(path, focus);
+                    self.settings_changed();
+                    self.dirty(&SKind::Popup);
+                }
+            } else {
+                let len = crate::sidebar::gallery_list(&self.st.set, slot).len();
+                let step = crate::sidebar::gallery_drag_finish(slot, p.zone.w, len);
+                if step != 0 {
+                    self.side_gallery_step(slot, step);
                 } else {
                     self.dirty(&SKind::Popup);
                 }

@@ -106,26 +106,49 @@ fn draw_inner(ui: &mut Ui, st: &State, kind: &'static str, w: i32, h: i32) {
     // Attached full-height right-edge drawer: flush to display right, top, and bottom edges
     if kind == "sidebar" {
         let t = ui.t;
-        let fr = R::new(0, 0, w, h);
+        let editing = crate::sidebar::edit_mode();
+        let sx = if editing {
+            crate::sidebar::EDIT_PALETTE_W + crate::sidebar::EDIT_PALETTE_GAP
+        } else {
+            0
+        };
+        let sw = (w - sx).max(200);
+
+        if editing {
+            let (py, ph) = crate::sidebar::palette_rect_y_h(h);
+            let pr = R::new(0, py, crate::sidebar::EDIT_PALETTE_W, ph);
+            let removing = crate::sidebar::edit_is_removing();
+            ui.cv.rounded_fill(pr, 6, if removing { t.blood.alpha(0.32).lerp(t.glass_bg(), 0.72) } else { t.glass_bg() });
+            ui.cv.blur_rect(pr, 6);
+            ui.cv.rounded_outline(pr, 6, if removing { 2 } else { 1 }, if removing { t.ember } else { t.red.alpha(0.85) });
+            ui.zone(pr, Act::Block, Cur::Default);
+            let pbody = R::new(pr.x + 12, pr.y + 10, (pr.w - 24).max(120), (pr.h - 20).max(120));
+            crate::sidebar::draw_palette(ui, st, pbody);
+        }
+
+        let fr = R::new(sx, 0, sw, h);
         ui.cv.fill(fr, t.glass_bg());
         ui.cv.blur_rect(fr, 0);
-        ui.cv.fill(R::new(0, 0, 1, h), t.border);
-        ui.cv.fill(R::new(1, 0, 2, h), t.red.alpha(0.85));
-        if st.set.sidebar_drag_close {
+        ui.cv.fill(R::new(sx, 0, 1, h), t.border);
+        ui.cv.fill(R::new(sx + 1, 0, 2, h), t.red.alpha(0.85));
+        if st.set.sidebar_drag_close && !editing {
             ui.zone(fr, Act::SideDrag, Cur::Default);
-            let grip = R::new(0, 0, 14, h);
+            let grip = R::new(sx, 0, 14, h);
             let ghov = ui.hover(grip);
             ui.cv.rounded_fill(
-                R::new(5, h / 2 - 26, 3, 52),
+                R::new(sx + 5, h / 2 - 26, 3, 52),
                 2,
                 if ghov { t.red } else { t.border.alpha(0.85) },
             );
             ui.zone(grip, Act::SideDrag, Cur::Grab);
         } else {
-            ui.zone(fr, Act::Block, Cur::Default);
+            ui.zone(fr, Act::SideBg, Cur::Default);
         }
-        let body = R::new(20, 16, (w - 38).max(120), (h - 32).max(120));
+        let body = R::new(sx + 20, 16, (sw - 38).max(120), (h - 32).max(120));
         crate::sidebar::draw(ui, st, body);
+        if editing {
+            crate::sidebar::draw_drag_ghost(ui, st);
+        }
         return;
     }
     let (fy, anim_h) = if kind == "net" && st.set.animations && !st.set.lite {
@@ -862,15 +885,15 @@ fn bt(ui: &mut Ui, st: &State, b: R) {
                 ui.cv.battery(pr.x + 6, pr.cy() - 7, 2, p as f32 / 100.0, t.text_dim, col, t.surface_hi.lerp(t.border, 0.45));
                 ui.cv.text_in(ui.f, PX, R::new(pr.x + 34, pr.y, pct_w + 2, pr.h), &pct_s, col);
                 rx = pr.x - 8;
-            } else if d.connected {
-                let na_s = "N/A";
-                let na_w = ui.f.width(PX, na_s);
-                let pw = 6 + 23 + 5 + na_w + 6;
+            } else if d.connected && crate::net::bt_is_probing(&d.path) {
+                let pr_s = "…";
+                let pr_w = ui.f.width(PX, pr_s);
+                let pw = 6 + 23 + 5 + pr_w + 6;
                 let pr = R::new(rx - pw, r.cy() - 11, pw, 22);
                 ui.cv.rounded_fill(pr, 4, t.surface.alpha(0.85));
                 ui.cv.rounded_outline(pr, 4, 1, t.border.alpha(0.65));
                 ui.cv.battery(pr.x + 6, pr.cy() - 7, 2, 0.0, t.text_faint, t.text_faint, t.code_bg);
-                ui.cv.text_in(ui.f, PX, R::new(pr.x + 34, pr.y, na_w + 2, pr.h), na_s, t.text_faint);
+                ui.cv.text_in(ui.f, PX, R::new(pr.x + 34, pr.y, pr_w + 2, pr.h), pr_s, t.text_faint);
                 rx = pr.x - 8;
             }
 
