@@ -187,7 +187,16 @@ impl KeyboardHandler for App {
 }
 
 impl PointerHandler for App {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        // Hide cursor natively while fullscreen XINI splash is active
+        if !self.find(&crate::app::SKind::Splash).is_empty() {
+            for ev in events {
+                if let smithay_client_toolkit::seat::pointer::PointerEventKind::Enter { serial } = ev.kind {
+                    pointer.set_cursor(serial, None, 0, 0);
+                }
+            }
+            return;
+        }
         for e in events {
             self.on_pointer(e);
         }

@@ -1,7 +1,8 @@
-// Silky calligraphic sprite-frame KDE-style startup splash screen for yami-shell (Niri).
-// Plays pixel-locked X -> XI -> XIN -> XINI frames from `~/.config/yami/splash/` with feathered
-// directional brush-wipe transitions, a subtle ink-only luminous sheen, and a smooth crossfade
-// onto the live desktop before freeing all frame memory and destroying its overlay surface.
+// Instant-map, background-decoded calligraphic XINI splash screen for yami-shell (Niri).
+// Commits a solid #09090d fullscreen overlay in <5ms so Wayland maps SKind::Splash and hides
+// the hardware cursor immediately, decodes ~/.config/yami/splash/frame*.png in parallel off the
+// UI thread, plays the smooth X -> XI -> XIN -> XINI brush reveal, fades onto the live desktop,
+// and frees all frame memory + destroys its surface (0% idle CPU/RAM).
 
 use crate::app::{App, SKind, State};
 use crate::font::{self, PX};
@@ -11,12 +12,14 @@ use crate::ui::Ui;
 use smithay_client_toolkit::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
 struct SplashState {
     boot_triggered: bool,
     started: Option<Instant>,
+    anim_started: Option<Instant>,
     done: bool,
 }
 
@@ -25,6 +28,7 @@ impl SplashState {
         Self {
             boot_triggered: false,
             started: None,
+            anim_started: None,
             done: false,
         }
     }
@@ -37,9 +41,25 @@ struct SpriteCache {
     frames: Vec<Vec<u8>>,
 }
 
+enum SpriteState {
+    Idle,
+    Loading {
+        w: i32,
+        h: i32,
+        rx: Receiver<Vec<Vec<u8>>>,
+    },
+    Ready(SpriteCache),
+}
+
+enum PollStatus {
+    Loading,
+    ReadySprites,
+    FallbackVector,
+}
+
 thread_local! {
     static SPLASH: Cell<SplashState> = const { Cell::new(SplashState::new()) };
-    static SPRITES: RefCell<Option<SpriteCache>> = const { RefCell::new(None) };
+    static SPRITES: RefCell<SpriteState> = const { RefCell::new(SpriteState::Idle) };
 }
 
 pub fn take_done() -> bool {
@@ -49,7 +69,7 @@ pub fn take_done() -> bool {
         s.done = false;
         c.set(s);
         if d {
-            SPRITES.with(|sp| *sp.borrow_mut() = None);
+            SPRITES.with(|sp| *sp.borrow_mut() = SpriteState::Idle);
         }
         d
     })
@@ -117,42 +137,84 @@ fn load_frames_scaled(w: i32, h: i32) -> Vec<Vec<u8>> {
         return Vec::new();
     }
     let (tw, th) = (w as u32, h as u32);
-    let mut out = Vec::with_capacity(paths.len());
-    for p in paths {
-        let Ok(img) = image::open(&p) else {
-            continue;
-        };
-        let rgb = img.to_rgb8();
-        let (sw, sh) = rgb.dimensions();
-        // Fast path: pre-scaled 1920x1080 frames match 1:1 with zero resize overhead!
-        let resized = if sw == tw && sh == th {
-            rgb
-        } else {
-            let scale = (tw as f32 / sw as f32).max(th as f32 / sh as f32);
-            let nw = ((sw as f32 * scale).round() as u32).max(tw);
-            let nh = ((sh as f32 * scale).round() as u32).max(th);
-            let scaled = image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::CatmullRom);
-            let ox = (nw - tw) / 2;
-            let oy = (nh - th) / 2;
-            image::imageops::crop_imm(&scaled, ox, oy, tw, th).to_image()
-        };
-        out.push(resized.into_raw());
-    }
-    out
+    let results: Vec<Option<Vec<u8>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .iter()
+            .map(|p| {
+                scope.spawn(move || {
+                    let img = image::open(p).ok()?;
+                    let rgb = img.to_rgb8();
+                    let (sw, sh) = rgb.dimensions();
+                    let resized = if sw == tw && sh == th {
+                        rgb
+                    } else {
+                        let scale = (tw as f32 / sw as f32).max(th as f32 / sh as f32);
+                        let nw = ((sw as f32 * scale).round() as u32).max(tw);
+                        let nh = ((sh as f32 * scale).round() as u32).max(th);
+                        let scaled = image::imageops::resize(
+                            &rgb,
+                            nw,
+                            nh,
+                            image::imageops::FilterType::CatmullRom,
+                        );
+                        let ox = (nw - tw) / 2;
+                        let oy = (nh - th) / 2;
+                        image::imageops::crop_imm(&scaled, ox, oy, tw, th).to_image()
+                    };
+                    Some(resized.into_raw())
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+    });
+    results.into_iter().flatten().collect()
 }
 
-fn ensure_sprites(w: i32, h: i32) -> bool {
+fn kick_load(w: i32, h: i32) -> SpriteState {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(load_frames_scaled(w, h));
+    });
+    SpriteState::Loading { w, h, rx }
+}
+
+fn poll_sprites(w: i32, h: i32) -> PollStatus {
     SPRITES.with(|cell| {
         let mut guard = cell.borrow_mut();
-        let needs = match guard.as_ref() {
-            Some(c) => c.w != w || c.h != h,
-            None => true,
-        };
-        if needs {
-            let frames = load_frames_scaled(w, h);
-            *guard = Some(SpriteCache { w, h, frames });
+        match &*guard {
+            SpriteState::Ready(c) if c.w == w && c.h == h => {
+                return if c.frames.is_empty() {
+                    PollStatus::FallbackVector
+                } else {
+                    PollStatus::ReadySprites
+                };
+            }
+            SpriteState::Loading { w: lw, h: lh, rx } if *lw == w && *lh == h => {
+                match rx.try_recv() {
+                    Ok(frames) => {
+                        let has = !frames.is_empty();
+                        *guard = SpriteState::Ready(SpriteCache { w, h, frames });
+                        return if has {
+                            PollStatus::ReadySprites
+                        } else {
+                            PollStatus::FallbackVector
+                        };
+                    }
+                    Err(TryRecvError::Empty) => return PollStatus::Loading,
+                    Err(TryRecvError::Disconnected) => {
+                        *guard = SpriteState::Ready(SpriteCache {
+                            w,
+                            h,
+                            frames: Vec::new(),
+                        });
+                        return PollStatus::FallbackVector;
+                    }
+                }
+            }
+            _ => {}
         }
-        guard.as_ref().is_some_and(|c| !c.frames.is_empty())
+        *guard = kick_load(w, h);
+        PollStatus::Loading
     })
 }
 
@@ -230,7 +292,6 @@ fn blit_brush_wipe(
     let head = -band + wipe_p * (1.0 + band * 1.25);
 
     if !diagonal {
-        // Pure vertical calligraphic top-to-bottom brushstroke (for `I` letters) — 1 mix value per row!
         for y in 0..h {
             let row_off = y * w;
             if row_off >= n {
@@ -270,7 +331,6 @@ fn blit_brush_wipe(
             }
         }
     } else {
-        // Smooth diagonal calligraphic sweep (left-to-right + slight top-to-bottom for `N`)
         let x0 = ((w as f32) * x_start_frac) as usize;
         let x_span = ((w as f32) * x_span_frac).max(1.0);
         let x1 = ((w as f32) * (x_start_frac + x_span_frac)).ceil() as usize;
@@ -288,9 +348,7 @@ fn blit_brush_wipe(
                     break;
                 }
                 let idx = i * 3;
-                let (r, g, bl) = if x < x0 {
-                    (a[idx] as u32, a[idx + 1] as u32, a[idx + 2] as u32)
-                } else if x > x1 {
+                let (r, g, bl) = if x < x0 || x > x1 {
                     (a[idx] as u32, a[idx + 1] as u32, a[idx + 2] as u32)
                 } else {
                     let xn = ((x - x0) as f32) / x_span;
@@ -389,10 +447,26 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
         return;
     };
 
-    let has_sprites = ensure_sprites(w, h);
+    let status = poll_sprites(w, h);
+    if matches!(status, PollStatus::Loading) && t0.elapsed().as_millis() < 2500 {
+        // Commit solid #09090d immediately (<5ms) so Niri maps SKind::Splash right away
+        // and hides the hardware cursor while the 4 PNGs finish decoding off-thread.
+        ui.cv.clear(C::hex(0x09090d));
+        ui.anim = true;
+        return;
+    }
+
+    let has_sprites = matches!(status, PollStatus::ReadySprites);
+    let anim_t0 = SPLASH.with(|c| {
+        let mut s = c.get();
+        let t = *s.anim_started.get_or_insert_with(Instant::now);
+        c.set(s);
+        t
+    });
+
     let speed = st.set.anim_speed.clamp(0.45, 2.0);
     let total_ms = (if has_sprites { 1850.0 } else { 1350.0 } * speed).clamp(800.0, 3000.0);
-    let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    let elapsed_ms = anim_t0.elapsed().as_secs_f32() * 1000.0;
     let p = (elapsed_ms / total_ms).clamp(0.0, 1.0);
 
     if p >= 1.0 {
@@ -400,16 +474,16 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
         SPLASH.with(|c| {
             let mut s = c.get();
             s.started = None;
+            s.anim_started = None;
             s.done = true;
             c.set(s);
         });
-        SPRITES.with(|sp| *sp.borrow_mut() = None);
+        SPRITES.with(|sp| *sp.borrow_mut() = SpriteState::Idle);
         return;
     }
 
     ui.anim = true;
 
-    // Silky KDE Plasma–style crossfade out onto the live desktop during the final 22%
     let fade_out = if p > 0.78 {
         1.0 - ease_in_out_cubic((p - 0.78) / 0.22)
     } else {
@@ -421,11 +495,10 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
         let master_alpha = fade_out.clamp(0.0, 1.0);
 
         SPRITES.with(|cell| {
-            if let Some(cache) = cell.borrow().as_ref() {
+            if let SpriteState::Ready(cache) = &*cell.borrow() {
                 let count = cache.frames.len();
                 let buf: &mut [u32] = &mut *ui.cv.buf;
                 if count >= 4 {
-                    // 4-frame X -> XI -> XIN -> XINI calligraphic ink reveal
                     if p < 0.16 {
                         let k = ease_out_cubic((p / 0.16).clamp(0.0, 1.0));
                         blit_entry_wipe(buf, &cache.frames[0], wu, hu, k, master_alpha);
@@ -456,7 +529,6 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
             }
         });
 
-        // Minimal sleek cobalt-blue KDE-style progress bar & stage label near bottom
         let t = ui.t;
         let ui_in = ease_out_cubic((p / 0.16).clamp(0.0, 1.0));
         let ui_a = (ui_in * master_alpha).clamp(0.0, 1.0);
@@ -492,7 +564,6 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
         return;
     }
 
-    // Fallback vector splash if ~/.config/yami/splash/ has no PNG frames
     let enter = ease_out_cubic((p / 0.24).clamp(0.0, 1.0));
     let elem_alpha = (enter * fade_out).clamp(0.0, 1.0);
     let lift_y = ((1.0 - enter) * 14.0).round() as i32;
@@ -528,17 +599,19 @@ impl App {
         self.start_splash();
     }
 
-    /// Start (or preview) the fullscreen click-through splash overlay across all outputs.
+    /// Start (or preview) the fullscreen splash overlay across all outputs.
+    /// Keeps full pointer input region so Wayland hides the hardware cursor natively until done.
     pub fn start_splash(&mut self) {
         let outs = self.output_names();
         if outs.is_empty() {
             return;
         }
-        SPRITES.with(|sp| *sp.borrow_mut() = None);
+        SPRITES.with(|sp| *sp.borrow_mut() = SpriteState::Idle);
         SPLASH.with(|c| {
             c.set(SplashState {
                 boot_triggered: true,
                 started: Some(Instant::now()),
+                anim_started: None,
                 done: false,
             });
         });
@@ -548,7 +621,7 @@ impl App {
                     s.dirty = true;
                 }
             } else {
-                let id = self.mk(
+                let _id = self.mk(
                     SKind::Splash,
                     &out,
                     Layer::Overlay,
@@ -559,9 +632,6 @@ impl App {
                     -1,
                     KeyboardInteractivity::None,
                 );
-                if let Some(s) = self.surfs.get_mut(&id) {
-                    s.input = Some(vec![]);
-                }
             }
         }
     }
